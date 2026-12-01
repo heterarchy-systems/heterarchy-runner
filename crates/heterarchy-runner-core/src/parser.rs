@@ -1,0 +1,1373 @@
+//! Output parsers, live SSE event projection (`LiveCliStreamProjector`),
+//! `agy` `transcript.jsonl` thinking tailing, and failure diagnostics.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::types::{
+    CliActionKind, CliErrorCode, CliEventMetadata, CliLiveEvent, CliProvider, ExecutionStatus,
+    MAX_CLI_EVENTS, MAX_CLI_REPLY_CHARS, MAX_CLI_STDOUT_BYTES, MAX_CLI_SUMMARY_CHARS,
+    MAX_STREAM_DETAIL_CHARS, MAX_STREAM_TEXT_PREVIEW_CHARS, truncate_prefix_chars,
+    truncate_suffix_chars,
+};
+
+const EXACT_ACTION_MAP: [(&str, CliActionKind, &str); 30] = [
+    ("web_search", CliActionKind::Search, "웹 검색 중"),
+    ("web_search_call", CliActionKind::Search, "웹 검색 중"),
+    ("search_web", CliActionKind::Search, "웹 검색 중"),
+    (
+        "read_url_content",
+        CliActionKind::Search,
+        "웹 페이지 열람 중",
+    ),
+    (
+        "command_execution",
+        CliActionKind::Files,
+        "프로젝트 파일 확인 중",
+    ),
+    ("local_shell_call", CliActionKind::Files, "명령 실행 중"),
+    ("run_command", CliActionKind::Files, "프로젝트 파일 확인 중"),
+    ("file_change", CliActionKind::Files, "프로젝트 파일 수정 중"),
+    ("file_read", CliActionKind::Files, "프로젝트 파일 읽는 중"),
+    ("read_file", CliActionKind::Files, "프로젝트 파일 읽는 중"),
+    ("view_file", CliActionKind::Files, "프로젝트 파일 읽는 중"),
+    ("grep", CliActionKind::Files, "프로젝트 코드 검색 중"),
+    ("grep_search", CliActionKind::Files, "프로젝트 코드 검색 중"),
+    (
+        "find_by_name",
+        CliActionKind::Files,
+        "프로젝트 구조 탐색 중",
+    ),
+    ("list_dir", CliActionKind::Files, "프로젝트 폴더 확인 중"),
+    ("reasoning", CliActionKind::Thinking, "추론 정리 중"),
+    ("thinking", CliActionKind::Thinking, "추론 정리 중"),
+    ("agent_message", CliActionKind::Writing, "발언 작성 중"),
+    ("agent_response", CliActionKind::Writing, "발언 작성 중"),
+    ("result", CliActionKind::Writing, "최종 발언 정리 중"),
+    ("mcp_tool_call", CliActionKind::Tool, "외부 도구 호출 중"),
+    ("custom_tool_call", CliActionKind::Tool, "도구 호출 중"),
+    ("code_mode", CliActionKind::Tool, "코드 도구 실행 중"),
+    ("js_repl", CliActionKind::Tool, "스크립트 실행 중"),
+    ("tool_call", CliActionKind::Tool, "도구 호출 중"),
+    ("function_call", CliActionKind::Tool, "도구 호출 중"),
+    ("turn.started", CliActionKind::Lifecycle, "CLI 실행 시작"),
+    ("thread.started", CliActionKind::Lifecycle, "세션 준비 중"),
+    ("turn.completed", CliActionKind::Lifecycle, "발언 완료"),
+    ("init", CliActionKind::Lifecycle, "세션 준비 중"),
+];
+
+const AUTH_MARKERS: [&str; 9] = [
+    "not logged in",
+    "login required",
+    "please log in",
+    "please login",
+    "authentication required",
+    "not authenticated",
+    "unauthorized",
+    "401",
+    "missing credentials",
+];
+
+const ROUTE_MARKERS: [&str; 9] = [
+    "offline",
+    "network",
+    "fetch failed",
+    "connection refused",
+    "econn",
+    "could not resolve",
+    "model not found",
+    "unknown model",
+    "route unavailable",
+];
+
+const TIMEOUT_MARKERS: [&str; 3] = ["print timeout", "timed out", "timeout exceeded"];
+
+/// Error returned when a parsed CLI response exceeds [`MAX_CLI_REPLY_CHARS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyLimitExceeded;
+
+/// Parsed final summary extracted from captured CLI stdout and `agy` transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliParsedOutput {
+    pub reply: Option<String>,
+    pub reasoning_summary: Option<String>,
+    pub events: Vec<CliEventMetadata>,
+    pub diagnostic: Option<String>,
+    pub has_error_event: bool,
+    pub terminal_success: bool,
+}
+
+/// Extract non-empty `codex` final reply, reasoning summary, and event metadata.
+///
+/// # Errors
+/// Returns [`ReplyLimitExceeded`] if the assembled assistant reply exceeds
+/// [`MAX_CLI_REPLY_CHARS`].
+pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitExceeded> {
+    let mut replies = Vec::new();
+    let mut updated_reply: Option<String> = None;
+    let mut summary_parts = Vec::new();
+    let mut diagnostic: Option<String> = None;
+    let mut events = Vec::new();
+    let mut has_error_event = false;
+    let mut terminal_success = false;
+
+    for event in json_objects(stdout) {
+        let Some(event_type) = event.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let empty = Map::new();
+        let item = event
+            .get("item")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let item_type = item.get("type").and_then(Value::as_str);
+
+        if events.len() < MAX_CLI_EVENTS {
+            let status = event
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| truncate_prefix_chars(s, 80));
+            events.push(CliEventMetadata {
+                sequence: u64::try_from(events.len() + 1).unwrap_or(u64::MAX),
+                event_type: truncate_prefix_chars(event_type, 120),
+                item_type: item_type.map(|s| truncate_prefix_chars(s, 120)),
+                status,
+            });
+        }
+
+        if matches!(event_type, "error" | "turn.failed") {
+            has_error_event = true;
+            diagnostic = extract_diagnostic_str(&event).or(diagnostic);
+        }
+        if event_type == "turn.completed" {
+            let terminal_status = string_field(&event, &["status"]);
+            if matches!(
+                terminal_status.as_deref(),
+                Some("failed" | "error" | "cancelled" | "incomplete")
+            ) {
+                has_error_event = true;
+                diagnostic = extract_diagnostic_str(&event).or(diagnostic);
+            } else {
+                terminal_success = true;
+            }
+        }
+        if item_type == Some("reasoning") {
+            let thought = extract_reasoning_summary(item, true)
+                .or_else(|| extract_reasoning_summary(&event, false));
+            append_unique_thought(&mut summary_parts, thought);
+        }
+        if item_type == Some("agent_message")
+            && let Some(text_value) = string_field(item, &["text", "response"])
+        {
+            if event_type == "item.completed" {
+                replies.push(text_value);
+                terminal_success = true;
+            } else if event_type == "item.updated" {
+                updated_reply = Some(text_value);
+            }
+        }
+    }
+
+    let reply = if !replies.is_empty() {
+        Some(replies.join("\n\n"))
+    } else if terminal_success {
+        updated_reply
+    } else {
+        None
+    };
+
+    if reply
+        .as_ref()
+        .is_some_and(|text| text.chars().count() > MAX_CLI_REPLY_CHARS)
+    {
+        return Err(ReplyLimitExceeded);
+    }
+
+    Ok(CliParsedOutput {
+        reply,
+        reasoning_summary: join_bounded_summaries(&summary_parts),
+        events,
+        diagnostic,
+        has_error_event,
+        terminal_success,
+    })
+}
+
+#[derive(Default)]
+struct AgyParseState {
+    reply: Option<String>,
+    step_reply: Option<String>,
+    delta_chunks: Vec<String>,
+    summary_parts: Vec<String>,
+    conversation_id: Option<String>,
+    diagnostic: Option<String>,
+    events: Vec<CliEventMetadata>,
+    has_error_event: bool,
+    terminal_success: bool,
+}
+
+impl AgyParseState {
+    fn fold_event(&mut self, event: &Map<String, Value>) {
+        let Some(event_type) = string_field(event, &["event", "type"]) else {
+            return;
+        };
+        let step_update = event
+            .get("step_update")
+            .and_then(Value::as_object)
+            .unwrap_or(event);
+        let result_obj = event
+            .get("result")
+            .and_then(Value::as_object)
+            .unwrap_or(event);
+
+        self.conversation_id = string_field(event, &["conversation_id"])
+            .or_else(|| string_field(step_update, &["conversation_id"]))
+            .or_else(|| string_field(result_obj, &["conversation_id"]))
+            .or_else(|| self.conversation_id.take());
+
+        let step_type = step_update.get("step_type").and_then(Value::as_str);
+        let event_status = event.get("status").and_then(Value::as_str).or_else(|| {
+            if event_type == "result" {
+                result_obj.get("status").and_then(Value::as_str)
+            } else {
+                step_update.get("status").and_then(Value::as_str)
+            }
+        });
+
+        if self.events.len() < MAX_CLI_EVENTS {
+            self.events.push(CliEventMetadata {
+                sequence: u64::try_from(self.events.len() + 1).unwrap_or(u64::MAX),
+                event_type: truncate_prefix_chars(&event_type, 120),
+                item_type: step_type.map(|s| truncate_prefix_chars(s, 120)),
+                status: event_status.map(|s| truncate_prefix_chars(s, 80)),
+            });
+        }
+
+        if matches!(event_type.as_str(), "error" | "turn.failed") {
+            self.has_error_event = true;
+            self.diagnostic = extract_diagnostic_str(event).or_else(|| self.diagnostic.take());
+        }
+        if event_type == "step_update" && step_type == Some("thinking") {
+            append_unique_thought(
+                &mut self.summary_parts,
+                extract_reasoning_summary(step_update, true),
+            );
+        }
+        if event_type == "step_update" && step_type == Some("agent_response") {
+            self.step_reply = string_field(step_update, &["response", "text", "content"])
+                .or_else(|| self.step_reply.take());
+            if let Some(delta) = step_update.get("text_delta").and_then(Value::as_str) {
+                self.delta_chunks.push(delta.to_owned());
+            }
+        }
+        if event_type == "result" {
+            self.fold_result_event(result_obj);
+        }
+    }
+
+    fn fold_result_event(&mut self, result_obj: &Map<String, Value>) {
+        self.reply = string_field(result_obj, &["response"]).or_else(|| self.reply.take());
+        append_unique_thought(
+            &mut self.summary_parts,
+            extract_reasoning_summary(result_obj, false),
+        );
+        let result_status = string_field(result_obj, &["status"])
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let error_text = extract_diagnostic_str(result_obj);
+        let denied_note = denied_actions_diagnostic(result_obj);
+        if error_text.is_some()
+            || matches!(
+                result_status.as_str(),
+                "failed" | "error" | "cancelled" | "incomplete"
+            )
+        {
+            self.has_error_event = true;
+            self.diagnostic = error_text.or_else(|| self.diagnostic.take());
+        } else if self.reply.is_some()
+            || (result_status == "success"
+                && (self.step_reply.is_some() || !self.delta_chunks.is_empty()))
+        {
+            self.terminal_success = true;
+        } else if let Some(note) = denied_note {
+            self.diagnostic = Some(note);
+        }
+    }
+}
+
+/// Extract `agy` final reply, thinking summary (including `transcript.jsonl` fallback),
+/// and event metadata.
+///
+/// # Errors
+/// Returns [`ReplyLimitExceeded`] if the assembled assistant reply exceeds
+/// [`MAX_CLI_REPLY_CHARS`].
+pub fn parse_agy_output(
+    stdout: &[u8],
+    agy_home_dir: Option<&Path>,
+) -> Result<CliParsedOutput, ReplyLimitExceeded> {
+    parse_agy_output_inner(stdout, agy_home_dir, false)
+}
+
+/// Extract `agy` output after timeout or background-idle interruption, recovering any
+/// already-completed assistant `agent_response` or terminal `PLANNER_RESPONSE.content`
+/// from `transcript.jsonl` if `agy` stalled before printing its final `result` event.
+///
+/// # Errors
+/// Returns [`ReplyLimitExceeded`] if the recovered assistant reply exceeds
+/// [`MAX_CLI_REPLY_CHARS`].
+pub fn parse_agy_recovery_output(
+    stdout: &[u8],
+    agy_home_dir: Option<&Path>,
+) -> Result<CliParsedOutput, ReplyLimitExceeded> {
+    parse_agy_output_inner(stdout, agy_home_dir, true)
+}
+
+fn parse_agy_output_inner(
+    stdout: &[u8],
+    agy_home_dir: Option<&Path>,
+    recover_transcript_reply: bool,
+) -> Result<CliParsedOutput, ReplyLimitExceeded> {
+    let mut state = AgyParseState::default();
+    for event in json_objects(stdout) {
+        state.fold_event(&event);
+    }
+
+    if state.summary_parts.is_empty() {
+        let (transcript_thoughts, _) =
+            read_agy_conversation_thinking(state.conversation_id.as_deref(), 0, agy_home_dir);
+        for thought in transcript_thoughts {
+            append_unique_thought(&mut state.summary_parts, Some(thought));
+        }
+    }
+
+    let delta_reply = {
+        let joined = state.delta_chunks.concat();
+        if joined.trim().is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
+    };
+    let mut final_reply = state.reply.or(state.step_reply).or(delta_reply);
+    if recover_transcript_reply && final_reply.is_none() {
+        final_reply =
+            read_agy_terminal_planner_reply(state.conversation_id.as_deref(), agy_home_dir);
+    }
+
+    if final_reply
+        .as_ref()
+        .is_some_and(|text| text.chars().count() > MAX_CLI_REPLY_CHARS)
+    {
+        return Err(ReplyLimitExceeded);
+    }
+
+    Ok(CliParsedOutput {
+        reply: final_reply,
+        reasoning_summary: join_bounded_summaries(&state.summary_parts),
+        events: state.events,
+        diagnostic: state.diagnostic,
+        has_error_event: state.has_error_event,
+        terminal_success: state.terminal_success,
+    })
+}
+
+/// Stateful per-run projector turning CLI JSONL lines and `agy` transcript
+/// updates into live [`CliLiveEvent`] payloads.
+#[derive(Debug)]
+pub struct LiveCliStreamProjector {
+    provider: CliProvider,
+    agy_home_dir: Option<PathBuf>,
+    agy_conversation_id: Option<String>,
+    agy_transcript_offset: u64,
+    seen_agy_tool_steps: HashSet<i64>,
+    thinking_blocks: Vec<String>,
+    agy_text_chunks: Vec<String>,
+    agy_has_stdout_reply: bool,
+    agy_has_terminal_transcript_reply: bool,
+}
+
+impl LiveCliStreamProjector {
+    /// Initialize a live projector for the given CLI provider.
+    #[must_use]
+    pub fn new(provider: CliProvider, agy_home_dir: Option<PathBuf>) -> Self {
+        Self {
+            provider,
+            agy_home_dir,
+            agy_conversation_id: None,
+            agy_transcript_offset: 0,
+            seen_agy_tool_steps: HashSet::new(),
+            thinking_blocks: Vec::new(),
+            agy_text_chunks: Vec::new(),
+            agy_has_stdout_reply: false,
+            agy_has_terminal_transcript_reply: false,
+        }
+    }
+
+    /// Decode and project one raw stdout JSONL line using accumulated stream state.
+    pub fn project_line(&mut self, raw_line: &[u8], sequence: u64) -> Option<CliLiveEvent> {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(Value::Object(event)) = serde_json::from_slice::<Value>(trimmed) else {
+            return None;
+        };
+        match self.provider {
+            CliProvider::Codex => self.project_codex(&event, sequence),
+            CliProvider::Agy => self.project_agy(&event, sequence),
+        }
+    }
+
+    /// Poll `agy`'s `transcript.jsonl` for newly appended `PLANNER_RESPONSE.thinking`
+    /// paragraphs between stdout lines.
+    pub fn poll_transcript_event(&mut self, sequence: u64) -> Option<CliLiveEvent> {
+        self.poll_transcript_with_progress(sequence).0
+    }
+
+    /// Poll `agy`'s `transcript.jsonl` for new entries, returning both an optional
+    /// thinking event and whether the transcript byte offset advanced.
+    pub fn poll_transcript_with_progress(&mut self, sequence: u64) -> (Option<CliLiveEvent>, bool) {
+        if self.provider != CliProvider::Agy || self.agy_conversation_id.is_none() {
+            return (None, false);
+        }
+        let empty = Map::new();
+        let (thinking_changed, offset_advanced) = self.sync_agy_transcript(&empty, &empty);
+        if !thinking_changed {
+            return (None, offset_advanced);
+        }
+        (
+            Some(CliLiveEvent {
+                sequence,
+                event_type: "step_update".to_owned(),
+                item_type: Some("thinking".to_owned()),
+                status: Some("ACTIVE".to_owned()),
+                action_kind: CliActionKind::Thinking,
+                action_label: "추론 정리 중".to_owned(),
+                detail: None,
+                reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
+                text_preview: None,
+            }),
+            offset_advanced,
+        )
+    }
+
+    /// Return whether an `agy` run already produced a substantive assistant reply
+    /// via stdout events or a terminal `PLANNER_RESPONSE` in `transcript.jsonl`.
+    pub fn check_agy_reply_ready(&mut self) -> bool {
+        if self.provider != CliProvider::Agy {
+            return false;
+        }
+        if self.agy_has_stdout_reply
+            || !self.agy_text_chunks.is_empty()
+            || self.agy_has_terminal_transcript_reply
+        {
+            return true;
+        }
+        if read_agy_terminal_planner_reply(
+            self.agy_conversation_id.as_deref(),
+            self.agy_home_dir.as_deref(),
+        )
+        .is_some()
+        {
+            self.agy_has_terminal_transcript_reply = true;
+            return true;
+        }
+        false
+    }
+
+    /// Return the accumulated reasoning summary collected during live streaming.
+    #[must_use]
+    pub fn current_reasoning_summary(&self) -> Option<String> {
+        join_bounded_summaries(&self.thinking_blocks)
+    }
+
+    fn sync_agy_transcript(
+        &mut self,
+        event: &Map<String, Value>,
+        nested: &Map<String, Value>,
+    ) -> (bool, bool) {
+        let cid = string_field(event, &["conversation_id"])
+            .or_else(|| string_field(nested, &["conversation_id"]))
+            .or_else(|| self.agy_conversation_id.clone());
+        self.agy_conversation_id.clone_from(&cid);
+        let prev_offset = self.agy_transcript_offset;
+        let (new_thoughts, next_offset) = read_agy_conversation_thinking(
+            cid.as_deref(),
+            self.agy_transcript_offset,
+            self.agy_home_dir.as_deref(),
+        );
+        self.agy_transcript_offset = next_offset;
+        let offset_advanced = next_offset > prev_offset;
+        let thinking_changed = append_distinct_blocks(&mut self.thinking_blocks, new_thoughts);
+        (thinking_changed, offset_advanced)
+    }
+
+    fn project_codex(&mut self, event: &Map<String, Value>, sequence: u64) -> Option<CliLiveEvent> {
+        let event_type = string_field(event, &["type"])?;
+        let empty = Map::new();
+        let item = event
+            .get("item")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let item_type = string_field(item, &["type"]);
+        let status_val =
+            string_field(event, &["status"]).or_else(|| string_field(item, &["status"]));
+        let (action_kind, action_label) = classify_live_action(&event_type, item_type.as_deref());
+
+        if action_kind == CliActionKind::Thinking {
+            let thought = extract_reasoning_summary(item, true)
+                .or_else(|| extract_reasoning_summary(event, false));
+            if let Some(text) = thought {
+                append_distinct_blocks(&mut self.thinking_blocks, vec![text]);
+            }
+        }
+        let text_preview = if action_kind == CliActionKind::Writing {
+            extract_raw_writing_text(item)
+        } else {
+            None
+        };
+
+        Some(CliLiveEvent {
+            sequence,
+            event_type: truncate_prefix_chars(&event_type, 120),
+            item_type: item_type.map(|s| truncate_prefix_chars(&s, 120)),
+            status: status_val.map(|s| truncate_prefix_chars(&s, 80)),
+            action_kind,
+            action_label: action_label.to_owned(),
+            detail: extract_action_detail(item, action_kind),
+            reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
+            text_preview,
+        })
+    }
+
+    fn project_agy(&mut self, event: &Map<String, Value>, sequence: u64) -> Option<CliLiveEvent> {
+        let event_type = string_field(event, &["event", "type"])?;
+        let nested = if event_type == "result" {
+            event.get("result")
+        } else {
+            event.get("step_update")
+        }
+        .and_then(Value::as_object)
+        .unwrap_or(event);
+
+        let (has_new_transcript_thought, _) = self.sync_agy_transcript(event, nested);
+        let raw_step_type = string_field(nested, &["step_type", "type"]);
+        let step_index = nested.get("step_index").and_then(Value::as_i64);
+        let status_val =
+            string_field(event, &["status"]).or_else(|| string_field(nested, &["status", "state"]));
+        let state_upper = status_val
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+
+        if should_skip_duplicate_agy_tool(
+            raw_step_type.as_deref(),
+            step_index,
+            &state_upper,
+            &mut self.seen_agy_tool_steps,
+        ) && !has_new_transcript_thought
+        {
+            return None;
+        }
+
+        let (step_type, detail_payload) = resolve_agy_step_target(nested);
+        let (action_kind, action_label) = classify_live_action(&event_type, step_type.as_deref());
+
+        if let Some(inline_thought) =
+            extract_reasoning_summary(nested, action_kind == CliActionKind::Thinking)
+                .or_else(|| extract_reasoning_summary(event, false))
+        {
+            append_distinct_blocks(&mut self.thinking_blocks, vec![inline_thought]);
+        }
+
+        let text_preview = if action_kind == CliActionKind::Writing {
+            if string_field(nested, &["response", "text", "content", "text_delta"]).is_some() {
+                self.agy_has_stdout_reply = true;
+            }
+            accumulate_agy_writing_text(nested, &mut self.agy_text_chunks)
+        } else {
+            None
+        };
+        let (effective_kind, effective_label) =
+            if action_kind == CliActionKind::Writing && text_preview.is_none() {
+                (CliActionKind::Thinking, "추론 정리 중")
+            } else {
+                (action_kind, action_label)
+            };
+
+        Some(CliLiveEvent {
+            sequence,
+            event_type: truncate_prefix_chars(&event_type, 120),
+            item_type: step_type.map(|s| truncate_prefix_chars(&s, 120)),
+            status: status_val.map(|s| truncate_prefix_chars(&s, 80)),
+            action_kind: effective_kind,
+            action_label: effective_label.to_owned(),
+            detail: extract_action_detail(detail_payload, effective_kind),
+            reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
+            text_preview,
+        })
+    }
+}
+
+/// Read newly appended `PLANNER_RESPONSE.thinking` paragraphs from an `agy`
+/// conversation `transcript.jsonl` starting at `byte_offset`.
+#[must_use]
+pub fn read_agy_conversation_thinking(
+    conversation_id: Option<&str>,
+    byte_offset: u64,
+    home_dir: Option<&Path>,
+) -> (Vec<String>, u64) {
+    let Some(raw_cid) = conversation_id else {
+        return (Vec::new(), byte_offset);
+    };
+    let Some(transcript_path) = resolve_agy_transcript_path(raw_cid, home_dir) else {
+        return (Vec::new(), byte_offset);
+    };
+    let Ok(mut file) = File::open(transcript_path) else {
+        return (Vec::new(), byte_offset);
+    };
+    if file.seek(SeekFrom::Start(byte_offset)).is_err() {
+        return (Vec::new(), byte_offset);
+    }
+    let mut chunk = Vec::new();
+    let mut bounded = file.take(u64::try_from(MAX_CLI_STDOUT_BYTES).unwrap_or(u64::MAX));
+    if bounded.read_to_end(&mut chunk).is_err() {
+        return (Vec::new(), byte_offset);
+    }
+    let Some(last_newline) = chunk.iter().rposition(|b| *b == b'\n') else {
+        return (Vec::new(), byte_offset);
+    };
+    let complete_bytes = &chunk[..=last_newline];
+    let thoughts = parse_transcript_thinking_lines(complete_bytes);
+    let next_offset = byte_offset.saturating_add(u64::try_from(complete_bytes.len()).unwrap_or(0));
+    (thoughts, next_offset)
+}
+
+fn resolve_agy_transcript_path(conversation_id: &str, home_dir: Option<&Path>) -> Option<PathBuf> {
+    let parsed = Uuid::parse_str(conversation_id.trim()).ok()?;
+    let canonical_id = parsed.hyphenated().to_string();
+    let env_home;
+    let base_home = if let Some(dir) = home_dir {
+        dir
+    } else {
+        env_home = std::env::var_os("HOME").map(PathBuf::from);
+        env_home.as_deref()?
+    };
+    let candidates = [
+        base_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(&canonical_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+        base_home
+            .join(".gemini")
+            .join("antigravity")
+            .join("brain")
+            .join(&canonical_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    ];
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+/// Read the latest completed terminal `PLANNER_RESPONSE.content` from an `agy`
+/// `transcript.jsonl`, returning `Some` only if the most recent `PLANNER_RESPONSE`
+/// ended cleanly (`status == "DONE"`, empty `tool_calls`) after any `USER_INPUT`.
+#[must_use]
+pub fn read_agy_terminal_planner_reply(
+    conversation_id: Option<&str>,
+    home_dir: Option<&Path>,
+) -> Option<String> {
+    let raw_cid = conversation_id?;
+    let transcript_path = resolve_agy_transcript_path(raw_cid, home_dir)?;
+    let mut file = File::open(transcript_path).ok()?;
+    let cap = u64::try_from(MAX_CLI_STDOUT_BYTES).unwrap_or(u64::MAX);
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    let seek_from = len.saturating_sub(cap);
+    if seek_from > 0 && file.seek(SeekFrom::Start(seek_from)).is_err() {
+        return None;
+    }
+    let mut chunk = Vec::new();
+    let mut bounded = file.take(cap);
+    if bounded.read_to_end(&mut chunk).is_err() {
+        return None;
+    }
+    let tail_slice = if seek_from > 0 {
+        chunk
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(&[][..], |idx| &chunk[idx + 1..])
+    } else {
+        &chunk[..]
+    };
+    parse_transcript_terminal_reply(tail_slice)
+}
+
+fn parse_transcript_terminal_reply(raw_chunk: &[u8]) -> Option<String> {
+    let mut latest_reply: Option<String> = None;
+    for raw_line in raw_chunk.split(|b| *b == b'\n') {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(step_type) = obj.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if step_type == "USER_INPUT" {
+            latest_reply = None;
+            continue;
+        }
+        if step_type != "PLANNER_RESPONSE" {
+            continue;
+        }
+        let status_done = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("DONE"));
+        let has_tool_calls = matches!(
+            obj.get("tool_calls"),
+            Some(Value::Array(calls)) if !calls.is_empty()
+        );
+        if status_done && !has_tool_calls {
+            latest_reply = string_field(&obj, &["content", "response", "text"]);
+        } else {
+            latest_reply = None;
+        }
+    }
+    latest_reply
+}
+
+fn parse_transcript_thinking_lines(raw_chunk: &[u8]) -> Vec<String> {
+    let mut extracted = Vec::new();
+    for raw_line in raw_chunk.split(|b| *b == b'\n') {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(step_type) = obj.get("type").and_then(Value::as_str)
+            && step_type != "PLANNER_RESPONSE"
+        {
+            continue;
+        }
+        if let Some(thinking) = obj.get("thinking").and_then(Value::as_str) {
+            let cleaned = thinking.trim();
+            if !cleaned.is_empty() {
+                extracted.push(cleaned.to_owned());
+            }
+        }
+    }
+    extracted
+}
+
+/// Identify CLI login/authentication errors from diagnostic output.
+#[must_use]
+pub fn is_auth_diagnostic(diagnostic: Option<&str>) -> bool {
+    let Some(text) = diagnostic else {
+        return false;
+    };
+    let lowered = text.to_ascii_lowercase();
+    AUTH_MARKERS.iter().any(|marker| lowered.contains(marker))
+}
+
+/// Identify offline or unreachable model-route errors from diagnostic output.
+#[must_use]
+pub fn is_route_diagnostic(diagnostic: Option<&str>) -> bool {
+    let Some(text) = diagnostic else {
+        return false;
+    };
+    let lowered = text.to_ascii_lowercase();
+    ROUTE_MARKERS.iter().any(|marker| lowered.contains(marker))
+}
+
+/// Identify CLI timeout errors (e.g. `agy --print-timeout`) from diagnostic output.
+#[must_use]
+pub fn is_timeout_diagnostic(diagnostic: Option<&str>) -> bool {
+    let Some(text) = diagnostic else {
+        return false;
+    };
+    let lowered = text.to_ascii_lowercase();
+    TIMEOUT_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+}
+
+/// Map raw CLI failure diagnostics to `(ExecutionStatus, CliErrorCode)`.
+#[must_use]
+pub fn classify_cli_failure(diagnostic: Option<&str>) -> (ExecutionStatus, CliErrorCode) {
+    if is_auth_diagnostic(diagnostic) {
+        return (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired);
+    }
+    if is_route_diagnostic(diagnostic) {
+        return (ExecutionStatus::Failed, CliErrorCode::CliRouteUnavailable);
+    }
+    if is_timeout_diagnostic(diagnostic) {
+        return (ExecutionStatus::Failed, CliErrorCode::CliTimeout);
+    }
+    (ExecutionStatus::Failed, CliErrorCode::CliFailed)
+}
+
+fn json_objects(stdout: &[u8]) -> impl Iterator<Item = Map<String, Value>> + '_ {
+    let text = String::from_utf8_lossy(stdout);
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    lines.into_iter().filter_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(map)) => Some(map),
+            _ => None,
+        }
+    })
+}
+
+fn string_field(obj: &Map<String, Value>, fields: &[&str]) -> Option<String> {
+    for field in fields {
+        if let Some(Value::String(s)) = obj.get(*field) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_diagnostic_str(obj: &Map<String, Value>) -> Option<String> {
+    for field in ["message", "error"] {
+        match obj.get(field) {
+            Some(Value::String(s)) if !s.trim().is_empty() => return Some(s.trim().to_owned()),
+            Some(Value::Object(nested)) => {
+                if let Some(msg) = string_field(nested, &["message", "error", "detail"]) {
+                    return Some(msg);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_reasoning_summary(obj: &Map<String, Value>, include_body: bool) -> Option<String> {
+    let summary = if include_body {
+        string_field(
+            obj,
+            &[
+                "reasoning_summary",
+                "thinking_summary",
+                "summary",
+                "thinking",
+                "thinking_delta",
+                "text",
+            ],
+        )
+    } else {
+        string_field(obj, &["reasoning_summary", "thinking_summary", "summary"])
+    };
+    summary.map(|s| truncate_prefix_chars(&s, MAX_CLI_SUMMARY_CHARS))
+}
+
+fn append_unique_thought(parts: &mut Vec<String>, candidate: Option<String>) {
+    let Some(text) = candidate else {
+        return;
+    };
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    if parts.last().map(String::as_str) != Some(cleaned) {
+        parts.push(cleaned.to_owned());
+    }
+}
+
+fn append_distinct_blocks(target: &mut Vec<String>, candidates: Vec<String>) -> bool {
+    let mut changed = false;
+    for item in candidates {
+        let cleaned = item.trim();
+        if !cleaned.is_empty() && target.last().map(String::as_str) != Some(cleaned) {
+            target.push(cleaned.to_owned());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn join_bounded_summaries(parts: &[String]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("\n\n");
+    Some(truncate_suffix_chars(&joined, MAX_CLI_SUMMARY_CHARS))
+}
+
+fn denied_actions_diagnostic(result_obj: &Map<String, Value>) -> Option<String> {
+    let raw = result_obj.get("denied_actions")?.as_array()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = raw
+        .iter()
+        .filter_map(Value::as_object)
+        .take(4)
+        .map(|entry| {
+            string_field(entry, &["display_name", "action"]).unwrap_or_else(|| "tool".to_owned())
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!("denied_actions: {}", names.join(", ")))
+}
+
+fn classify_live_action(
+    event_type: &str,
+    item_type: Option<&str>,
+) -> (CliActionKind, &'static str) {
+    let token = item_type.unwrap_or(event_type).trim().to_ascii_lowercase();
+    for (exact, kind, label) in EXACT_ACTION_MAP {
+        if token == exact {
+            return (kind, label);
+        }
+    }
+    if ["search", "web", "browser", "fetch", "url"]
+        .iter()
+        .any(|kw| token.contains(kw))
+    {
+        return (CliActionKind::Search, "웹 검색 중");
+    }
+    if [
+        "file", "read", "grep", "find", "command", "shell", "list_dir", "view",
+    ]
+    .iter()
+    .any(|kw| token.contains(kw))
+    {
+        return (CliActionKind::Files, "프로젝트 파일 확인 중");
+    }
+    if ["reason", "think"].iter().any(|kw| token.contains(kw)) {
+        return (CliActionKind::Thinking, "추론 정리 중");
+    }
+    if ["message", "response", "reply"]
+        .iter()
+        .any(|kw| token.contains(kw))
+    {
+        return (CliActionKind::Writing, "발언 작성 중");
+    }
+    if ["tool", "mcp", "skill"].iter().any(|kw| token.contains(kw)) {
+        return (CliActionKind::Tool, "도구 호출 중");
+    }
+    (CliActionKind::Lifecycle, "CLI 작업 진행 중")
+}
+
+fn extract_action_detail(
+    payload: &Map<String, Value>,
+    action_kind: CliActionKind,
+) -> Option<String> {
+    let raw = match action_kind {
+        CliActionKind::Search => {
+            string_field(payload, &["query", "Query", "search_query", "url", "Url"]).or_else(|| {
+                payload
+                    .get("action")
+                    .and_then(Value::as_object)
+                    .and_then(|action| string_field(action, &["query", "search_query", "url"]))
+            })
+        }
+        CliActionKind::Files => string_field(
+            payload,
+            &[
+                "Path",
+                "path",
+                "file_path",
+                "DirectoryPath",
+                "CommandLine",
+                "command",
+                "cmd",
+            ],
+        )
+        .or_else(|| extract_command_array(payload.get("command")))
+        .or_else(|| extract_file_change_paths(payload))
+        .or_else(|| {
+            payload
+                .get("action")
+                .and_then(Value::as_object)
+                .and_then(|action| {
+                    string_field(action, &["command", "cmd", "path", "file_path"])
+                        .or_else(|| extract_command_array(action.get("command")))
+                })
+        }),
+        CliActionKind::Tool => extract_tool_detail(payload),
+        CliActionKind::Thinking | CliActionKind::Writing | CliActionKind::Lifecycle => return None,
+    }?;
+    let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.is_empty() {
+        return None;
+    }
+    Some(truncate_prefix_chars(&single_line, MAX_STREAM_DETAIL_CHARS))
+}
+
+fn extract_command_array(value: Option<&Value>) -> Option<String> {
+    let parts: Vec<&str> = value?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn extract_file_change_paths(payload: &Map<String, Value>) -> Option<String> {
+    let paths: Vec<String> = payload
+        .get("changes")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|entry| string_field(entry, &["path", "file_path"]))
+        .take(4)
+        .collect();
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths.join(", "))
+    }
+}
+
+fn extract_tool_detail(payload: &Map<String, Value>) -> Option<String> {
+    let server = string_field(payload, &["server", "server_name"]);
+    let tool = string_field(payload, &["tool", "tool_name", "name"]);
+    match (server, tool) {
+        (Some(srv), Some(name)) => Some(format!("{srv}.{name}")),
+        (_, Some(name)) => Some(name),
+        (Some(srv), None) => Some(srv),
+        (None, None) => string_field(payload, &["code", "input", "summary", "text"]),
+    }
+}
+
+fn extract_raw_writing_text(payload: &Map<String, Value>) -> Option<String> {
+    for field in ["text", "response", "content", "text_delta"] {
+        if let Some(Value::String(candidate)) = payload.get(field)
+            && !candidate.is_empty()
+        {
+            return Some(truncate_suffix_chars(
+                candidate,
+                MAX_STREAM_TEXT_PREVIEW_CHARS,
+            ));
+        }
+    }
+    None
+}
+
+fn accumulate_agy_writing_text(
+    nested: &Map<String, Value>,
+    chunks: &mut Vec<String>,
+) -> Option<String> {
+    if let Some(Value::String(delta)) = nested.get("text_delta")
+        && !delta.is_empty()
+    {
+        chunks.push(delta.clone());
+    }
+    let snapshot = if chunks.is_empty() {
+        extract_raw_writing_text(nested)
+    } else {
+        Some(chunks.concat())
+    }?;
+    if snapshot.trim().is_empty() {
+        return None;
+    }
+    Some(truncate_suffix_chars(
+        &snapshot,
+        MAX_STREAM_TEXT_PREVIEW_CHARS,
+    ))
+}
+
+fn resolve_agy_step_target(nested: &Map<String, Value>) -> (Option<String>, &Map<String, Value>) {
+    let step_type = string_field(nested, &["step_type", "type"]);
+    let tool_name = string_field(nested, &["tool_name"]);
+    if let Some(tool_info) = nested.get("tool_info").and_then(Value::as_object) {
+        let detail_payload = tool_info
+            .get("parameters")
+            .and_then(Value::as_object)
+            .unwrap_or(tool_info);
+        return (tool_name.or(step_type), detail_payload);
+    }
+    (tool_name.or(step_type), nested)
+}
+
+fn should_skip_duplicate_agy_tool(
+    raw_step_type: Option<&str>,
+    step_index: Option<i64>,
+    state_upper: &str,
+    seen_tool_steps: &mut HashSet<i64>,
+) -> bool {
+    let (Some("tool"), Some(idx)) = (raw_step_type, step_index) else {
+        return false;
+    };
+    if state_upper == "ACTIVE" {
+        seen_tool_steps.insert(idx);
+        return false;
+    }
+    state_upper == "DONE" && seen_tool_steps.contains(&idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::path_guard::TempIsolatedCwd;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn parse_codex_output_extracts_reply_reasoning_and_error_diagnostics() -> TestResult {
+        let sample = concat!(
+            r#"{"type":"thread.started","thread_id":"t-1"}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"type":"reasoning","text":"checking crates"}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"All good."}}"#,
+            "\n",
+            r#"{"type":"turn.completed"}"#,
+            "\n",
+        );
+        let parsed = parse_codex_output(sample.as_bytes()).map_err(|_| "reply limit")?;
+        assert!(parsed.terminal_success);
+        assert!(!parsed.has_error_event);
+        assert_eq!(parsed.reply.as_deref(), Some("All good."));
+        assert_eq!(parsed.reasoning_summary.as_deref(), Some("checking crates"));
+        assert_eq!(parsed.events.len(), 4);
+
+        let err_sample = r#"{"type":"turn.failed","error":{"message":"401 Unauthorized"}}"#;
+        let err_parsed = parse_codex_output(err_sample.as_bytes()).map_err(|_| "reply limit")?;
+        assert!(err_parsed.has_error_event);
+        assert_eq!(
+            classify_cli_failure(err_parsed.diagnostic.as_deref()),
+            (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn project_codex_surfaces_file_change_web_search_mcp_and_code_mode_tools() -> TestResult {
+        let mut projector = LiveCliStreamProjector::new(CliProvider::Codex, None);
+        let cases: [(&str, CliActionKind, &str); 7] = [
+            (
+                r#"{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"crates/a.rs","kind":"update"},{"path":"crates/b.rs","kind":"create"}]}}"#,
+                CliActionKind::Files,
+                "crates/a.rs, crates/b.rs",
+            ),
+            (
+                r#"{"type":"item.started","item":{"type":"web_search","query":"rust 1.98 release"}}"#,
+                CliActionKind::Search,
+                "rust 1.98 release",
+            ),
+            (
+                r#"{"type":"item.started","item":{"type":"web_search_call","action":{"query":"codex features list"}}}"#,
+                CliActionKind::Search,
+                "codex features list",
+            ),
+            (
+                r#"{"type":"item.started","item":{"type":"mcp_tool_call","server":"codegraph","tool":"callers"}}"#,
+                CliActionKind::Tool,
+                "codegraph.callers",
+            ),
+            (
+                r#"{"type":"item.started","item":{"type":"code_mode","code":"const x = 1;\nconsole.log(x);"}}"#,
+                CliActionKind::Tool,
+                "const x = 1; console.log(x);",
+            ),
+            (
+                r#"{"type":"item.started","item":{"type":"js_repl","input":"2 + 2"}}"#,
+                CliActionKind::Tool,
+                "2 + 2",
+            ),
+            (
+                r#"{"type":"item.started","item":{"type":"custom_tool_call","name":"apply_patch"}}"#,
+                CliActionKind::Tool,
+                "apply_patch",
+            ),
+        ];
+
+        for (idx, (line, expected_kind, expected_detail)) in cases.iter().enumerate() {
+            let evt = projector
+                .project_line(line.as_bytes(), u64::try_from(idx + 1)?)
+                .ok_or("expected projected Codex event")?;
+            assert_eq!(evt.action_kind, *expected_kind);
+            assert_eq!(evt.detail.as_deref(), Some(*expected_detail));
+        }
+
+        let shell_evt = projector
+            .project_line(
+                br#"{"type":"item.started","item":{"type":"local_shell_call","action":{"command":["cargo","test","-p","heterarchy-runner-core"]}}}"#,
+                8,
+            )
+            .ok_or("expected local_shell_call event")?;
+        assert_eq!(shell_evt.action_kind, CliActionKind::Files);
+        assert_eq!(
+            shell_evt.detail.as_deref(),
+            Some("cargo test -p heterarchy-runner-core")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_agy_output_and_projector_tail_transcript_thinking() -> TestResult {
+        let home = TempIsolatedCwd::new("heterarchy-agy-home-")?;
+        let cid = "11111111-2222-4333-8444-555555555555";
+        let logs_dir = home
+            .path()
+            .join(".gemini")
+            .join("antigravity")
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs_dir)?;
+        let transcript = logs_dir.join("transcript.jsonl");
+        fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"USER_INPUT","content":"hello"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","thinking":"First thought from transcript"}"#,
+                "\n",
+            ),
+        )?;
+
+        let mut projector =
+            LiveCliStreamProjector::new(CliProvider::Agy, Some(home.path().to_path_buf()));
+        let init_line = format!(
+            r#"{{"event":"init","conversation_id":"{cid}","init":{{"model":"gemini-4-hydrogen"}}}}"#
+        );
+        let first_evt = projector
+            .project_line(init_line.as_bytes(), 1)
+            .ok_or("expected init event")?;
+        assert_eq!(
+            first_evt.reasoning_summary.as_deref(),
+            Some("First thought from transcript")
+        );
+
+        // Append a second thinking block and poll between stdout lines.
+        let mut content = fs::read_to_string(&transcript)?;
+        content
+            .push_str(r#"{"type":"PLANNER_RESPONSE","thinking":"Second thought while running"}"#);
+        content.push('\n');
+        fs::write(&transcript, content)?;
+
+        let polled = projector
+            .poll_transcript_event(2)
+            .ok_or("expected polled thinking event")?;
+        assert_eq!(polled.action_kind, CliActionKind::Thinking);
+        assert_eq!(
+            polled.reasoning_summary.as_deref(),
+            Some("First thought from transcript\n\nSecond thought while running")
+        );
+
+        // Duplicate DONE tool step suppression.
+        let tool_active = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"status":"ACTIVE","tool_name":"read_file","tool_info":{"parameters":{"path":"src/lib.rs"}}}}"#;
+        let tool_done = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"status":"DONE","tool_name":"read_file"}}"#;
+        let active_evt = projector
+            .project_line(tool_active.as_bytes(), 3)
+            .ok_or("expected active tool")?;
+        assert_eq!(active_evt.action_kind, CliActionKind::Files);
+        assert_eq!(active_evt.detail.as_deref(), Some("src/lib.rs"));
+        assert!(projector.project_line(tool_done.as_bytes(), 4).is_none());
+
+        let stdout = format!(
+            "{init_line}\n{{\"event\":\"result\",\"conversation_id\":\"{cid}\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Done!\"}}}}\n"
+        );
+        let parsed =
+            parse_agy_output(stdout.as_bytes(), Some(home.path())).map_err(|_| "reply limit")?;
+        assert!(parsed.terminal_success);
+        assert_eq!(parsed.reply.as_deref(), Some("Done!"));
+        assert_eq!(
+            parsed.reasoning_summary.as_deref(),
+            Some("First thought from transcript\n\nSecond thought while running")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failure_classifier_distinguishes_auth_route_timeout_and_generic() {
+        assert_eq!(
+            classify_cli_failure(Some("Error: Please login first")),
+            (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired)
+        );
+        assert_eq!(
+            classify_cli_failure(Some("fetch failed: ECONNREFUSED 127.0.0.1")),
+            (ExecutionStatus::Failed, CliErrorCode::CliRouteUnavailable)
+        );
+        assert_eq!(
+            classify_cli_failure(Some("[agy] print timeout after 5m0s")),
+            (ExecutionStatus::Failed, CliErrorCode::CliTimeout)
+        );
+        assert_eq!(
+            classify_cli_failure(Some("syntax error")),
+            (ExecutionStatus::Failed, CliErrorCode::CliFailed)
+        );
+    }
+
+    #[test]
+    fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_tool_step() -> TestResult
+    {
+        let home = TempIsolatedCwd::new("heterarchy-agy-recover-")?;
+        let cid = "22222222-3333-4444-8555-666666666666";
+        let logs_dir = home
+            .path()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs_dir)?;
+        let transcript = logs_dir.join("transcript.jsonl");
+        let init_line = format!(r#"{{"event":"init","conversation_id":"{cid}"}}"#);
+
+        // Case 1: Latest PLANNER_RESPONSE still has pending tool_calls -> must NOT recover intermediate text.
+        fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"Interim preamble","tool_calls":[{"name":"run_command"}]}"#,
+                "\n",
+            ),
+        )?;
+        let no_reply = parse_agy_recovery_output(init_line.as_bytes(), Some(home.path()))
+            .map_err(|_| "reply limit")?;
+        assert_eq!(no_reply.reply, None);
+
+        // Case 2: Subsequent DONE PLANNER_RESPONSE with no tool_calls -> recovers final answer cleanly.
+        let mut content = fs::read_to_string(&transcript)?;
+        content.push_str(
+            r#"{"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Final synthesis","content":"Recovered final answer"}"#,
+        );
+        content.push('\n');
+        fs::write(&transcript, content)?;
+        let recovered = parse_agy_recovery_output(init_line.as_bytes(), Some(home.path()))
+            .map_err(|_| "reply limit")?;
+        assert_eq!(recovered.reply.as_deref(), Some("Recovered final answer"));
+        assert_eq!(
+            recovered.reasoning_summary.as_deref(),
+            Some("Final synthesis")
+        );
+        Ok(())
+    }
+}
