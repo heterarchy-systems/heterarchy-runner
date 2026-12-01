@@ -1,0 +1,30 @@
+[package]
+name = "heterarchy-runner-backend"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "heterarchy-runner"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+futures-core.workspace = true
+heterarchy-runner-core = { path = "../heterarchy-runner-core" }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
