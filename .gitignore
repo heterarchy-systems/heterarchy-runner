@@ -1,0 +1,45 @@
+# Cargo build output
+target/
+debug/
+
+# Cargo/rustfmt tooling
+**/*.rs.bk
+**/mutants.out*/
+
+# Local ChatGPT-to-repository runtime state
+.chatgpt2codex/
+
+# macOS
+.DS_Store
+
+# IDE-local state
+.idea/
+.vscode/
+
+# Release packaging output
+build/
+dist/
+docs/**
+!docs/home-transfer-source-dispatch.md
+PRODUCT.md
+.codex/
+.impeccable/
+.omx/
+opencode.json
+.opencode
+DESIGN.md
+
+# Private repository-local agent harness
+/.agents/
+
+# Private Forge runtime state
+/.heterarchy-forge/
+/.heterarchy-forge.init.*/
+.heterarchy-forge/
+.codegraph/
+# Local agent harness material — never pushed
+.agents/
+
+# Authenticated CI-only private Harness staging
+/.ci-private-harness-input/
+/.ci-private-harness-state
