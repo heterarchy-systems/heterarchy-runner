@@ -1,5 +1,5 @@
-//! Deterministic `codex` and `agy` CLI `argv` synthesis, reasoning tier
-//! normalization, permission/sandbox flag construction, and host environment scrubbing.
+//! Deterministic `codex`, `agy`, and `claude` CLI `argv` synthesis, reasoning
+//! tier normalization, permission/sandbox flag construction, and host environment scrubbing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -16,7 +16,10 @@ use crate::types::{
 };
 
 /// Host environment variable allowlist retained after `env_clear()`.
-pub const ALLOWLISTED_HOST_ENV_KEYS: [&str; 4] = ["HOME", "LANG", "PATH", "TMPDIR"];
+/// `USER` and `LOGNAME` are required by macOS Keychain-backed CLIs (such as
+/// Claude Code) to resolve the current user's credential entry.
+pub const ALLOWLISTED_HOST_ENV_KEYS: [&str; 6] =
+    ["HOME", "LANG", "LOGNAME", "PATH", "TMPDIR", "USER"];
 
 const AGY_READ_ONLY_WORKSPACE_ALLOW_RULES: [&str; 23] = [
     "command(ls)",
@@ -82,12 +85,20 @@ const AGY_CANONICAL_MODEL_FAMILIES: [&str; 6] = [
 
 const AGY_BAKED_EFFORT_SUFFIXES: [&str; 4] = ["-low", "-medium", "-high", "-xhigh"];
 
-/// Canonicalize effort-suffixed Antigravity (`agy`) model IDs into the base
-/// model ID required when `--effort <tier>` is passed alongside `--model`.
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &value[prefix.len()..])
+}
+
+/// Canonicalize Antigravity (`agy`) model IDs by stripping optional `"agy/"`
+/// namespace and baked effort suffixes into the base model ID required when
+/// `--effort <tier>` is passed alongside `--model`.
 #[must_use]
 pub fn normalize_agy_model_id(model_id: &str) -> String {
     let trimmed = model_id.trim();
-    let lowered = trimmed.to_ascii_lowercase();
+    let stripped = strip_ascii_prefix_ignore_case(trimmed, "agy/").unwrap_or(trimmed);
+    let lowered = stripped.to_ascii_lowercase();
     for family in AGY_CANONICAL_MODEL_FAMILIES {
         if lowered == family {
             return family.to_owned();
@@ -98,11 +109,21 @@ pub fn normalize_agy_model_id(model_id: &str) -> String {
             return family.to_owned();
         }
     }
-    trimmed.to_owned()
+    stripped.to_owned()
 }
 
-/// Normalize reasoning effect labels (`extra` / `ultra` / `max` / `xhigh`) for
-/// the target CLI/model.
+/// Canonicalize Claude Code (`claude`) model IDs by stripping an optional
+/// `"claude/"` namespace prefix.
+#[must_use]
+pub fn normalize_claude_model_id(model_id: &str) -> String {
+    let trimmed = model_id.trim();
+    strip_ascii_prefix_ignore_case(trimmed, "claude/")
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+/// Normalize reasoning effect labels (`minimal` / `extra` / `ultra` / `max` / `xhigh`)
+/// for the target CLI/model.
 #[must_use]
 pub fn normalize_reasoning_effect(provider: CliProvider, model_id: &str, effect: &str) -> String {
     match provider {
@@ -127,6 +148,25 @@ pub fn normalize_reasoning_effect(provider: CliProvider, model_id: &str, effect:
                 }
             } else {
                 effect.to_owned()
+            }
+        }
+        CliProvider::Claude => {
+            if effect.eq_ignore_ascii_case("minimal") {
+                "low".to_owned()
+            } else if effect.eq_ignore_ascii_case("extra") {
+                "xhigh".to_owned()
+            } else if effect.eq_ignore_ascii_case("ultra") {
+                "max".to_owned()
+            } else {
+                let lowered = effect.to_ascii_lowercase();
+                if matches!(
+                    lowered.as_str(),
+                    "low" | "medium" | "high" | "xhigh" | "max"
+                ) {
+                    lowered
+                } else {
+                    effect.to_owned()
+                }
             }
         }
     }
@@ -289,6 +329,19 @@ pub fn build_cli_invocation_with_images_and_excluded(
                 enable_web_search,
                 has_workspace_cwd,
                 timeout_ms,
+                image_paths,
+                &existing_roots,
+                prompt,
+            )
+        }
+        CliProvider::Claude => {
+            let canonical_model = normalize_claude_model_id(model_id);
+            build_claude_argv(
+                &canonical_model,
+                &reasoning,
+                approval_mode,
+                enable_web_search,
+                has_workspace_cwd,
                 image_paths,
                 &existing_roots,
                 prompt,
@@ -485,6 +538,107 @@ fn build_agy_argv(
         }
     }
 
+    append_deduped_image_add_dirs(&mut args, image_paths);
+
+    let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "read_file");
+    args.push(OsString::from(format!("--print={formatted_prompt}")));
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_claude_argv(
+    model_id: &str,
+    reasoning_effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    image_paths: &[PathBuf],
+    existing_excluded_roots: &[PathBuf],
+    prompt: &str,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("-p"),
+        OsString::from("--output-format"),
+        OsString::from("stream-json"),
+        OsString::from("--verbose"),
+        OsString::from("--safe-mode"),
+        OsString::from("--no-session-persistence"),
+        OsString::from("--model"),
+        OsString::from(model_id),
+        OsString::from("--effort"),
+        OsString::from(reasoning_effect),
+    ];
+
+    match approval_mode {
+        ApprovalMode::FullAccess => {
+            args.push(OsString::from("--permission-mode"));
+            args.push(OsString::from("bypassPermissions"));
+            args.push(OsString::from("--allow-dangerously-skip-permissions"));
+            args.push(OsString::from("--dangerously-skip-permissions"));
+            if !enable_web_search {
+                args.push(OsString::from("--disallowedTools"));
+                args.push(OsString::from("WebSearch,WebFetch"));
+            }
+        }
+        ApprovalMode::WorkspaceWrite => {
+            args.push(OsString::from("--permission-mode"));
+            args.push(OsString::from("acceptEdits"));
+            args.push(OsString::from("--permission-prompts"));
+            args.push(OsString::from("none"));
+            let allowed = if enable_web_search {
+                "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash,WebSearch,WebFetch"
+            } else {
+                "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"
+            };
+            args.push(OsString::from("--allowedTools"));
+            args.push(OsString::from(allowed));
+            if !enable_web_search {
+                args.push(OsString::from("--disallowedTools"));
+                args.push(OsString::from("WebSearch,WebFetch"));
+            }
+            args.extend(excluded_build_root_add_dir_args(
+                approval_mode,
+                has_workspace_cwd,
+                existing_excluded_roots,
+            ));
+        }
+        ApprovalMode::ReadOnly => {
+            args.push(OsString::from("--permission-mode"));
+            args.push(OsString::from("dontAsk"));
+            args.push(OsString::from("--permission-prompts"));
+            args.push(OsString::from("none"));
+            let mut tools: Vec<&str> = Vec::new();
+            if has_workspace_cwd {
+                tools.extend(["Read", "Glob", "Grep"]);
+            } else if !image_paths.is_empty() {
+                tools.push("Read");
+            }
+            if enable_web_search {
+                tools.extend(["WebSearch", "WebFetch"]);
+            }
+            let tools_csv = tools.join(",");
+            args.push(OsString::from("--tools"));
+            args.push(OsString::from(&tools_csv));
+            if !tools_csv.is_empty() {
+                args.push(OsString::from("--allowedTools"));
+                args.push(OsString::from(&tools_csv));
+            }
+            if !enable_web_search {
+                args.push(OsString::from("--disallowedTools"));
+                args.push(OsString::from("WebSearch,WebFetch"));
+            }
+        }
+    }
+
+    append_deduped_image_add_dirs(&mut args, image_paths);
+
+    let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "Read");
+    args.push(OsString::from("--"));
+    args.push(OsString::from(formatted_prompt));
+    args
+}
+
+fn append_deduped_image_add_dirs(args: &mut Vec<OsString>, image_paths: &[PathBuf]) {
     let image_parent_dirs: BTreeSet<&Path> = image_paths
         .iter()
         .filter_map(|path| path.parent())
@@ -493,18 +647,18 @@ fn build_agy_argv(
         args.push(OsString::from("--add-dir"));
         args.push(dir.as_os_str().to_os_string());
     }
-
-    let formatted_prompt = format_agy_prompt_with_images(prompt, image_paths);
-    args.push(OsString::from(format!("--print={formatted_prompt}")));
-    args
 }
 
-fn format_agy_prompt_with_images(prompt: &str, image_paths: &[PathBuf]) -> String {
+fn format_prompt_with_attached_images(
+    prompt: &str,
+    image_paths: &[PathBuf],
+    read_tool_name: &str,
+) -> String {
     if image_paths.is_empty() {
         return prompt.to_owned();
     }
-    let mut out = String::from(
-        "[ATTACHED_IMAGES]\nThe user attached local image file(s). Inspect each image path directly with read_file before answering:\n",
+    let mut out = format!(
+        "[ATTACHED_IMAGES]\nThe user attached local image file(s). Inspect each image path directly with {read_tool_name} before answering:\n"
     );
     for path in image_paths {
         out.push_str("- ");
@@ -615,6 +769,15 @@ where
     if let Some(home) = home_override {
         env.insert("HOME".to_owned(), home.as_os_str().to_os_string());
     }
+    if !env.contains_key("USER") {
+        let fallback_user = env.get("LOGNAME").cloned().or_else(|| {
+            env.get("HOME")
+                .and_then(|raw| derive_username_from_home(Path::new(raw)))
+        });
+        if let Some(user) = fallback_user {
+            env.insert("USER".to_owned(), user);
+        }
+    }
 
     let effective_path = raw_search_path.as_deref().map_or_else(
         || OsString::from(DEFAULT_SAFE_SEARCH_PATH),
@@ -626,6 +789,11 @@ where
         sanitized_tmpdir.unwrap_or_else(|| OsString::from("/tmp")),
     );
 
+    insert_env_context_vars(&mut env, context);
+    env
+}
+
+fn insert_env_context_vars(env: &mut BTreeMap<String, OsString>, context: &ValidatedEnvContext) {
     if let Some(workspace_id) = &context.workspace_id {
         env.insert(
             "HETERARCHY_WORKSPACE_ID".to_owned(),
@@ -656,8 +824,18 @@ where
             bearer_file.as_os_str().to_os_string(),
         );
     }
+}
 
-    env
+fn derive_username_from_home(home: &Path) -> Option<OsString> {
+    let parent = home.parent()?;
+    if parent != Path::new("/Users") && parent != Path::new("/home") {
+        return None;
+    }
+    let name = home.file_name()?.to_str()?.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    Some(OsString::from(name))
 }
 
 #[cfg(test)]
@@ -734,6 +912,179 @@ mod tests {
             normalize_reasoning_effect(CliProvider::Agy, "claude-sonnet-5-5", "xhigh"),
             "high"
         );
+        assert_eq!(
+            normalize_agy_model_id("agy/claude-opus-5-5"),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            normalize_agy_model_id("AGY/claude-sonnet-5-5-high"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            normalize_claude_model_id("claude/claude-fable-5-2"),
+            "claude-fable-5-2"
+        );
+        assert_eq!(
+            normalize_reasoning_effect(CliProvider::Claude, "claude-fable-5-2", "minimal"),
+            "low"
+        );
+        assert_eq!(
+            normalize_reasoning_effect(CliProvider::Claude, "claude-fable-5-2", "extra"),
+            "xhigh"
+        );
+        assert_eq!(
+            normalize_reasoning_effect(CliProvider::Claude, "claude-fable-5-2", "ultra"),
+            "max"
+        );
+        assert_eq!(
+            normalize_reasoning_effect(CliProvider::Claude, "claude-opus-5-5", "max"),
+            "max"
+        );
+    }
+
+    fn assert_flag_pair(args: &[String], flag: &str, value: &str) {
+        assert!(
+            args.windows(2).any(|w| w == [flag, value]),
+            "expected ({flag:?}, {value:?}) in {args:?}"
+        );
+    }
+
+    #[test]
+    fn claude_argv_covers_read_only_modes_and_images() {
+        let ro_bare = args_to_strings(&build_cli_invocation_with_images_and_excluded(
+            CliProvider::Claude,
+            "claude/claude-sonnet-5-5",
+            "minimal",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            None,
+            &[],
+            None,
+            "-leading-dash prompt",
+        ));
+        assert_flag_pair(&ro_bare, "--model", "claude-sonnet-5-5");
+        assert_flag_pair(&ro_bare, "--effort", "low");
+        assert!(ro_bare.contains(&"--safe-mode".to_owned()));
+        assert!(ro_bare.contains(&"--no-session-persistence".to_owned()));
+        assert_flag_pair(&ro_bare, "--permission-mode", "dontAsk");
+        assert_flag_pair(&ro_bare, "--permission-prompts", "none");
+        assert_flag_pair(&ro_bare, "--tools", "");
+        assert!(!ro_bare.contains(&"--allowedTools".to_owned()));
+        assert_flag_pair(&ro_bare, "--disallowedTools", "WebSearch,WebFetch");
+        assert_eq!(
+            &ro_bare[ro_bare.len() - 2..],
+            ["--", "-leading-dash prompt"]
+        );
+
+        let ro_ws_web = args_to_strings(&build_cli_invocation_with_images_and_excluded(
+            CliProvider::Claude,
+            "claude-opus-5-5",
+            "extra",
+            ApprovalMode::ReadOnly,
+            true,
+            true,
+            None,
+            &[],
+            None,
+            "inspect repo",
+        ));
+        assert_flag_pair(&ro_ws_web, "--effort", "xhigh");
+        assert_flag_pair(&ro_ws_web, "--tools", "Read,Glob,Grep,WebSearch,WebFetch");
+        assert_flag_pair(
+            &ro_ws_web,
+            "--allowedTools",
+            "Read,Glob,Grep,WebSearch,WebFetch",
+        );
+        assert!(!ro_ws_web.contains(&"--disallowedTools".to_owned()));
+
+        let imgs = vec![
+            PathBuf::from("/tmp/media/a.png"),
+            PathBuf::from("/tmp/media/b.webp"),
+        ];
+        let ro_img = args_to_strings(&build_cli_invocation_with_images_and_excluded(
+            CliProvider::Claude,
+            "claude-fable-5-2",
+            "ultra",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            None,
+            &imgs,
+            None,
+            "describe",
+        ));
+        assert_flag_pair(&ro_img, "--effort", "max");
+        assert_flag_pair(&ro_img, "--tools", "Read");
+        assert_flag_pair(&ro_img, "--allowedTools", "Read");
+        assert_eq!(
+            ro_img
+                .windows(2)
+                .filter(|w| *w == ["--add-dir", "/tmp/media"])
+                .count(),
+            1
+        );
+        let prompt_arg = ro_img.last().map_or("", String::as_str);
+        assert!(prompt_arg.starts_with("[ATTACHED_IMAGES]\n"));
+        assert!(prompt_arg.contains("/tmp/media/a.png"));
+        assert!(prompt_arg.contains("/tmp/media/b.webp"));
+
+        let ro_web = args_to_strings(&build_cli_invocation_with_images_and_excluded(
+            CliProvider::Claude,
+            "claude-haiku-5-5",
+            "medium",
+            ApprovalMode::ReadOnly,
+            true,
+            false,
+            None,
+            &[],
+            None,
+            "search web",
+        ));
+        assert_flag_pair(&ro_web, "--tools", "WebSearch,WebFetch");
+        assert_flag_pair(&ro_web, "--allowedTools", "WebSearch,WebFetch");
+    }
+
+    #[test]
+    fn claude_argv_covers_workspace_write_and_full_access() {
+        let ww = args_to_strings(&build_cli_invocation_with_images_and_excluded(
+            CliProvider::Claude,
+            "claude-sonnet-5-5",
+            "high",
+            ApprovalMode::WorkspaceWrite,
+            false,
+            true,
+            None,
+            &[],
+            Some(Path::new("/tmp")),
+            "edit file",
+        ));
+        assert_flag_pair(&ww, "--permission-mode", "acceptEdits");
+        assert_flag_pair(&ww, "--permission-prompts", "none");
+        assert_flag_pair(
+            &ww,
+            "--allowedTools",
+            "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash",
+        );
+        assert_flag_pair(&ww, "--disallowedTools", "WebSearch,WebFetch");
+        assert_flag_pair(&ww, "--add-dir", "/tmp");
+
+        let fa = args_to_strings(&build_cli_invocation_with_images_and_excluded(
+            CliProvider::Claude,
+            "claude-opus-5-5",
+            "max",
+            ApprovalMode::FullAccess,
+            true,
+            true,
+            None,
+            &[],
+            None,
+            "full run",
+        ));
+        assert_flag_pair(&fa, "--permission-mode", "bypassPermissions");
+        assert!(fa.contains(&"--allow-dangerously-skip-permissions".to_owned()));
+        assert!(fa.contains(&"--dangerously-skip-permissions".to_owned()));
+        assert!(!fa.contains(&"--disallowedTools".to_owned()));
     }
 
     #[test]
@@ -1233,10 +1584,33 @@ mod tests {
             env.get("HETERARCHY_SWARM_RUN_ID").and_then(|v| v.to_str()),
             Some("run-1")
         );
+        assert_eq!(env.get("USER").and_then(|v| v.to_str()), Some("tester"));
         assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
         assert!(!env.contains_key("CARGO_TARGET_DIR"));
         assert!(!env.contains_key("HETERARCHY_EXCLUDED_BUILD_ROOT"));
         assert!(!env.contains_key("HETERARCHY_RUST_BUILD_ROOT"));
+
+        let env_explicit_user = build_scrubbed_env_from_with_excluded(
+            [
+                ("HOME", "/Users/tester"),
+                ("USER", "custom-user"),
+                ("LOGNAME", "custom-logname"),
+                ("ANTHROPIC_API_KEY", "sk-do-not-leak"),
+            ],
+            &ValidatedEnvContext::default(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            env_explicit_user.get("USER").and_then(|v| v.to_str()),
+            Some("custom-user")
+        );
+        assert_eq!(
+            env_explicit_user.get("LOGNAME").and_then(|v| v.to_str()),
+            Some("custom-logname")
+        );
+        assert!(!env_explicit_user.contains_key("ANTHROPIC_API_KEY"));
     }
 
     #[test]

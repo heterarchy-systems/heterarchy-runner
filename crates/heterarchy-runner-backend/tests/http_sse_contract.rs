@@ -13,10 +13,11 @@ use axum::body::Bytes;
 use axum::http::{Method, Request, StatusCode};
 use heterarchy_runner_backend::{RunnerConfig, RunnerState, build_router};
 use heterarchy_runner_core::{
-    CancelRunResponse, CliActionKind, CliConfig, CliErrorCode, CliLiveEvent, CliQuotasResponse,
-    CliRunResponse, CliRunStartedEvent, CliSettingsResponse, ErrorEnvelope, ExecutionStatus,
-    HealthResponse, ProcessReclamationOutcome, ProtectedRunOutcome, ProtectedRunReceipt,
-    TempIsolatedCwd, is_pid_alive,
+    CancelRunResponse, ClaudeQuotaBucket, CliActionKind, CliConfig, CliErrorCode, CliLiveEvent,
+    CliLoginState, CliProvider, CliQuotaState, CliQuotasResponse, CliRunResponse,
+    CliRunStartedEvent, CliSettingsResponse, ErrorEnvelope, ExecutionStatus, HealthResponse,
+    ProcessReclamationOutcome, ProtectedRunOutcome, ProtectedRunReceipt, TempIsolatedCwd,
+    is_pid_alive,
 };
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
@@ -273,10 +274,23 @@ async fn assert_invalid_cli_configs_rejected(
         let env: ErrorEnvelope = serde_json::from_slice(&err_bytes)?;
         assert_eq!(env.code, "INVALID_CLI_PATH");
     }
+    let (st_bad_claude, bad_claude_bytes) = http_json(
+        addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&serde_json::json!({
+            "claude_path": "/Volumes/ExternalSSD/RustBuild/fake-claude",
+            "excluded_build_root": "/Volumes/ExternalSSD/RustBuild",
+        })),
+    )
+    .await?;
+    assert_eq!(st_bad_claude, StatusCode::BAD_REQUEST);
+    let bad_claude_env: ErrorEnvelope = serde_json::from_slice(&bad_claude_bytes)?;
+    assert_eq!(bad_claude_env.code, "INVALID_CLI_PATH");
     Ok(())
 }
 
-fn write_config_quota_mocks(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), TestError> {
+fn write_config_quota_mocks(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), TestError> {
     let mock_codex = write_executable_script(
         dir,
         "mock-codex",
@@ -305,18 +319,34 @@ fi
 exit 0
 "#,
     )?;
+    let mock_claude = write_executable_script(
+        dir,
+        "mock-claude",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.333 (Claude Code)"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
+  echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","planTier":"max_20x"}'
+  exit 0
+fi
+if [ "$1" = "-p" ]; then
+  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"Current session: 2% used · resets Dec 1, 2026 at 8:10pm (UTC)\nCurrent week (all models): 7% used · resets Dec 7, 2026 at 7pm (UTC)\nCurrent week (Fable): 14% used · resets Dec 7, 2026 at 7pm (UTC)"}'
+  exit 0
+fi
+exit 1
+"#,
+    )?;
     let plain_text = dir.join("not-a-script");
     fs::write(&plain_text, "just plain text\n")?;
     let mut perms = fs::metadata(&plain_text)?.permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&plain_text, perms)?;
-    Ok((mock_codex, mock_agy, plain_text))
+    Ok((mock_codex, mock_agy, mock_claude, plain_text))
 }
 
 #[tokio::test]
 async fn config_settings_quotas_and_healthz_contract() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-cfg-")?;
-    let (mock_codex, mock_agy, plain_text) = write_config_quota_mocks(dir.path())?;
+    let (mock_codex, mock_agy, mock_claude, plain_text) = write_config_quota_mocks(dir.path())?;
 
     let server = TestServer::start(8, None).await?;
 
@@ -339,6 +369,7 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
         Some(&serde_json::json!({
             "codex_path": mock_codex.to_str().ok_or("utf8")?,
             "agy_path": mock_agy.to_str().ok_or("utf8")?,
+            "claude_path": mock_claude.to_str().ok_or("utf8")?,
             "excluded_build_root": "/Volumes/ExternalSSD/RustBuild/",
         })),
     )
@@ -347,6 +378,7 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
     let cfg: CliConfig = serde_json::from_slice(&put_bytes)?;
     assert_eq!(cfg.codex_path.as_deref(), mock_codex.to_str());
     assert_eq!(cfg.agy_path.as_deref(), mock_agy.to_str());
+    assert_eq!(cfg.claude_path.as_deref(), mock_claude.to_str());
     assert_eq!(
         cfg.excluded_build_root.as_deref(),
         Some("/Volumes/ExternalSSD/RustBuild")
@@ -361,7 +393,7 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
         http_json(server.addr, Method::GET, "/v1/cli/settings", None).await?;
     assert_eq!(st, StatusCode::OK);
     let settings: CliSettingsResponse = serde_json::from_slice(&settings_bytes)?;
-    assert_eq!(settings.tools.len(), 2);
+    assert_eq!(settings.tools.len(), 3);
     assert_eq!(
         settings.tools[0].version.as_deref(),
         Some("codex-cli 1.2.3")
@@ -370,6 +402,16 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
         settings.tools[1].effective_path.as_deref(),
         mock_agy.to_str()
     );
+    assert_eq!(settings.tools[2].tool, CliProvider::Claude);
+    assert_eq!(
+        settings.tools[2].effective_path.as_deref(),
+        mock_claude.to_str()
+    );
+    assert_eq!(
+        settings.tools[2].version.as_deref(),
+        Some("2.1.333 (Claude Code)")
+    );
+    assert_eq!(settings.tools[2].login_state, CliLoginState::LoggedIn);
 
     let (st, quotas_bytes) = http_json(server.addr, Method::GET, "/v1/cli/quotas", None).await?;
     assert_eq!(st, StatusCode::OK);
@@ -377,6 +419,16 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
     assert_eq!(quotas.primary.as_ref().map(|p| p.used_percent), Some(15));
     assert_eq!(quotas.antigravity.windows.len(), 1);
     assert_eq!(quotas.antigravity.windows[0].remaining_fraction, Some(0.9));
+    assert_eq!(quotas.claude.state, CliQuotaState::Available);
+    assert_eq!(quotas.claude.windows.len(), 3);
+    assert_eq!(
+        quotas.claude.windows[0].bucket,
+        ClaudeQuotaBucket::AllModels
+    );
+    assert_eq!(quotas.claude.windows[0].duration_minutes, 300);
+    assert_eq!(quotas.claude.windows[0].used_percent, 2);
+    assert_eq!(quotas.claude.windows[2].bucket, ClaudeQuotaBucket::Fable);
+    assert_eq!(quotas.claude.windows[2].used_percent, 14);
 
     let (st, clear_bytes) = http_json(
         server.addr,
@@ -385,6 +437,7 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
         Some(&serde_json::json!({
             "codex_path": mock_codex.to_str().ok_or("utf8")?,
             "agy_path": mock_agy.to_str().ok_or("utf8")?,
+            "claude_path": mock_claude.to_str().ok_or("utf8")?,
             "excluded_build_root": "   ",
         })),
     )
@@ -1887,6 +1940,126 @@ async fn one_shot_runs_validate_and_forward_image_paths_for_codex_and_agy() -> T
     assert!(logged.contains("--sandbox --settings"));
     assert!(!logged.contains("--mode plan"));
     assert!(logged.contains("[ATTACHED_IMAGES]"));
+
+    server.stop().await;
+    Ok(())
+}
+
+async fn assert_claude_sse_stream_run(addr: SocketAddr) -> TestResult {
+    let (resp, _sender, conn_task) = open_sse_stream(
+        addr,
+        "/v1/runs/stream",
+        &serde_json::json!({
+            "run_id": "claude-stream-1",
+            "provider": "claude",
+            "model_id": "claude-fable-5-2",
+            "effect": "extra",
+            "approval_mode": "read-only",
+            "prompt": "Stream OK"
+        }),
+    )
+    .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut buf = String::new();
+    let mut saw_started = false;
+    let mut saw_read_tool = false;
+    let mut final_resp: Option<CliRunResponse> = None;
+    while let Some(frame) = next_sse_frame(&mut body, &mut buf).await? {
+        match frame.event.as_str() {
+            "started" => {
+                let started: CliRunStartedEvent = serde_json::from_str(&frame.data)?;
+                assert_eq!(started.provider, CliProvider::Claude);
+                saw_started = true;
+            }
+            "cli_event" => {
+                let live: CliLiveEvent = serde_json::from_str(&frame.data)?;
+                if live.action_kind == CliActionKind::Files
+                    && live.detail.as_deref() == Some("README.md")
+                {
+                    saw_read_tool = true;
+                }
+            }
+            "final" => {
+                final_resp = Some(serde_json::from_str(&frame.data)?);
+                break;
+            }
+            _ => {}
+        }
+    }
+    conn_task.abort();
+    assert!(saw_started && saw_read_tool);
+    let streamed = final_resp.ok_or("missing final SSE event")?;
+    assert_eq!(streamed.execution_status, ExecutionStatus::Completed);
+    assert_eq!(streamed.reply.as_deref(), Some("Claude reply OK"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_one_shot_and_streaming_runs_project_events_and_enforce_flags() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-claude-http-")?;
+    let arg_log = dir.path().join("claude-args.log");
+    let mock_claude = write_executable_script(
+        dir.path(),
+        "mock-claude-run",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+echo '{{"type":"system","subtype":"init","session_id":"s-http","model":"claude-sonnet-5-5","tools":[]}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"thinking","thinking":"Checking request"}},{{"type":"tool_use","id":"t1","name":"Read","input":{{"file_path":"README.md"}}}}]}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"Claude reply OK"}}'
+"#,
+            arg_log.display()
+        ),
+    )?;
+
+    let server = TestServer::start(4, None).await?;
+    let (st_cfg, _) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&serde_json::json!({
+            "claude_path": mock_claude.to_str().ok_or("utf8")?,
+        })),
+    )
+    .await?;
+    assert_eq!(st_cfg, StatusCode::OK);
+
+    let (st_run, run_bytes) = http_json(
+        server.addr,
+        Method::POST,
+        "/v1/runs",
+        Some(&serde_json::json!({
+            "run_id": "claude-oneshot-1",
+            "provider": "claude",
+            "model_id": "claude-sonnet-5-5",
+            "effect": "low",
+            "approval_mode": "read-only",
+            "prompt": "Reply OK"
+        })),
+    )
+    .await?;
+    assert_eq!(st_run, StatusCode::OK);
+    let run_resp: CliRunResponse = serde_json::from_slice(&run_bytes)?;
+    assert_eq!(run_resp.provider, CliProvider::Claude);
+    assert_eq!(run_resp.execution_status, ExecutionStatus::Completed);
+    assert_eq!(run_resp.reply.as_deref(), Some("Claude reply OK"));
+    assert_eq!(
+        run_resp.reasoning_summary.as_deref(),
+        Some("Checking request")
+    );
+
+    assert_claude_sse_stream_run(server.addr).await?;
+
+    let logged = fs::read_to_string(&arg_log)?;
+    assert!(
+        logged.contains(
+            "--safe-mode --no-session-persistence --model claude-sonnet-5-5 --effort low"
+        )
+    );
+    assert!(logged.contains("--model claude-fable-5-2 --effort xhigh"));
+    assert!(logged.contains("--permission-mode dontAsk --permission-prompts none"));
+    assert!(logged.contains("--disallowedTools WebSearch,WebFetch"));
 
     server.stop().await;
     Ok(())

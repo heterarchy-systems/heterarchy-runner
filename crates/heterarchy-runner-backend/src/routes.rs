@@ -42,6 +42,10 @@ pub struct CliPathQuery {
     pub codex_path: Option<String>,
     #[serde(default)]
     pub agy_path: Option<String>,
+    #[serde(default)]
+    pub claude_path: Option<String>,
+    #[serde(default)]
+    pub excluded_build_root: Option<String>,
 }
 
 /// Construct the complete Axum router with bounded body limits and shared state.
@@ -117,6 +121,7 @@ async fn put_cli_config(
     tracing::info!(
         codex_configured = validated.codex_path.is_some(),
         agy_configured = validated.agy_path.is_some(),
+        claude_configured = validated.claude_path.is_some(),
         excluded_build_root_configured = validated.excluded_build_root.is_some(),
         "updated CLI executable configuration"
     );
@@ -146,9 +151,19 @@ fn validate_cli_config_payload(payload: CliConfig) -> Result<CliConfig, String> 
         }
         None => None,
     };
+    let claude_path = match payload.claude_path {
+        Some(raw) => {
+            let valid =
+                validate_cli_executable_path_with_excluded(&raw, excluded_root_path.as_deref())
+                    .map_err(|err| err.to_string())?;
+            Some(valid.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
     Ok(CliConfig {
         codex_path,
         agy_path,
+        claude_path,
         excluded_build_root: excluded_root_path.map(|path| path.to_string_lossy().into_owned()),
     })
 }
@@ -160,11 +175,16 @@ async fn get_cli_settings(
     let configured = state.cli_config();
     let codex_path = resolve_settings_override(query.codex_path, configured.codex_path);
     let agy_path = resolve_settings_override(query.agy_path, configured.agy_path);
-    let excluded_root = configured.excluded_build_root.map(PathBuf::from);
+    let claude_path = resolve_settings_override(query.claude_path, configured.claude_path);
+    let excluded_root = resolve_query_excluded_root(
+        query.excluded_build_root.as_deref(),
+        configured.excluded_build_root,
+    );
     Json(
         Box::pin(inspect_cli_settings_with_excluded(
             codex_path,
             agy_path,
+            claude_path,
             excluded_root,
         ))
         .await,
@@ -188,19 +208,37 @@ fn resolve_settings_override(
     }
 }
 
+fn resolve_query_excluded_root(
+    query_val: Option<&str>,
+    configured_val: Option<String>,
+) -> Option<PathBuf> {
+    match query_val {
+        Some(raw) => match parse_excluded_build_root(raw) {
+            Ok(parsed) => parsed,
+            Err(_) => configured_val.map(PathBuf::from),
+        },
+        None => configured_val.map(PathBuf::from),
+    }
+}
+
 async fn get_cli_quotas(
     State(state): State<RunnerState>,
     Query(query): Query<CliPathQuery>,
 ) -> Json<CliQuotasResponse> {
     let configured = state.cli_config();
-    let excluded_root = configured.excluded_build_root.map(PathBuf::from);
+    let excluded_root = resolve_query_excluded_root(
+        query.excluded_build_root.as_deref(),
+        configured.excluded_build_root,
+    );
     let quotas = state
         .quota_prober()
         .probe_quotas_with_excluded(
             query.codex_path.as_deref(),
             query.agy_path.as_deref(),
+            query.claude_path.as_deref(),
             configured.codex_path,
             configured.agy_path,
+            configured.claude_path,
             excluded_root,
         )
         .await;
@@ -586,6 +624,7 @@ fn build_supervision_options(state: &RunnerState) -> CliRunSupervisionOptions {
     CliRunSupervisionOptions {
         configured_codex: config.codex_path,
         configured_agy: config.agy_path,
+        configured_claude: config.claude_path,
         configured_excluded_build_root: config.excluded_build_root.map(PathBuf::from),
         home_override: state.home_override().cloned(),
         runner_instance_id: Some(state.runner_instance_id().to_owned()),

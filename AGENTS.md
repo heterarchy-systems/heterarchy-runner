@@ -15,11 +15,11 @@ This file is the repository entrypoint for coding agents working in `heterarchy-
 
 ## Canonical product boundary (Strict CLI Execution Only)
 
-**`heterarchy-runner` owns ONLY local `codex` and `agy` CLI execution supervision (`127.0.0.1:8800`).**
+**`heterarchy-runner` owns ONLY local `codex`, `agy`, and `claude` CLI execution supervision (`127.0.0.1:8800`).**
 Its scope is strictly:
 - CLI executable discovery, configured path validation, and CLI quota probing (`/v1/cli/config`, `/v1/cli/settings`, `/v1/cli/quotas`);
 - workspace `cwd` confinement, configured excluded build root (`HETERARCHY_EXCLUDED_BUILD_ROOT`) exclusion, and scrubbed child environment construction;
-- closed `argv` construction (`codex exec --json`, `agy --output-format stream-json`, `--sandbox --settings` read-only permissions, reasoning tier normalization);
+- closed `argv` construction (`codex exec --json`, `agy --output-format stream-json`, `claude -p --output-format stream-json --verbose --safe-mode`, sandbox/permission policies, reasoning tier normalization);
 - isolated process-group spawning (`CommandExt::process_group(0)`), zombie-pinned `Child` retention, deterministic `-pgid` group cleanup on completion/timeout/cancel/SSE disconnect, and global concurrency semaphore gating;
 - live `stdout` JSONL + `agy` `transcript.jsonl` event projection over HTTP (`POST /v1/runs`) and native Axum SSE (`POST /v1/runs/stream`, `POST /v1/runs/{run_id}/cancel`).
 

@@ -1,12 +1,13 @@
-//! Codex (`app-server --listen stdio://`) and Antigravity (`agy --print=/usage`)
-//! quota probing with isolated process groups and pure-Rust RFC 3339 parsing.
+//! Codex (`app-server --listen stdio://`), Antigravity (`agy --print=/usage`),
+//! and Claude Code (`claude -p --safe-mode --no-session-persistence --output-format json "/usage"`)
+//! quota probing with isolated process groups and pure-Rust UTC timestamp parsing.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -23,8 +24,9 @@ use crate::process::{
     spawn_group_isolated_with_stdio, terminate_owned_group,
 };
 use crate::types::{
-    AntigravityQuotaGroup, AntigravityQuotaWindow, AntigravityQuotas, CliProvider, CliQuotaState,
-    CliQuotasResponse, CodexQuotaWindow,
+    AntigravityQuotaGroup, AntigravityQuotaWindow, AntigravityQuotas, ClaudeQuotaBucket,
+    ClaudeQuotaWindow, ClaudeQuotas, CliProvider, CliQuotaState, CliQuotasResponse,
+    CodexQuotaWindow,
 };
 
 const QUOTA_TIMEOUT: Duration = Duration::from_millis(8_000);
@@ -46,11 +48,20 @@ const AGY_BUCKET_SPECS: [(&str, AntigravityQuotaGroup, u32); 4] = [
     ("3p-weekly", AntigravityQuotaGroup::ClaudeGptOss, 10_080),
 ];
 
+const CLAUDE_WINDOW_ORDER: [(ClaudeQuotaBucket, u32); 5] = [
+    (ClaudeQuotaBucket::AllModels, 300),
+    (ClaudeQuotaBucket::AllModels, 10_080),
+    (ClaudeQuotaBucket::Fable, 10_080),
+    (ClaudeQuotaBucket::Sonnet, 10_080),
+    (ClaudeQuotaBucket::Opus, 10_080),
+];
+
 /// Bounded quota probe coordinator ensuring at most one concurrent probe per CLI.
 #[derive(Debug, Clone)]
 pub struct QuotaProber {
-    codex_slot: Arc<Semaphore>,
-    agy_slot: Arc<Semaphore>,
+    codex: Arc<Semaphore>,
+    agy: Arc<Semaphore>,
+    claude: Arc<Semaphore>,
 }
 
 impl Default for QuotaProber {
@@ -64,47 +75,56 @@ impl QuotaProber {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            codex_slot: Arc::new(Semaphore::new(1)),
-            agy_slot: Arc::new(Semaphore::new(1)),
+            codex: Arc::new(Semaphore::new(1)),
+            agy: Arc::new(Semaphore::new(1)),
+            claude: Arc::new(Semaphore::new(1)),
         }
     }
 
-    /// Probe Codex and Antigravity quotas concurrently.
+    /// Probe Codex, Antigravity, and Claude Code quotas concurrently.
     ///
-    /// When `codex_override` or `agy_override` is `Some(...)`, only that explicit
-    /// path is checked (never falling back to host discovery). When `None`, the
-    /// configured path or auto-discovered effective binary is probed.
+    /// When `codex_override`, `agy_override`, or `claude_override` is `Some(...)`,
+    /// only that explicit path is checked (never falling back to host discovery).
+    /// When `None`, the configured path or auto-discovered effective binary is probed.
     pub async fn probe_quotas(
         &self,
         codex_override: Option<&str>,
         agy_override: Option<&str>,
+        claude_override: Option<&str>,
         configured_codex: Option<String>,
         configured_agy: Option<String>,
+        configured_claude: Option<String>,
     ) -> CliQuotasResponse {
         self.probe_quotas_with_excluded(
             codex_override,
             agy_override,
+            claude_override,
             configured_codex,
             configured_agy,
+            configured_claude,
             None,
         )
         .await
     }
 
-    /// Probe Codex and Antigravity quotas concurrently while enforcing an
-    /// optional runtime `configured_excluded_root`.
+    /// Probe Codex, Antigravity, and Claude Code quotas concurrently while
+    /// enforcing an optional runtime `configured_excluded_root`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn probe_quotas_with_excluded(
         &self,
         codex_override: Option<&str>,
         agy_override: Option<&str>,
+        claude_override: Option<&str>,
         configured_codex: Option<String>,
         configured_agy: Option<String>,
+        configured_claude: Option<String>,
         configured_excluded_root: Option<PathBuf>,
     ) -> CliQuotasResponse {
         let codex_override_owned = codex_override.map(str::to_owned);
         let agy_override_owned = agy_override.map(str::to_owned);
+        let claude_override_owned = claude_override.map(str::to_owned);
         let excluded_for_target = configured_excluded_root.clone();
-        let (codex_target, agy_target) = tokio::task::spawn_blocking(move || {
+        let (codex_target, agy_target, claude_target) = tokio::task::spawn_blocking(move || {
             let excluded_ref = excluded_for_target.as_deref();
             let codex = resolve_quota_target(
                 CliProvider::Codex,
@@ -118,15 +138,26 @@ impl QuotaProber {
                 configured_agy.as_deref(),
                 excluded_ref,
             );
-            (codex, agy)
+            let claude = resolve_quota_target(
+                CliProvider::Claude,
+                claude_override_owned,
+                configured_claude.as_deref(),
+                excluded_ref,
+            );
+            (codex, agy, claude)
         })
         .await
-        .unwrap_or((QuotaTarget::Unavailable, QuotaTarget::Unavailable));
+        .unwrap_or((
+            QuotaTarget::Unavailable,
+            QuotaTarget::Unavailable,
+            QuotaTarget::Unavailable,
+        ));
 
         let excluded_ref = configured_excluded_root.as_deref();
-        let ((codex_state, primary, secondary), antigravity) = tokio::join!(
+        let ((codex_state, primary, secondary), antigravity, claude) = tokio::join!(
             self.read_codex_quota(codex_target, excluded_ref),
             self.read_agy_quota(agy_target, excluded_ref),
+            self.read_claude_quota(claude_target, excluded_ref),
         );
 
         CliQuotasResponse {
@@ -134,6 +165,7 @@ impl QuotaProber {
             primary,
             secondary,
             antigravity,
+            claude,
             observed_at_ms: epoch_ms(),
         }
     }
@@ -152,7 +184,7 @@ impl QuotaProber {
             QuotaTarget::Unavailable => return (CliQuotaState::Unavailable, None, None),
             QuotaTarget::Executable(path) => path,
         };
-        let Ok(_permit) = self.codex_slot.clone().try_acquire_owned() else {
+        let Ok(_permit) = self.codex.clone().try_acquire_owned() else {
             return (CliQuotaState::Unavailable, None, None);
         };
         let Ok(Ok(result)) = tokio::time::timeout(
@@ -196,7 +228,7 @@ impl QuotaProber {
             }
             QuotaTarget::Executable(path) => path,
         };
-        let Ok(_permit) = self.agy_slot.clone().try_acquire_owned() else {
+        let Ok(_permit) = self.agy.clone().try_acquire_owned() else {
             return AntigravityQuotas {
                 state: CliQuotaState::Unavailable,
                 windows: Vec::new(),
@@ -251,6 +283,87 @@ impl QuotaProber {
             CliQuotaState::Available
         };
         AntigravityQuotas { state, windows }
+    }
+
+    async fn read_claude_quota(
+        &self,
+        target: QuotaTarget,
+        configured_excluded_root: Option<&Path>,
+    ) -> ClaudeQuotas {
+        let bin = match target {
+            QuotaTarget::NotConfigured => {
+                return ClaudeQuotas {
+                    state: CliQuotaState::NotConfigured,
+                    windows: Vec::new(),
+                };
+            }
+            QuotaTarget::Unavailable => {
+                return ClaudeQuotas {
+                    state: CliQuotaState::Unavailable,
+                    windows: Vec::new(),
+                };
+            }
+            QuotaTarget::Executable(path) => path,
+        };
+        let Ok(_permit) = self.claude.clone().try_acquire_owned() else {
+            return ClaudeQuotas {
+                state: CliQuotaState::Unavailable,
+                windows: Vec::new(),
+            };
+        };
+        let Ok(cwd_guard) = TempIsolatedCwd::new("heterarchy-claude-quota-") else {
+            return ClaudeQuotas {
+                state: CliQuotaState::Unavailable,
+                windows: Vec::new(),
+            };
+        };
+
+        let args = vec![
+            OsString::from("-p"),
+            OsString::from("--safe-mode"),
+            OsString::from("--no-session-persistence"),
+            OsString::from("--output-format"),
+            OsString::from("json"),
+            OsString::from("/usage"),
+        ];
+        let mut env = build_probe_env(configured_excluded_root);
+        env.insert("TZ".to_owned(), OsString::from("UTC"));
+        let probe_res = run_isolated_probe_command(
+            bin,
+            args,
+            cwd_guard.path().to_path_buf(),
+            env,
+            QUOTA_TIMEOUT,
+            QUOTA_MAX_AGY_OUTPUT_BYTES,
+        )
+        .await;
+        drop(cwd_guard);
+
+        let Ok((exit_code, stdout, _stderr)) = probe_res else {
+            return ClaudeQuotas {
+                state: CliQuotaState::Unavailable,
+                windows: Vec::new(),
+            };
+        };
+        if exit_code != 0 {
+            return ClaudeQuotas {
+                state: CliQuotaState::Unavailable,
+                windows: Vec::new(),
+            };
+        }
+        let Ok(decoded) = serde_json::from_slice::<Value>(&stdout) else {
+            return ClaudeQuotas {
+                state: CliQuotaState::Unavailable,
+                windows: Vec::new(),
+            };
+        };
+        let windows = parse_claude_usage_response(&decoded, current_utc_epoch_sec());
+        let state = if windows.is_empty() {
+            CliQuotaState::Unavailable
+        } else {
+            CliQuotaState::Available
+        };
+        ClaudeQuotas { state, windows }
     }
 }
 
@@ -386,7 +499,7 @@ fn parse_codex_window(val: &Value) -> Option<CodexQuotaWindow> {
     let resets_at_sec = obj
         .get("resetsAt")
         .and_then(Value::as_i64)
-        .filter(|&ts| (0..=MAX_RESET_TIMESTAMP_SEC).contains(&ts));
+        .filter(|&ts| (1..=MAX_RESET_TIMESTAMP_SEC).contains(&ts));
     Some(CodexQuotaWindow {
         used_percent,
         duration_minutes,
@@ -482,8 +595,8 @@ fn parse_agy_bucket(bucket: &Value, windows: &mut HashMap<&'static str, Antigrav
     );
 }
 
-/// Pure-Rust RFC 3339 / ISO-8601 timestamp parser returning Unix epoch seconds
-/// in `0..=253_402_300_799`.
+/// Pure-Rust RFC 3339 / ISO-8601 timestamp parser returning positive Unix epoch
+/// seconds in `1..=253_402_300_799` (rejecting epoch-0 / non-positive sentinels).
 #[must_use]
 pub fn parse_rfc3339_timestamp(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
@@ -560,9 +673,238 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Option<i64> {
         .checked_add(hour * 3_600 + minute * 60 + second)?
         .checked_sub(tz_offset_sec)?;
 
-    (0..=MAX_RESET_TIMESTAMP_SEC)
+    (1..=MAX_RESET_TIMESTAMP_SEC)
         .contains(&unix_sec)
         .then_some(unix_sec)
+}
+
+fn current_utc_epoch_sec() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| dur.as_secs());
+    i64::try_from(secs).unwrap_or(0)
+}
+
+fn parse_claude_usage_response(reply: &Value, now_utc_sec: i64) -> Vec<ClaudeQuotaWindow> {
+    let Some(root) = reply.as_object() else {
+        return Vec::new();
+    };
+    if root.get("is_error").and_then(Value::as_bool) == Some(true) {
+        return Vec::new();
+    }
+    if let Some(subtype) = root.get("subtype").and_then(Value::as_str)
+        && subtype != "success"
+    {
+        return Vec::new();
+    }
+    if let Some(kind) = root.get("type").and_then(Value::as_str)
+        && kind != "result"
+    {
+        return Vec::new();
+    }
+    let Some(result_text) = root.get("result").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    parse_claude_usage_text(result_text, now_utc_sec)
+}
+
+fn parse_claude_usage_text(text: &str, now_utc_sec: i64) -> Vec<ClaudeQuotaWindow> {
+    let mut by_key: HashMap<(ClaudeQuotaBucket, u32), ClaudeQuotaWindow> = HashMap::new();
+    for line in text.lines() {
+        if let Some(window) = parse_claude_usage_line(line, now_utc_sec) {
+            by_key
+                .entry((window.bucket, window.duration_minutes))
+                .or_insert(window);
+        }
+    }
+    CLAUDE_WINDOW_ORDER
+        .iter()
+        .filter_map(|key| by_key.remove(key))
+        .collect()
+}
+
+fn parse_claude_usage_line(line: &str, now_utc_sec: i64) -> Option<ClaudeQuotaWindow> {
+    let (label, rest) = line.split_once(':')?;
+    let (bucket, duration_minutes) = match label.trim().to_ascii_lowercase().as_str() {
+        "current session" => (ClaudeQuotaBucket::AllModels, 300),
+        "current week (all models)" => (ClaudeQuotaBucket::AllModels, 10_080),
+        "current week (fable)" => (ClaudeQuotaBucket::Fable, 10_080),
+        "current week (sonnet)" => (ClaudeQuotaBucket::Sonnet, 10_080),
+        "current week (opus)" => (ClaudeQuotaBucket::Opus, 10_080),
+        _ => return None,
+    };
+    let used_percent = parse_percent_used(rest)?;
+    let resets_at_sec = extract_reset_clause(rest)
+        .and_then(|reset_raw| parse_claude_reset_utc(reset_raw, now_utc_sec));
+    Some(ClaudeQuotaWindow {
+        bucket,
+        duration_minutes,
+        used_percent,
+        resets_at_sec,
+    })
+}
+
+fn parse_percent_used(rest: &str) -> Option<u8> {
+    let (before_pct, _) = rest.split_once('%')?;
+    let digits = before_pct.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pct: u8 = digits.parse().ok()?;
+    (pct <= 100).then_some(pct)
+}
+
+fn extract_reset_clause(rest: &str) -> Option<&str> {
+    let lowered = rest.to_ascii_lowercase();
+    let idx = lowered.find("resets ")?;
+    let after = rest.get(idx + "resets ".len()..)?.trim();
+    if after.is_empty() { None } else { Some(after) }
+}
+
+fn parse_claude_reset_utc(raw: &str, now_utc_sec: i64) -> Option<i64> {
+    let mut cleaned = raw.trim().trim_end_matches('.').trim();
+    if cleaned.len() >= 5 && cleaned[cleaned.len() - 5..].eq_ignore_ascii_case("(utc)") {
+        cleaned = cleaned[..cleaned.len() - 5].trim();
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() >= 20
+        && cleaned.as_bytes().get(4) == Some(&b'-')
+        && let Some(ts) = parse_rfc3339_timestamp(cleaned)
+    {
+        return Some(ts);
+    }
+
+    let lowered = cleaned.to_ascii_lowercase();
+    if let Some(at_idx) = lowered.find(" at ") {
+        let date_part = cleaned.get(..at_idx)?.trim();
+        let time_part = cleaned.get(at_idx + 4..)?.trim();
+        let (hour, minute) = parse_ampm_time(time_part)?;
+        let (month, day, explicit_year) = parse_month_day_optional_year(date_part)?;
+        let time_of_day = hour * 3_600 + minute * 60;
+
+        if let Some(year) = explicit_year {
+            return build_valid_utc_timestamp(year, month, day, time_of_day);
+        }
+        if now_utc_sec <= 0 {
+            return None;
+        }
+        let (now_year, _, _) = civil_from_days(now_utc_sec.div_euclid(86_400));
+        if let Some(ts) = build_valid_utc_timestamp(now_year, month, day, time_of_day)
+            && ts >= now_utc_sec.saturating_sub(48 * 3_600)
+        {
+            return Some(ts);
+        }
+        return build_valid_utc_timestamp(now_year + 1, month, day, time_of_day);
+    }
+
+    let (hour, minute) = parse_ampm_time(cleaned)?;
+    if now_utc_sec <= 0 {
+        return None;
+    }
+    let now_days = now_utc_sec.div_euclid(86_400);
+    let mut candidate = now_days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60)?;
+    if candidate <= now_utc_sec {
+        candidate = candidate.checked_add(86_400)?;
+    }
+    (1..=MAX_RESET_TIMESTAMP_SEC)
+        .contains(&candidate)
+        .then_some(candidate)
+}
+
+fn build_valid_utc_timestamp(year: i64, month: i64, day: i64, time_of_day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    let ts = days_from_civil(year, month, day)
+        .checked_mul(86_400)?
+        .checked_add(time_of_day)?;
+    (1..=MAX_RESET_TIMESTAMP_SEC).contains(&ts).then_some(ts)
+}
+
+fn parse_ampm_time(raw: &str) -> Option<(i64, i64)> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let (clock, is_pm) = if let Some(prefix) = trimmed.strip_suffix("am") {
+        (prefix.trim(), false)
+    } else {
+        let prefix = trimmed.strip_suffix("pm")?;
+        (prefix.trim(), true)
+    };
+    let (hour_12, minute) = if let Some((h_str, m_str)) = clock.split_once(':') {
+        if m_str.len() != 2 || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (h_str.parse::<i64>().ok()?, m_str.parse::<i64>().ok()?)
+    } else {
+        (clock.parse::<i64>().ok()?, 0)
+    };
+    if !(1..=12).contains(&hour_12) || !(0..=59).contains(&minute) {
+        return None;
+    }
+    let hour_24 = match (hour_12, is_pm) {
+        (12, false) => 0,
+        (12, true) => 12,
+        (h, false) => h,
+        (h, true) => h + 12,
+    };
+    Some((hour_24, minute))
+}
+
+fn parse_month_day_optional_year(raw: &str) -> Option<(i64, i64, Option<i64>)> {
+    let tokens: Vec<&str> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if tokens.len() != 2 && tokens.len() != 3 {
+        return None;
+    }
+    let month = parse_english_month(tokens[0])?;
+    let day: i64 = tokens[1].parse().ok()?;
+    let year = if let Some(year_token) = tokens.get(2) {
+        let parsed: i64 = year_token.parse().ok()?;
+        if !(1970..=9999).contains(&parsed) {
+            return None;
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+    Some((month, day, year))
+}
+
+fn parse_english_month(token: &str) -> Option<i64> {
+    match token.to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+const fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
 }
 
 const fn is_leap_year(year: i64) -> bool {
@@ -604,13 +946,83 @@ mod tests {
 
     #[test]
     fn rfc3339_timestamp_parses_utc_and_offsets_without_dependencies() {
-        assert_eq!(parse_rfc3339_timestamp("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_timestamp("1970-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_timestamp("1970-01-01T09:00:00+09:00"), None);
+        assert_eq!(parse_rfc3339_timestamp("1969-12-31T23:59:59Z"), None);
+        assert_eq!(parse_rfc3339_timestamp("1970-01-01T00:00:01Z"), Some(1));
+        assert_eq!(
+            parse_rfc3339_timestamp("2026-11-22T09:00:00+09:00"),
+            Some(1_795_305_600)
+        );
         assert_eq!(
             parse_rfc3339_timestamp("2026-11-22T09:00:00+09:00"),
             parse_rfc3339_timestamp("2026-11-22T00:00:00.500Z")
         );
         assert!(parse_rfc3339_timestamp("2026-11-22T00:00:00").is_none());
         assert!(parse_rfc3339_timestamp("2026-02-29T00:00:00Z").is_none());
+    }
+
+    #[test]
+    fn quota_window_parsers_normalize_epoch_zero_and_non_positive_resets_to_none() {
+        let agy_reply = serde_json::json!({
+            "status": "SUCCESS",
+            "num_turns": 0,
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "buckets": [
+                            {
+                                "id": "gemini-5h",
+                                "remaining_fraction": 0.92,
+                                "reset_time": "2026-11-22T00:00:00Z"
+                            },
+                            {
+                                "id": "3p-5h",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "1970-01-01T00:00:00Z"
+                            },
+                            {
+                                "id": "3p-weekly",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "1970-01-01T09:00:00+09:00"
+                            }
+                        ]
+                    }]
+                }
+            }
+        });
+        let windows = parse_agy_windows(&agy_reply);
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].group, AntigravityQuotaGroup::Gemini);
+        assert_eq!(windows[0].resets_at_sec, Some(1_795_305_600));
+        assert_eq!(windows[1].group, AntigravityQuotaGroup::ClaudeGptOss);
+        assert_eq!(windows[1].remaining_fraction, Some(1.0));
+        assert_eq!(windows[1].resets_at_sec, None);
+        assert_eq!(windows[2].group, AntigravityQuotaGroup::ClaudeGptOss);
+        assert_eq!(windows[2].remaining_fraction, Some(1.0));
+        assert_eq!(windows[2].resets_at_sec, None);
+
+        let codex_zero = parse_codex_window(&serde_json::json!({
+            "usedPercent": 0,
+            "windowDurationMins": 300,
+            "resetsAt": 0
+        }));
+        assert_eq!(codex_zero.and_then(|w| w.resets_at_sec), None);
+
+        let codex_neg = parse_codex_window(&serde_json::json!({
+            "usedPercent": 0,
+            "windowDurationMins": 300,
+            "resetsAt": -10
+        }));
+        assert_eq!(codex_neg.and_then(|w| w.resets_at_sec), None);
+
+        let codex_pos = parse_codex_window(&serde_json::json!({
+            "usedPercent": 20,
+            "windowDurationMins": 300,
+            "resetsAt": 1_795_305_600
+        }));
+        assert_eq!(codex_pos.and_then(|w| w.resets_at_sec), Some(1_795_305_600));
     }
 
     #[tokio::test]
@@ -634,11 +1046,22 @@ mod tests {
         p2.set_mode(0o755);
         fs::set_permissions(&mock_agy, p2)?;
 
+        let mock_claude = dir.path().join("mock-claude");
+        fs::write(
+            &mock_claude,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":0,\"result\":\"Current session: 2% used · resets Dec 1, 2026 at 8:10pm (UTC)\\nCurrent week (all models): 7% used · resets Dec 7, 2026 at 7pm (UTC)\\nCurrent week (Fable): 14% used · resets Dec 7, 2026 at 7pm (UTC)\"}'\n",
+        )?;
+        let mut p3 = fs::metadata(&mock_claude)?.permissions();
+        p3.set_mode(0o755);
+        fs::set_permissions(&mock_claude, p3)?;
+
         let prober = QuotaProber::new();
         let resp = prober
             .probe_quotas(
                 Some(mock_codex.to_str().ok_or("utf8")?),
                 Some(mock_agy.to_str().ok_or("utf8")?),
+                Some(mock_claude.to_str().ok_or("utf8")?),
+                None,
                 None,
                 None,
             )
@@ -662,6 +1085,69 @@ mod tests {
             AntigravityQuotaGroup::ClaudeGptOss
         );
         assert_eq!(resp.antigravity.windows[1].remaining_fraction, None);
+        assert_eq!(resp.claude.state, CliQuotaState::Available);
+        assert_eq!(resp.claude.windows.len(), 3);
+        assert_eq!(resp.claude.windows[0].bucket, ClaudeQuotaBucket::AllModels);
+        assert_eq!(resp.claude.windows[0].duration_minutes, 300);
+        assert_eq!(resp.claude.windows[0].used_percent, 2);
+        assert_eq!(
+            resp.claude.windows[0].resets_at_sec,
+            parse_rfc3339_timestamp("2026-12-01T20:10:00Z")
+        );
+        assert_eq!(resp.claude.windows[2].bucket, ClaudeQuotaBucket::Fable);
+        assert_eq!(resp.claude.windows[2].used_percent, 14);
         Ok(())
+    }
+
+    #[test]
+    fn claude_usage_parser_handles_utc_dates_minutes_year_rollover_and_errors() {
+        let now_dec_2026 = parse_rfc3339_timestamp("2026-12-29T15:00:00Z").unwrap_or(0);
+        assert_eq!(civil_from_days(days_from_civil(2028, 2, 29)), (2028, 2, 29));
+
+        let reply = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": concat!(
+                "Current session: 2% used · resets 8:10pm (UTC)\n",
+                "Current week (all models): 7% used · resets Dec 30 at 7pm (UTC)\n",
+                "Current week (Fable): 14% used · resets Jan 3 at 12am (UTC)\n",
+                "Current week (Sonnet): 0% used · resets 1970-01-01T00:00:00Z\n",
+                "Current week (Opus): 50% used · resets not-a-date\n",
+            )
+        });
+        let windows = parse_claude_usage_response(&reply, now_dec_2026);
+        assert_eq!(windows.len(), 5);
+        assert_eq!(windows[0].bucket, ClaudeQuotaBucket::AllModels);
+        assert_eq!(windows[0].duration_minutes, 300);
+        assert_eq!(windows[0].used_percent, 2);
+        assert_eq!(
+            windows[0].resets_at_sec,
+            parse_rfc3339_timestamp("2026-12-29T20:10:00Z")
+        );
+        assert_eq!(windows[1].bucket, ClaudeQuotaBucket::AllModels);
+        assert_eq!(windows[1].duration_minutes, 10_080);
+        assert_eq!(
+            windows[1].resets_at_sec,
+            parse_rfc3339_timestamp("2026-12-30T19:00:00Z")
+        );
+        assert_eq!(windows[2].bucket, ClaudeQuotaBucket::Fable);
+        assert_eq!(
+            windows[2].resets_at_sec,
+            parse_rfc3339_timestamp("2027-01-03T00:00:00Z")
+        );
+        assert_eq!(windows[3].bucket, ClaudeQuotaBucket::Sonnet);
+        assert_eq!(windows[3].resets_at_sec, None);
+        assert_eq!(windows[4].bucket, ClaudeQuotaBucket::Opus);
+        assert_eq!(windows[4].used_percent, 50);
+        assert_eq!(windows[4].resets_at_sec, None);
+
+        let err_reply = serde_json::json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "result": "Current session: 2% used · resets Dec 30 at 7pm (UTC)"
+        });
+        assert!(parse_claude_usage_response(&err_reply, now_dec_2026).is_empty());
     }
 }

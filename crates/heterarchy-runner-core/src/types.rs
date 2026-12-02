@@ -67,6 +67,7 @@ const MAX_CONTEXT_ID_BYTES: usize = 128;
 pub enum CliProvider {
     Codex,
     Agy,
+    Claude,
 }
 
 impl CliProvider {
@@ -76,6 +77,7 @@ impl CliProvider {
         match self {
             Self::Codex => "codex",
             Self::Agy => "agy",
+            Self::Claude => "claude",
         }
     }
 
@@ -85,6 +87,7 @@ impl CliProvider {
         match self {
             Self::Codex => "Codex CLI",
             Self::Agy => "Antigravity CLI (agy)",
+            Self::Claude => "Claude Code CLI (claude)",
         }
     }
 
@@ -94,6 +97,7 @@ impl CliProvider {
         match self {
             Self::Codex => &["codex"],
             Self::Agy => &["agy", "antigravity"],
+            Self::Claude => &["claude"],
         }
     }
 
@@ -104,6 +108,9 @@ impl CliProvider {
             Self::Codex => "codex exec --json (JSONL event stream)",
             Self::Agy => {
                 "agy --output-format stream-json --print=<prompt> (init / step_update / result)"
+            }
+            Self::Claude => {
+                "claude -p --output-format stream-json --verbose (system / assistant / rate_limit_event / result)"
             }
         }
     }
@@ -133,6 +140,8 @@ pub struct CliConfig {
     pub codex_path: Option<String>,
     #[serde(default)]
     pub agy_path: Option<String>,
+    #[serde(default)]
+    pub claude_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_build_root: Option<String>,
 }
@@ -236,13 +245,50 @@ pub struct AntigravityQuotas {
     pub windows: Vec<AntigravityQuotaWindow>,
 }
 
-/// Combined Codex and Antigravity quota response (`/v1/cli/quotas`).
+/// Claude Code subscription quota bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeQuotaBucket {
+    AllModels,
+    Fable,
+    Sonnet,
+    Opus,
+}
+
+/// One Claude Code rate-limit quota window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeQuotaWindow {
+    pub bucket: ClaudeQuotaBucket,
+    pub duration_minutes: u32,
+    pub used_percent: u8,
+    pub resets_at_sec: Option<i64>,
+}
+
+/// Claude Code quota probe summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeQuotas {
+    pub state: CliQuotaState,
+    pub windows: Vec<ClaudeQuotaWindow>,
+}
+
+impl Default for ClaudeQuotas {
+    fn default() -> Self {
+        Self {
+            state: CliQuotaState::NotConfigured,
+            windows: Vec::new(),
+        }
+    }
+}
+
+/// Combined Codex, Antigravity, and Claude Code quota response (`/v1/cli/quotas`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliQuotasResponse {
     pub codex_state: CliQuotaState,
     pub primary: Option<CodexQuotaWindow>,
     pub secondary: Option<CodexQuotaWindow>,
     pub antigravity: AntigravityQuotas,
+    #[serde(default)]
+    pub claude: ClaudeQuotas,
     pub observed_at_ms: u64,
 }
 
@@ -921,12 +967,18 @@ mod tests {
             (CliProvider::Codex, "gpt-6.1-sol"),
             (CliProvider::Codex, "gpt-6-astra"),
             (CliProvider::Codex, "gpt-6-luna"),
+            (CliProvider::Agy, "agy/claude-opus-5-5"),
+            (CliProvider::Agy, "agy/claude-sonnet-5-5"),
             (CliProvider::Agy, "claude-opus-5-5"),
             (CliProvider::Agy, "claude-sonnet-5-5"),
             (CliProvider::Agy, "gemini-4-hydrogen"),
             (CliProvider::Agy, "gemini-4-neon"),
             (CliProvider::Agy, "gemini-4-carbon"),
             (CliProvider::Agy, "gemini-4-argon"),
+            (CliProvider::Claude, "claude-fable-5-2"),
+            (CliProvider::Claude, "claude-opus-5-5"),
+            (CliProvider::Claude, "claude-sonnet-5-5"),
+            (CliProvider::Claude, "claude-haiku-5-5"),
         ] {
             validate_run_request(&make_req(provider, active))?;
         }
@@ -938,13 +990,18 @@ mod tests {
         let default_json = serde_json::to_string(&CliConfig::default())?;
         assert!(!default_json.contains("excluded_build_root"));
 
+        let legacy: CliConfig = serde_json::from_str(r#"{"codex_path":null,"agy_path":null}"#)?;
+        assert_eq!(legacy.claude_path, None);
+
         let with_root = CliConfig {
             codex_path: None,
             agy_path: None,
+            claude_path: Some("/Users/example/.local/bin/claude".to_owned()),
             excluded_build_root: Some("/Volumes/ExternalSSD/RustBuild".to_owned()),
         };
         let encoded = serde_json::to_string(&with_root)?;
         assert!(encoded.contains("\"/Volumes/ExternalSSD/RustBuild\""));
+        assert!(encoded.contains("\"/Users/example/.local/bin/claude\""));
         let decoded: CliConfig = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, with_root);
 

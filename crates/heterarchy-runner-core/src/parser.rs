@@ -16,10 +16,12 @@ use crate::types::{
     truncate_suffix_chars,
 };
 
-const EXACT_ACTION_MAP: [(&str, CliActionKind, &str); 30] = [
+const EXACT_ACTION_MAP: [(&str, CliActionKind, &str); 38] = [
     ("web_search", CliActionKind::Search, "웹 검색 중"),
     ("web_search_call", CliActionKind::Search, "웹 검색 중"),
+    ("websearch", CliActionKind::Search, "웹 검색 중"),
     ("search_web", CliActionKind::Search, "웹 검색 중"),
+    ("webfetch", CliActionKind::Search, "웹 페이지 열람 중"),
     (
         "read_url_content",
         CliActionKind::Search,
@@ -31,13 +33,23 @@ const EXACT_ACTION_MAP: [(&str, CliActionKind, &str); 30] = [
         "프로젝트 파일 확인 중",
     ),
     ("local_shell_call", CliActionKind::Files, "명령 실행 중"),
+    ("bash", CliActionKind::Files, "명령 실행 중"),
     ("run_command", CliActionKind::Files, "프로젝트 파일 확인 중"),
     ("file_change", CliActionKind::Files, "프로젝트 파일 수정 중"),
+    ("edit", CliActionKind::Files, "프로젝트 파일 수정 중"),
+    ("write", CliActionKind::Files, "프로젝트 파일 수정 중"),
+    (
+        "notebookedit",
+        CliActionKind::Files,
+        "프로젝트 파일 수정 중",
+    ),
     ("file_read", CliActionKind::Files, "프로젝트 파일 읽는 중"),
+    ("read", CliActionKind::Files, "프로젝트 파일 읽는 중"),
     ("read_file", CliActionKind::Files, "프로젝트 파일 읽는 중"),
     ("view_file", CliActionKind::Files, "프로젝트 파일 읽는 중"),
     ("grep", CliActionKind::Files, "프로젝트 코드 검색 중"),
     ("grep_search", CliActionKind::Files, "프로젝트 코드 검색 중"),
+    ("glob", CliActionKind::Files, "프로젝트 구조 탐색 중"),
     (
         "find_by_name",
         CliActionKind::Files,
@@ -61,11 +73,15 @@ const EXACT_ACTION_MAP: [(&str, CliActionKind, &str); 30] = [
     ("init", CliActionKind::Lifecycle, "세션 준비 중"),
 ];
 
-const AUTH_MARKERS: [&str; 9] = [
+const AUTH_MARKERS: [&str; 13] = [
     "not logged in",
     "login required",
     "please log in",
     "please login",
+    "please run /login",
+    "run /login",
+    "invalid api key",
+    "oauth token",
     "authentication required",
     "not authenticated",
     "unauthorized",
@@ -376,6 +392,197 @@ fn parse_agy_output_inner(
     })
 }
 
+#[derive(Default)]
+struct ClaudeParseState {
+    final_result: Option<String>,
+    assistant_texts: Vec<String>,
+    summary_parts: Vec<String>,
+    diagnostic: Option<String>,
+    events: Vec<CliEventMetadata>,
+    has_error_event: bool,
+    terminal_success: bool,
+}
+
+impl ClaudeParseState {
+    fn fold_event(&mut self, event: &Map<String, Value>) {
+        let Some(event_type) = event.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        let subtype = event.get("subtype").and_then(Value::as_str);
+
+        if self.events.len() < MAX_CLI_EVENTS {
+            let item_type = subtype.map(str::to_owned).or_else(|| {
+                (event_type == "assistant").then(|| primary_claude_assistant_block_type(event))?
+            });
+            let status = claude_event_status(event, subtype);
+            self.events.push(CliEventMetadata {
+                sequence: u64::try_from(self.events.len() + 1).unwrap_or(u64::MAX),
+                event_type: truncate_prefix_chars(event_type, 120),
+                item_type: item_type.map(|s| truncate_prefix_chars(&s, 120)),
+                status: status.map(|s| truncate_prefix_chars(&s, 80)),
+            });
+        }
+
+        match event_type {
+            "error" => {
+                self.has_error_event = true;
+                self.diagnostic = extract_diagnostic_str(event).or_else(|| self.diagnostic.take());
+            }
+            "assistant" => self.fold_assistant_event(event),
+            "result" => self.fold_result_event(event, subtype),
+            _ => {}
+        }
+    }
+
+    fn fold_assistant_event(&mut self, event: &Map<String, Value>) {
+        if let Some(err_text) = extract_diagnostic_str(event) {
+            self.has_error_event = true;
+            self.diagnostic = Some(err_text);
+        }
+        let Some(blocks) = claude_content_blocks(event) else {
+            return;
+        };
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("thinking") => {
+                    let thought = string_field(block, &["thinking", "text"])
+                        .map(|s| truncate_prefix_chars(&s, MAX_CLI_SUMMARY_CHARS));
+                    append_unique_thought(&mut self.summary_parts, thought);
+                }
+                Some("text") => {
+                    if let Some(text) = string_field(block, &["text"]) {
+                        self.assistant_texts.push(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn fold_result_event(&mut self, event: &Map<String, Value>, subtype: Option<&str>) {
+        let is_error = event
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let result_text = string_field(event, &["result"]);
+        let errors_diag = extract_claude_errors_array(event);
+        let subtype_is_error =
+            subtype.is_some_and(|s| s.starts_with("error") || matches!(s, "failed" | "cancelled"));
+        if is_error || subtype_is_error {
+            self.has_error_event = true;
+            self.diagnostic = errors_diag
+                .or_else(|| extract_diagnostic_str(event))
+                .or(result_text)
+                .or_else(|| self.diagnostic.take());
+        } else if let Some(text) = result_text {
+            self.final_result = Some(text);
+            self.terminal_success = true;
+        } else if subtype == Some("success") && !self.assistant_texts.is_empty() {
+            self.terminal_success = true;
+        }
+    }
+}
+
+/// Extract non-empty Claude Code (`claude -p --output-format stream-json --verbose`)
+/// final reply, thinking summary, and event metadata.
+///
+/// # Errors
+/// Returns [`ReplyLimitExceeded`] if the assembled assistant reply exceeds
+/// [`MAX_CLI_REPLY_CHARS`].
+pub fn parse_claude_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitExceeded> {
+    let mut state = ClaudeParseState::default();
+    for event in json_objects(stdout) {
+        state.fold_event(&event);
+    }
+
+    let reply = state.final_result.or_else(|| {
+        if state.terminal_success && !state.assistant_texts.is_empty() {
+            Some(state.assistant_texts.join("\n\n"))
+        } else {
+            None
+        }
+    });
+
+    if reply
+        .as_ref()
+        .is_some_and(|text| text.chars().count() > MAX_CLI_REPLY_CHARS)
+    {
+        return Err(ReplyLimitExceeded);
+    }
+
+    Ok(CliParsedOutput {
+        reply,
+        reasoning_summary: join_bounded_summaries(&state.summary_parts),
+        events: state.events,
+        diagnostic: state.diagnostic,
+        has_error_event: state.has_error_event,
+        terminal_success: state.terminal_success,
+    })
+}
+
+fn claude_content_blocks(event: &Map<String, Value>) -> Option<Vec<&Map<String, Value>>> {
+    let arr = event
+        .get("message")
+        .and_then(Value::as_object)
+        .and_then(|msg| msg.get("content"))
+        .and_then(Value::as_array)?;
+    Some(arr.iter().filter_map(Value::as_object).collect())
+}
+
+fn primary_claude_assistant_block_type(event: &Map<String, Value>) -> Option<String> {
+    let blocks = claude_content_blocks(event)?;
+    for block in &blocks {
+        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+            return string_field(block, &["name"]).or_else(|| Some("tool_use".to_owned()));
+        }
+    }
+    for block in &blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text")
+            && string_field(block, &["text"]).is_some()
+        {
+            return Some("text".to_owned());
+        }
+    }
+    for block in &blocks {
+        if block.get("type").and_then(Value::as_str) == Some("thinking") {
+            return Some("thinking".to_owned());
+        }
+    }
+    None
+}
+
+fn claude_event_status(event: &Map<String, Value>, subtype: Option<&str>) -> Option<String> {
+    if let Some(status) = string_field(event, &["status"]) {
+        return Some(status);
+    }
+    if let Some(rl_status) = event
+        .get("rate_limit_info")
+        .and_then(Value::as_object)
+        .and_then(|info| string_field(info, &["status"]))
+    {
+        return Some(rl_status);
+    }
+    subtype.map(str::to_owned)
+}
+
+fn extract_claude_errors_array(event: &Map<String, Value>) -> Option<String> {
+    let arr = event.get("errors")?.as_array()?;
+    let parts: Vec<String> = arr
+        .iter()
+        .filter_map(|entry| match entry {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Value::Object(obj) => string_field(obj, &["message", "error", "detail"]),
+            _ => None,
+        })
+        .take(4)
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
 /// Stateful per-run projector turning CLI JSONL lines and `agy` transcript
 /// updates into live [`CliLiveEvent`] payloads.
 #[derive(Debug)]
@@ -420,6 +627,7 @@ impl LiveCliStreamProjector {
         match self.provider {
             CliProvider::Codex => self.project_codex(&event, sequence),
             CliProvider::Agy => self.project_agy(&event, sequence),
+            CliProvider::Claude => self.project_claude(&event, sequence),
         }
     }
 
@@ -611,6 +819,176 @@ impl LiveCliStreamProjector {
             reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
             text_preview,
         })
+    }
+
+    fn project_claude(
+        &mut self,
+        event: &Map<String, Value>,
+        sequence: u64,
+    ) -> Option<CliLiveEvent> {
+        let event_type = string_field(event, &["type"])?;
+        let subtype = string_field(event, &["subtype"]);
+        match event_type.as_str() {
+            "system" => {
+                if !matches!(subtype.as_deref(), Some("init" | "status")) {
+                    return None;
+                }
+                let (action_kind, action_label) =
+                    classify_live_action(&event_type, subtype.as_deref());
+                Some(CliLiveEvent {
+                    sequence,
+                    event_type: truncate_prefix_chars(&event_type, 120),
+                    item_type: subtype.as_deref().map(|s| truncate_prefix_chars(s, 120)),
+                    status: subtype.map(|s| truncate_prefix_chars(&s, 80)),
+                    action_kind,
+                    action_label: action_label.to_owned(),
+                    detail: None,
+                    reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
+                    text_preview: None,
+                })
+            }
+            "assistant" => self.project_claude_assistant(event, sequence),
+            "result" => {
+                let is_error = event
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let (action_kind, action_label, text_preview) = if is_error {
+                    (CliActionKind::Lifecycle, "CLI 작업 진행 중", None)
+                } else {
+                    let preview = event
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| truncate_suffix_chars(s, MAX_STREAM_TEXT_PREVIEW_CHARS));
+                    (CliActionKind::Writing, "최종 발언 정리 중", preview)
+                };
+                Some(CliLiveEvent {
+                    sequence,
+                    event_type: "result".to_owned(),
+                    item_type: subtype.as_deref().map(|s| truncate_prefix_chars(s, 120)),
+                    status: subtype.map(|s| truncate_prefix_chars(&s, 80)),
+                    action_kind,
+                    action_label: action_label.to_owned(),
+                    detail: None,
+                    reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
+                    text_preview,
+                })
+            }
+            "rate_limit_event" => {
+                let rl_status = event
+                    .get("rate_limit_info")
+                    .and_then(Value::as_object)
+                    .and_then(|info| string_field(info, &["status"]))?;
+                if !rl_status.eq_ignore_ascii_case("rejected") {
+                    return None;
+                }
+                Some(CliLiveEvent {
+                    sequence,
+                    event_type: "rate_limit_event".to_owned(),
+                    item_type: Some("rate_limit".to_owned()),
+                    status: Some(truncate_prefix_chars(&rl_status, 80)),
+                    action_kind: CliActionKind::Lifecycle,
+                    action_label: "CLI 작업 진행 중".to_owned(),
+                    detail: None,
+                    reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
+                    text_preview: None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn project_claude_assistant(
+        &mut self,
+        event: &Map<String, Value>,
+        sequence: u64,
+    ) -> Option<CliLiveEvent> {
+        let blocks = claude_content_blocks(event)?;
+        let mut saw_thinking = false;
+        let mut first_tool: Option<(String, &Map<String, Value>)> = None;
+        let mut text_parts: Vec<String> = Vec::new();
+        let empty = Map::new();
+
+        for block in blocks {
+            let Some(block_type) = block.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            match block_type {
+                "thinking" => {
+                    if let Some(thought) = string_field(block, &["thinking", "text"]) {
+                        let bounded = truncate_prefix_chars(&thought, MAX_CLI_SUMMARY_CHARS);
+                        append_distinct_blocks(&mut self.thinking_blocks, vec![bounded]);
+                        saw_thinking = true;
+                    }
+                }
+                "tool_use" => {
+                    if first_tool.is_none() {
+                        let name =
+                            string_field(block, &["name"]).unwrap_or_else(|| "tool_use".to_owned());
+                        let input = block
+                            .get("input")
+                            .and_then(Value::as_object)
+                            .unwrap_or(&empty);
+                        first_tool = Some((name, input));
+                    }
+                }
+                "text" => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        text_parts.push(text.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((tool_name, input)) = first_tool {
+            let (action_kind, action_label) = classify_live_action("assistant", Some(&tool_name));
+            return Some(CliLiveEvent {
+                sequence,
+                event_type: "assistant".to_owned(),
+                item_type: Some(truncate_prefix_chars(&tool_name, 120)),
+                status: None,
+                action_kind,
+                action_label: action_label.to_owned(),
+                detail: extract_action_detail(input, action_kind),
+                reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
+                text_preview: None,
+            });
+        }
+        if !text_parts.is_empty() {
+            let joined = text_parts.join("\n\n");
+            return Some(CliLiveEvent {
+                sequence,
+                event_type: "assistant".to_owned(),
+                item_type: Some("text".to_owned()),
+                status: None,
+                action_kind: CliActionKind::Writing,
+                action_label: "발언 작성 중".to_owned(),
+                detail: None,
+                reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
+                text_preview: Some(truncate_suffix_chars(
+                    &joined,
+                    MAX_STREAM_TEXT_PREVIEW_CHARS,
+                )),
+            });
+        }
+        if saw_thinking {
+            return Some(CliLiveEvent {
+                sequence,
+                event_type: "assistant".to_owned(),
+                item_type: Some("thinking".to_owned()),
+                status: None,
+                action_kind: CliActionKind::Thinking,
+                action_label: "추론 정리 중".to_owned(),
+                detail: None,
+                reasoning_summary: join_bounded_summaries(&self.thinking_blocks),
+                text_preview: None,
+            });
+        }
+        None
     }
 }
 
@@ -992,6 +1370,8 @@ fn extract_action_detail(
                 "Path",
                 "path",
                 "file_path",
+                "notebook_path",
+                "pattern",
                 "DirectoryPath",
                 "CommandLine",
                 "command",
@@ -1367,6 +1747,74 @@ mod tests {
         assert_eq!(
             recovered.reasoning_summary.as_deref(),
             Some("Final synthesis")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_claude_output_and_live_projector_handle_blocks_errors_and_limits() -> TestResult {
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"s-1","model":"claude-sonnet-5-5","tools":["Read","WebSearch"]}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting src/lib.rs"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"src/lib.rs"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","content":"fn main() {}"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-2","name":"WebSearch","input":{"query":"rust edition 2024"}}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Draft answer"}]}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Final Claude answer."}"#,
+        ];
+        let joined = format!("{}\n", lines.join("\n"));
+        let parsed = parse_claude_output(joined.as_bytes()).map_err(|_| "reply limit")?;
+        assert!(parsed.terminal_success);
+        assert!(!parsed.has_error_event);
+        assert_eq!(parsed.reply.as_deref(), Some("Final Claude answer."));
+        assert_eq!(
+            parsed.reasoning_summary.as_deref(),
+            Some("Inspecting src/lib.rs")
+        );
+        assert_eq!(parsed.events.len(), 7);
+
+        let mut projector = LiveCliStreamProjector::new(CliProvider::Claude, None);
+        let projected: Vec<CliLiveEvent> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| projector.project_line(line.as_bytes(), (idx + 1) as u64))
+            .collect();
+        assert_eq!(projected.len(), 5);
+        assert_eq!(projected[0].action_kind, CliActionKind::Lifecycle);
+        assert_eq!(projected[1].action_kind, CliActionKind::Files);
+        assert_eq!(projected[1].detail.as_deref(), Some("src/lib.rs"));
+        assert_eq!(
+            projected[1].reasoning_summary.as_deref(),
+            Some("Inspecting src/lib.rs")
+        );
+        assert_eq!(projected[2].action_kind, CliActionKind::Search);
+        assert_eq!(projected[2].detail.as_deref(), Some("rust edition 2024"));
+        assert_eq!(projected[3].action_kind, CliActionKind::Writing);
+        assert_eq!(projected[3].text_preview.as_deref(), Some("Draft answer"));
+        assert_eq!(projected[4].event_type, "result");
+        assert_eq!(
+            projected[4].text_preview.as_deref(),
+            Some("Final Claude answer.")
+        );
+
+        let err_sample = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Invalid API key · Please run /login"}"#;
+        let err_parsed = parse_claude_output(err_sample.as_bytes()).map_err(|_| "reply limit")?;
+        assert!(err_parsed.has_error_event);
+        assert_eq!(
+            classify_cli_failure(err_parsed.diagnostic.as_deref()),
+            (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired)
+        );
+
+        let oversized = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "x".repeat(MAX_CLI_REPLY_CHARS + 1),
+        })
+        .to_string();
+        assert_eq!(
+            parse_claude_output(oversized.as_bytes()),
+            Err(ReplyLimitExceeded)
         );
         Ok(())
     }

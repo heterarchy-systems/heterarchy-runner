@@ -1,4 +1,4 @@
-//! Pure Rust local `codex` and `agy` CLI execution supervision, sandbox and
+//! Pure Rust local `codex`, `agy`, and `claude` CLI execution supervision, sandbox and
 //! environment scrubbing, live JSONL/transcript projection, and quota probing.
 
 pub mod command;
@@ -11,7 +11,8 @@ pub mod types;
 
 pub use command::{
     ALLOWLISTED_HOST_ENV_KEYS, build_cli_invocation, build_cli_invocation_with_images,
-    build_cli_invocation_with_timeout, build_scrubbed_env,
+    build_cli_invocation_with_timeout, build_scrubbed_env, normalize_agy_model_id,
+    normalize_claude_model_id,
 };
 pub use discovery::{
     collect_cli_candidates, collect_cli_candidates_with_excluded, inspect_cli_settings,
@@ -21,7 +22,8 @@ pub use discovery::{
 pub use parser::{
     CliParsedOutput, LiveCliStreamProjector, classify_cli_failure, is_auth_diagnostic,
     is_route_diagnostic, is_timeout_diagnostic, parse_agy_output, parse_agy_recovery_output,
-    parse_codex_output, read_agy_conversation_thinking, read_agy_terminal_planner_reply,
+    parse_claude_output, parse_codex_output, read_agy_conversation_thinking,
+    read_agy_terminal_planner_reply,
 };
 pub use path_guard::{
     TempIsolatedCwd, active_excluded_build_roots, has_codex_runtime_companions, is_allowed_tmpdir,
@@ -39,14 +41,14 @@ pub use process::{
 pub use quota::QuotaProber;
 pub use types::{
     AntigravityQuotaGroup, AntigravityQuotaWindow, AntigravityQuotas, ApprovalMode,
-    CancelRunResponse, CliActionKind, CliConfig, CliErrorCode, CliEventMetadata, CliLiveEvent,
-    CliLoginState, CliProvider, CliQuotaState, CliQuotasResponse, CliResolutionSource,
-    CliRunRequest, CliRunResponse, CliRunStartedEvent, CliSettingsResponse, CliToolStatus,
-    EXCLUDED_BUILD_ROOT_ENV, ErrorEnvelope, ExecutionStatus, HealthResponse, InvalidCliPathError,
-    InvalidRunRequestError, LIVE_EVENT_CHANNEL_CAPACITY, MAX_ATTACHED_IMAGE_BYTES,
-    MAX_ATTACHED_IMAGES, MAX_CLI_PROMPT_BYTES, MAX_TOTAL_ATTACHED_IMAGE_BYTES,
-    ProcessReclamationOutcome, ProtectedProcessIdentity, ProtectedRunBinding, ProtectedRunOutcome,
-    ProtectedRunReceipt, RUST_BUILD_ROOT_ENV, RunEnvContext, ValidatedEnvContext,
-    is_retired_model_id, validate_run_id, validate_run_request, validate_run_request_with_excluded,
-    validate_runner_instance_id,
+    CancelRunResponse, ClaudeQuotaBucket, ClaudeQuotaWindow, ClaudeQuotas, CliActionKind,
+    CliConfig, CliErrorCode, CliEventMetadata, CliLiveEvent, CliLoginState, CliProvider,
+    CliQuotaState, CliQuotasResponse, CliResolutionSource, CliRunRequest, CliRunResponse,
+    CliRunStartedEvent, CliSettingsResponse, CliToolStatus, EXCLUDED_BUILD_ROOT_ENV, ErrorEnvelope,
+    ExecutionStatus, HealthResponse, InvalidCliPathError, InvalidRunRequestError,
+    LIVE_EVENT_CHANNEL_CAPACITY, MAX_ATTACHED_IMAGE_BYTES, MAX_ATTACHED_IMAGES,
+    MAX_CLI_PROMPT_BYTES, MAX_TOTAL_ATTACHED_IMAGE_BYTES, ProcessReclamationOutcome,
+    ProtectedProcessIdentity, ProtectedRunBinding, ProtectedRunOutcome, ProtectedRunReceipt,
+    RUST_BUILD_ROOT_ENV, RunEnvContext, ValidatedEnvContext, is_retired_model_id, validate_run_id,
+    validate_run_request, validate_run_request_with_excluded, validate_runner_instance_id,
 };

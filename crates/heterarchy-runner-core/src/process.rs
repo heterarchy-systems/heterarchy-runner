@@ -23,7 +23,7 @@ use crate::command::{
 use crate::discovery::resolve_effective_cli_binary_with_excluded;
 use crate::parser::{
     LiveCliStreamProjector, classify_cli_failure, is_timeout_diagnostic, parse_agy_output,
-    parse_agy_recovery_output, parse_codex_output,
+    parse_agy_recovery_output, parse_claude_output, parse_codex_output,
 };
 use crate::path_guard::{
     TempIsolatedCwd, is_excluded_build_path, validate_cli_executable_path_with_excluded,
@@ -839,6 +839,7 @@ pub enum StreamOutboundEvent {
 pub struct CliRunSupervisionOptions {
     pub configured_codex: Option<String>,
     pub configured_agy: Option<String>,
+    pub configured_claude: Option<String>,
     pub configured_excluded_build_root: Option<PathBuf>,
     pub home_override: Option<PathBuf>,
     pub runner_instance_id: Option<String>,
@@ -888,6 +889,7 @@ async fn prepare_launch_plan(
     let configured_path = match request.provider {
         CliProvider::Codex => options.configured_codex.as_deref(),
         CliProvider::Agy => options.configured_agy.as_deref(),
+        CliProvider::Claude => options.configured_claude.as_deref(),
     };
     let binary_path = match resolve_binary_for_run(
         request.provider,
@@ -1607,6 +1609,7 @@ async fn run_spawned_child(
     let parsed = match request.provider {
         CliProvider::Codex => parse_codex_output(&stdout_buf),
         CliProvider::Agy => parse_agy_output(&stdout_buf, agy_home_dir.as_deref()),
+        CliProvider::Claude => parse_claude_output(&stdout_buf),
     };
     let Ok(parsed) = parsed else {
         let mut overflow_meta = proc_meta;

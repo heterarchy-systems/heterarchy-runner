@@ -1,11 +1,13 @@
 //! CLI executable discovery (`PATH`, login shell, well-known directories) and
-//! `codex`/`agy` capability & login probing (`/v1/cli/settings`).
+//! `codex`/`agy`/`claude` capability & login probing (`/v1/cli/settings`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
 
 use crate::command::build_scrubbed_env_from_with_excluded;
 use crate::path_guard::{
@@ -63,7 +65,7 @@ fn validate_provider_executable_path(
         CliProvider::Codex => {
             validate_codex_executable_path_with_excluded(raw, configured_excluded_root)
         }
-        CliProvider::Agy => {
+        CliProvider::Agy | CliProvider::Claude => {
             validate_cli_executable_path_with_excluded(raw, configured_excluded_root)
         }
     }
@@ -202,20 +204,23 @@ pub(crate) fn resolve_explicit_query_path(
         .map_err(|err| err.to_string())
 }
 
-/// Probe `codex` and `agy` CLI availability, candidate locations, version, and
-/// login state for `GET /v1/cli/settings`.
+/// Probe `codex`, `agy`, and `claude` CLI availability, candidate locations,
+/// version, and login state for `GET /v1/cli/settings`.
 pub async fn inspect_cli_settings(
     configured_codex: Option<String>,
     configured_agy: Option<String>,
+    configured_claude: Option<String>,
 ) -> CliSettingsResponse {
-    inspect_cli_settings_with_excluded(configured_codex, configured_agy, None).await
+    inspect_cli_settings_with_excluded(configured_codex, configured_agy, configured_claude, None)
+        .await
 }
 
-/// Probe `codex` and `agy` CLI settings while enforcing an optional runtime
-/// `configured_excluded_root`.
+/// Probe `codex`, `agy`, and `claude` CLI settings while enforcing an optional
+/// runtime `configured_excluded_root`.
 pub async fn inspect_cli_settings_with_excluded(
     configured_codex: Option<String>,
     configured_agy: Option<String>,
+    configured_claude: Option<String>,
     configured_excluded_root: Option<PathBuf>,
 ) -> CliSettingsResponse {
     let excluded_ref = configured_excluded_root.as_deref();
@@ -223,7 +228,7 @@ pub async fn inspect_cli_settings_with_excluded(
     let ambient_path = std::env::var_os("PATH");
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
 
-    let (codex_status, agy_status) = tokio::join!(
+    let (codex_status, agy_status, claude_status) = tokio::join!(
         build_tool_status(
             CliProvider::Codex,
             configured_codex,
@@ -240,10 +245,18 @@ pub async fn inspect_cli_settings_with_excluded(
             home_dir.as_deref(),
             excluded_ref,
         ),
+        build_tool_status(
+            CliProvider::Claude,
+            configured_claude,
+            &login_paths,
+            ambient_path.as_deref(),
+            home_dir.as_deref(),
+            excluded_ref,
+        ),
     );
 
     CliSettingsResponse {
-        tools: vec![codex_status, agy_status],
+        tools: vec![codex_status, agy_status, claude_status],
         detected_at_ms: epoch_ms(),
     }
 }
@@ -314,6 +327,17 @@ async fn build_tool_status(
                 // agy starts a language server when executed; verify binary header without launching.
                 "agy starts a language server on execution; verified binary format without probing. Login state is checked at run time.".clone_into(&mut login_detail);
             }
+            CliProvider::Claude => {
+                let ((ver_code, ver_line), (auth_state, auth_detail)) = tokio::join!(
+                    probe_cli_first_line(eff, &["--version"], configured_excluded_root),
+                    probe_claude_auth_status(eff, configured_excluded_root),
+                );
+                if ver_code == 0 && !ver_line.is_empty() {
+                    version = Some(ver_line);
+                }
+                login_state = auth_state;
+                login_detail = auth_detail;
+            }
         }
     }
 
@@ -366,6 +390,94 @@ async fn probe_cli_first_line(
     (code, truncate_prefix_chars(first, PROBE_LINE_MAX_CHARS))
 }
 
+async fn probe_claude_auth_status(
+    executable: &str,
+    configured_excluded_root: Option<&Path>,
+) -> (CliLoginState, String) {
+    let env = build_probe_env(configured_excluded_root);
+    let arg_vec = vec![
+        OsString::from("auth"),
+        OsString::from("status"),
+        OsString::from("--json"),
+    ];
+    let Ok((code, stdout, _stderr)) = run_isolated_probe_command(
+        PathBuf::from(executable),
+        arg_vec,
+        PathBuf::from("/tmp"),
+        env,
+        PROBE_TIMEOUT,
+        PROBE_MAX_OUTPUT_BYTES,
+    )
+    .await
+    else {
+        return (
+            CliLoginState::Unknown,
+            "claude auth status probe failed or timed out".to_owned(),
+        );
+    };
+    parse_claude_auth_status(code, &stdout)
+}
+
+fn parse_claude_auth_status(exit_code: i32, stdout: &[u8]) -> (CliLoginState, String) {
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(stdout) {
+        if let Some(logged_in) = map.get("loggedIn").and_then(Value::as_bool) {
+            let auth_method = non_empty_str_field(&map, "authMethod");
+            if !logged_in {
+                let detail = match auth_method {
+                    Some(method) => format!("Not logged in to Claude Code ({method})"),
+                    None => "Not logged in to Claude Code (run `claude auth login`)".to_owned(),
+                };
+                return (
+                    CliLoginState::LoggedOut,
+                    truncate_prefix_chars(&detail, PROBE_LINE_MAX_CHARS),
+                );
+            }
+            let subscription = non_empty_str_field(&map, "subscriptionType");
+            let plan_tier = non_empty_str_field(&map, "planTier");
+            let plan_summary = match (subscription, plan_tier) {
+                (Some(sub), Some(tier)) if !sub.eq_ignore_ascii_case(tier) => {
+                    Some(format!("{sub} / {tier}"))
+                }
+                (Some(sub), _) => Some(sub.to_owned()),
+                (None, Some(tier)) => Some(tier.to_owned()),
+                (None, None) => None,
+            };
+            let detail = match (auth_method, plan_summary) {
+                (Some(method), Some(plan)) => format!("Logged in via {method} ({plan})"),
+                (Some(method), None) => format!("Logged in via {method}"),
+                (None, Some(plan)) => format!("Logged in ({plan})"),
+                (None, None) => "Logged in to Claude Code".to_owned(),
+            };
+            return (
+                CliLoginState::LoggedIn,
+                truncate_prefix_chars(&detail, PROBE_LINE_MAX_CHARS),
+            );
+        }
+        return (
+            CliLoginState::Unknown,
+            "claude auth status returned unrecognized JSON".to_owned(),
+        );
+    }
+    if exit_code == 0 {
+        (
+            CliLoginState::Unknown,
+            "claude auth status returned non-JSON output".to_owned(),
+        )
+    } else {
+        (
+            CliLoginState::LoggedOut,
+            format!("claude auth status exited with code {exit_code}"),
+        )
+    }
+}
+
+fn non_empty_str_field<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 async fn resolve_login_shell_paths_async(
     configured_excluded_root: Option<&Path>,
 ) -> BTreeMap<String, PathBuf> {
@@ -375,7 +487,7 @@ async fn resolve_login_shell_paths_async(
     let env = build_probe_env(configured_excluded_root);
     let args = vec![
         OsString::from("-lic"),
-        OsString::from("command -v agy antigravity codex"),
+        OsString::from("command -v agy antigravity codex claude"),
     ];
     let Ok((_code, stdout, _stderr)) = run_isolated_probe_command(
         shell,
@@ -415,7 +527,7 @@ fn resolve_login_shell_paths_sync(
     };
     let env = build_probe_env(configured_excluded_root);
     let Ok(output) = std::process::Command::new(shell)
-        .args(["-lic", "command -v agy antigravity codex"])
+        .args(["-lic", "command -v agy antigravity codex claude"])
         .current_dir("/tmp")
         .env_clear()
         .envs(env)
@@ -455,7 +567,7 @@ fn parse_login_shell_output(
         let Some(name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        if matches!(name, "codex" | "agy" | "antigravity")
+        if matches!(name, "codex" | "agy" | "antigravity" | "claude")
             && !is_excluded_build_path(&path, configured_excluded_root)
         {
             found.entry(name.to_owned()).or_insert(path);
@@ -587,12 +699,22 @@ mod tests {
         p2.set_mode(0o755);
         fs::set_permissions(&mock_agy, p2)?;
 
+        let mock_claude = dir.path().join("mock-claude");
+        fs::write(
+            &mock_claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.333 (Claude Code)'; exit 0; fi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\",\"planTier\":\"max_20x\",\"email\":\"secret@example.com\",\"orgId\":\"org-secret\"}'; exit 0; fi\nexit 1\n",
+        )?;
+        let mut p3 = fs::metadata(&mock_claude)?.permissions();
+        p3.set_mode(0o755);
+        fs::set_permissions(&mock_claude, p3)?;
+
         let resp = inspect_cli_settings(
             Some(mock_codex.to_str().ok_or("utf8")?.to_owned()),
             Some(mock_agy.to_str().ok_or("utf8")?.to_owned()),
+            Some(mock_claude.to_str().ok_or("utf8")?.to_owned()),
         )
         .await;
-        assert_eq!(resp.tools.len(), 2);
+        assert_eq!(resp.tools.len(), 3);
 
         let codex = &resp.tools[0];
         assert_eq!(codex.tool, CliProvider::Codex);
@@ -608,6 +730,23 @@ mod tests {
         assert!(agy.executable_valid);
         assert_eq!(agy.login_state, CliLoginState::Unknown);
         assert!(!marker_file.exists());
+
+        let claude = &resp.tools[2];
+        assert_eq!(claude.tool, CliProvider::Claude);
+        assert_eq!(claude.source, CliResolutionSource::Configured);
+        assert!(claude.executable_valid);
+        assert_eq!(claude.version.as_deref(), Some("2.1.333 (Claude Code)"));
+        assert_eq!(claude.login_state, CliLoginState::LoggedIn);
+        assert_eq!(
+            claude.login_detail,
+            "Logged in via claude.ai (max / max_20x)"
+        );
+        assert!(!claude.login_detail.contains("secret@example.com"));
+        assert!(!claude.login_detail.contains("org-secret"));
+
+        let (logged_out_state, _) =
+            parse_claude_auth_status(1, br#"{"loggedIn":false,"authMethod":"claude.ai"}"#);
+        assert_eq!(logged_out_state, CliLoginState::LoggedOut);
         Ok(())
     }
 }
