@@ -44,11 +44,16 @@ const AGY_READ_ONLY_WORKSPACE_ALLOW_RULES: [&str; 23] = [
     "command(codegraph impact)",
 ];
 
-const AGY_READ_ONLY_DENY_RULES: [&str; 4] = [
+// `mcp(*)` must be an explicit deny: an absent rule falls back to "ask", which
+// headless `agy` auto-denies by ending the turn with no output. Built-in tools
+// such as the browser subagent's DevTools tools are MCP-class even with an
+// empty `mcp_config.json`.
+const AGY_READ_ONLY_DENY_RULES: [&str; 5] = [
     "write_file(*)",
     "download_url(*)",
     "execute_url(*)",
     "unsandboxed(*)",
+    "mcp(*)",
 ];
 
 const AGY_WORKSPACE_WRITE_ALLOW_RULES: [&str; 1] = ["command(*)"];
@@ -842,6 +847,7 @@ mod tests {
             "download_url(*)",
             "execute_url(*)",
             "unsandboxed(*)",
+            "mcp(*)",
         ] {
             assert!(deny.iter().any(|v| v == expected_deny));
         }
