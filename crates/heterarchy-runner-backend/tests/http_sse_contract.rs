@@ -374,11 +374,14 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
         })),
     )
     .await?;
+    let canon_codex = fs::canonicalize(&mock_codex)?;
+    let canon_agy = fs::canonicalize(&mock_agy)?;
+    let canon_claude = fs::canonicalize(&mock_claude)?;
     assert_eq!(st, StatusCode::OK);
     let cfg: CliConfig = serde_json::from_slice(&put_bytes)?;
-    assert_eq!(cfg.codex_path.as_deref(), mock_codex.to_str());
-    assert_eq!(cfg.agy_path.as_deref(), mock_agy.to_str());
-    assert_eq!(cfg.claude_path.as_deref(), mock_claude.to_str());
+    assert_eq!(cfg.codex_path.as_deref(), canon_codex.to_str());
+    assert_eq!(cfg.agy_path.as_deref(), canon_agy.to_str());
+    assert_eq!(cfg.claude_path.as_deref(), canon_claude.to_str());
     assert_eq!(
         cfg.excluded_build_root.as_deref(),
         Some("/Volumes/ExternalSSD/RustBuild")
@@ -400,12 +403,12 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
     );
     assert_eq!(
         settings.tools[1].effective_path.as_deref(),
-        mock_agy.to_str()
+        canon_agy.to_str()
     );
     assert_eq!(settings.tools[2].tool, CliProvider::Claude);
     assert_eq!(
         settings.tools[2].effective_path.as_deref(),
-        mock_claude.to_str()
+        canon_claude.to_str()
     );
     assert_eq!(
         settings.tools[2].version.as_deref(),
@@ -449,7 +452,6 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
     server.stop().await;
     Ok(())
 }
-
 async fn assert_protected_pre_cancel_fence(
     addr: SocketAddr,
     instance_id: &str,
@@ -611,7 +613,6 @@ async fn protected_run_binds_instance_and_preserves_pre_cancel_fence() -> TestRe
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn protected_shutdown_drains_process_group_before_receipt_completion() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-protected-shutdown-")?;
@@ -761,7 +762,6 @@ async fn protected_stream_started_event_is_bound_to_runner_instance() -> TestRes
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn protected_cancel_stays_pending_until_process_group_is_reaped() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-protected-cancel-")?;
@@ -847,7 +847,6 @@ async fn protected_cancel_stays_pending_until_process_group_is_reaped() -> TestR
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn one_shot_codex_unbound_sanitizes_tmpdir_and_removes_isolated_cwd() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-codex-")?;
@@ -937,7 +936,6 @@ echo '{{"type":"turn.completed"}}'
     server.stop().await;
     Ok(())
 }
-
 async fn assert_excluded_workspace_rejected(
     addr: SocketAddr,
     mock_agy_str: &str,
@@ -1053,7 +1051,6 @@ echo '{{"event":"result","conversation_id":"11111111-2222-4333-8444-555555555555
     server.stop().await;
     Ok(())
 }
-
 fn write_error_classifier_mock(dir: &Path) -> Result<PathBuf, TestError> {
     write_executable_script(
         dir,
@@ -1158,7 +1155,6 @@ async fn one_shot_runs_classify_auth_route_and_missing_output() -> TestResult {
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn one_shot_runs_enforce_timeout_and_cli_busy_semaphore_saturation() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-busy-")?;
@@ -1242,7 +1238,6 @@ async fn one_shot_runs_enforce_timeout_and_cli_busy_semaphore_saturation() -> Te
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn streaming_agy_transcript_thinking_tailing_emits_live_events() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-agy-sse-")?;
@@ -1342,7 +1337,6 @@ echo '{{"event":"result","conversation_id":"{cid}","result":{{"status":"SUCCESS"
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn streaming_sse_disconnect_kills_child_and_grandchild_pgid() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-drop-")?;
@@ -1398,7 +1392,6 @@ async fn streaming_sse_disconnect_kills_child_and_grandchild_pgid() -> TestResul
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn streaming_cancel_endpoint_kills_child_and_grandchild_pgid() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-cancel-")?;
@@ -1476,7 +1469,6 @@ async fn streaming_cancel_endpoint_kills_child_and_grandchild_pgid() -> TestResu
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn one_shot_runs_enforce_output_limits_for_stdout_and_stderr() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-outlim-")?;
@@ -1535,7 +1527,6 @@ async fn one_shot_runs_enforce_output_limits_for_stdout_and_stderr() -> TestResu
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn streaming_sse_returns_final_cli_busy_when_semaphore_saturated() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-sse-busy-")?;
@@ -1614,7 +1605,6 @@ async fn streaming_sse_returns_final_cli_busy_when_semaphore_saturated() -> Test
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn one_shot_runs_forward_workspace_write_and_full_access_flags() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-perms-")?;
@@ -1690,7 +1680,6 @@ async fn one_shot_runs_forward_workspace_write_and_full_access_flags() -> TestRe
     server.stop().await;
     Ok(())
 }
-
 async fn setup_agy_idle_fixture(
     dir: &Path,
 ) -> Result<(TestServer, PathBuf, PathBuf, PathBuf), TestError> {
@@ -1840,7 +1829,6 @@ async fn agy_background_idle_watchdog_recovers_reply_or_times_out_stalled_tasks(
     server.stop().await;
     Ok(())
 }
-
 #[tokio::test]
 async fn one_shot_runs_validate_and_forward_image_paths_for_codex_and_agy() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-images-")?;
@@ -1944,7 +1932,6 @@ async fn one_shot_runs_validate_and_forward_image_paths_for_codex_and_agy() -> T
     server.stop().await;
     Ok(())
 }
-
 async fn assert_claude_sse_stream_run(addr: SocketAddr) -> TestResult {
     let (resp, _sender, conn_task) = open_sse_stream(
         addr,
@@ -2060,6 +2047,404 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Claude re
     assert!(logged.contains("--model claude-fable-5-2 --effort xhigh"));
     assert!(logged.contains("--permission-mode dontAsk --permission-prompts none"));
     assert!(logged.contains("--disallowedTools WebSearch,WebFetch"));
+
+    server.stop().await;
+    Ok(())
+}
+async fn assert_claude_large_prompt_sse_stdin(
+    addr: SocketAddr,
+    mock_claude: &Path,
+    large_prompt: &str,
+    sentinel: &str,
+    argv_log: &Path,
+    stdin_capture: &Path,
+) -> TestResult {
+    let (resp, _sender, conn_task) = tokio::time::timeout(
+        Duration::from_secs(10),
+        open_sse_stream(
+            addr,
+            "/v1/runs/stream",
+            &serde_json::json!({
+                "run_id": "stdin-large-claude-sse",
+                "provider": "claude",
+                "binary_override": mock_claude.to_str().ok_or("utf8")?,
+                "model_id": "claude-sonnet-5-5",
+                "effect": "high",
+                "approval_mode": "read-only",
+                "prompt": large_prompt
+            }),
+        ),
+    )
+    .await??;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut buf = String::new();
+    let mut saw_started = false;
+    let mut final_resp: Option<CliRunResponse> = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(frame) = next_sse_frame(&mut body, &mut buf).await? {
+            match frame.event.as_str() {
+                "started" => saw_started = true,
+                "final" => {
+                    final_resp = Some(serde_json::from_str(&frame.data)?);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok::<(), TestError>(())
+    })
+    .await??;
+    conn_task.abort();
+    assert!(saw_started);
+    let streamed = final_resp.ok_or("missing final SSE event for large claude prompt")?;
+    assert_eq!(streamed.execution_status, ExecutionStatus::Completed);
+    assert_eq!(streamed.reply.as_deref(), Some("claude-stdin-ok"));
+    assert_eq!(
+        streamed.process_reclamation,
+        ProcessReclamationOutcome::Reaped
+    );
+
+    let claude_argv = fs::read_to_string(argv_log)?;
+    assert!(claude_argv.starts_with("-p "));
+    assert!(!claude_argv.contains(" -- "));
+    assert!(!claude_argv.contains(sentinel));
+    let captured = fs::read_to_string(stdin_capture)?;
+    assert_eq!(captured, large_prompt);
+    assert!(captured.ends_with(sentinel));
+    Ok(())
+}
+
+async fn post_large_stdin_run(
+    addr: SocketAddr,
+    run_id: &str,
+    provider: &str,
+    binary: &Path,
+    model_id: &str,
+    prompt: &str,
+) -> Result<CliRunResponse, TestError> {
+    let (status, bytes) = tokio::time::timeout(
+        Duration::from_secs(10),
+        http_json(
+            addr,
+            Method::POST,
+            "/v1/runs",
+            Some(&serde_json::json!({
+                "run_id": run_id,
+                "provider": provider,
+                "binary_override": binary.to_str().ok_or("utf8")?,
+                "model_id": model_id,
+                "effect": "high",
+                "approval_mode": "read-only",
+                "prompt": prompt
+            })),
+        ),
+    )
+    .await??;
+    assert_eq!(status, StatusCode::OK);
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn write_concurrent_stdin_mock(
+    dir: &Path,
+    name: &str,
+    argv_log: &Path,
+    stdin_capture: &Path,
+    stdout_lines: &str,
+) -> Result<PathBuf, TestError> {
+    write_executable_script(
+        dir,
+        name,
+        &format!(
+            "#!/bin/sh\n# Emit >64 KiB on stderr BEFORE reading stdin so any synchronous stdin write deadlocks.\nhead -c 73728 /dev/zero | tr '\\0' 'e' >&2\nprintf '%s\\n' \"$*\" > \"{}\"\ncat > \"{}\"\n{stdout_lines}\n",
+            argv_log.display(),
+            stdin_capture.display(),
+        ),
+    )
+}
+
+async fn assert_agy_and_early_exit_large_stdin(
+    addr: SocketAddr,
+    dir: &Path,
+    large_prompt: &str,
+) -> TestResult {
+    let agy_argv_log = dir.join("agy-argv.txt");
+    let agy_stdin_capture = dir.join("agy-stdin.txt");
+    let mock_agy = write_concurrent_stdin_mock(
+        dir,
+        "mock-agy-stdin",
+        &agy_argv_log,
+        &agy_stdin_capture,
+        r#"echo '{"event":"result","conversation_id":"11111111-2222-4333-8444-555555555555","result":{"status":"SUCCESS","response":"agy-stdin-ok"}}'"#,
+    )?;
+    let agy_resp = post_large_stdin_run(
+        addr,
+        "stdin-large-agy",
+        "agy",
+        &mock_agy,
+        "gemini-4-hydrogen",
+        large_prompt,
+    )
+    .await?;
+    assert_eq!(agy_resp.execution_status, ExecutionStatus::Completed);
+    assert_eq!(agy_resp.reply.as_deref(), Some("agy-stdin-ok"));
+    let agy_argv = fs::read_to_string(&agy_argv_log)?;
+    assert!(agy_argv.contains("--input-format stream-json"));
+    assert!(!agy_argv.contains("--print="));
+    let agy_stdin = fs::read_to_string(&agy_stdin_capture)?;
+    assert!(agy_stdin.ends_with('\n'));
+    let agy_parsed: Value = serde_json::from_str(agy_stdin.trim_end_matches('\n'))?;
+    assert_eq!(agy_parsed["event"].as_str(), Some("user"));
+    assert_eq!(
+        agy_parsed["message"]["content"].as_str(),
+        Some(large_prompt)
+    );
+
+    // Early-exit child ignores stdin completely to verify BrokenPipe is handled cleanly.
+    let mock_broken_pipe = write_executable_script(
+        dir,
+        "mock-codex-early-exit",
+        "#!/bin/sh\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"early-exit-ok\"}}'\nexit 0\n",
+    )?;
+    let early_resp = post_large_stdin_run(
+        addr,
+        "stdin-large-early-exit",
+        "codex",
+        &mock_broken_pipe,
+        "gpt-6.2-astra",
+        large_prompt,
+    )
+    .await?;
+    assert_eq!(early_resp.execution_status, ExecutionStatus::Completed);
+    assert_eq!(early_resp.reply.as_deref(), Some("early-exit-ok"));
+    assert_eq!(
+        early_resp.process_reclamation,
+        ProcessReclamationOutcome::Reaped
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_prompt_over_100kib_streams_over_concurrent_stdin_without_pipe_deadlock() -> TestResult
+{
+    let dir = TempIsolatedCwd::new("heterarchy-large-stdin-")?;
+    let sentinel = "TRAILING_SENTINEL_110K_OK";
+    let large_prompt = format!("{}{sentinel}", "A".repeat(110 * 1024));
+    assert!(large_prompt.len() > 100 * 1024);
+
+    let codex_argv_log = dir.path().join("codex-argv.txt");
+    let codex_stdin_capture = dir.path().join("codex-stdin.txt");
+    let mock_codex = write_concurrent_stdin_mock(
+        dir.path(),
+        "mock-codex-stdin",
+        &codex_argv_log,
+        &codex_stdin_capture,
+        r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex-stdin-ok"}}'"#,
+    )?;
+
+    let claude_argv_log = dir.path().join("claude-argv.txt");
+    let claude_stdin_capture = dir.path().join("claude-stdin.txt");
+    let mock_claude = write_concurrent_stdin_mock(
+        dir.path(),
+        "mock-claude-stdin",
+        &claude_argv_log,
+        &claude_stdin_capture,
+        "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-stdin\",\"model\":\"claude-sonnet-5-5\",\"tools\":[]}'\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"claude-stdin-ok\"}'",
+    )?;
+
+    let server = TestServer::start(4, None).await?;
+
+    let codex_resp = post_large_stdin_run(
+        server.addr,
+        "stdin-large-codex",
+        "codex",
+        &mock_codex,
+        "gpt-6.2-astra",
+        &large_prompt,
+    )
+    .await?;
+    assert_eq!(codex_resp.execution_status, ExecutionStatus::Completed);
+    assert_eq!(codex_resp.reply.as_deref(), Some("codex-stdin-ok"));
+    assert_eq!(
+        codex_resp.process_reclamation,
+        ProcessReclamationOutcome::Reaped
+    );
+    let codex_argv = fs::read_to_string(&codex_argv_log)?;
+    assert!(codex_argv.trim_end().ends_with(" -"));
+    assert!(!codex_argv.contains(" -- "));
+    assert!(!codex_argv.contains(sentinel));
+    assert_eq!(fs::read_to_string(&codex_stdin_capture)?, large_prompt);
+
+    assert_agy_and_early_exit_large_stdin(server.addr, dir.path(), &large_prompt).await?;
+    assert_claude_large_prompt_sse_stdin(
+        server.addr,
+        &mock_claude,
+        &large_prompt,
+        sentinel,
+        &claude_argv_log,
+        &claude_stdin_capture,
+    )
+    .await?;
+
+    server.stop().await;
+    Ok(())
+}
+
+async fn http_with_headers(
+    addr: SocketAddr,
+    method: Method,
+    path_and_query: &str,
+    host_header: &str,
+    extra_headers: &[(&str, &str)],
+    json_body: Option<&Value>,
+) -> Result<(StatusCode, Bytes), TestError> {
+    let stream = TcpStream::connect(addr).await?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    let conn_task = tokio::spawn(conn);
+
+    let body_bytes = match json_body {
+        Some(val) => Bytes::from(serde_json::to_vec(val)?),
+        None => Bytes::new(),
+    };
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path_and_query)
+        .header("host", host_header);
+    if json_body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    for (name, val) in extra_headers {
+        builder = builder.header(*name, *val);
+    }
+    let req = builder.body(Full::new(body_bytes))?;
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let collected = resp.into_body().collect().await?.to_bytes();
+    drop(sender);
+    let _ = conn_task.await;
+    Ok((status, collected))
+}
+
+#[tokio::test]
+async fn rejects_browser_csrf_headers_and_non_loopback_host_headers() -> TestResult {
+    let server = TestServer::start(4, None).await?;
+    let host_ok = format!("127.0.0.1:{}", server.addr.port());
+
+    for (hdr, val) in [
+        ("origin", "https://evil.example"),
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-dest", "image"),
+    ] {
+        let (st, bytes) = http_with_headers(
+            server.addr,
+            Method::GET,
+            "/v1/cli/settings",
+            &host_ok,
+            &[(hdr, val)],
+            None,
+        )
+        .await?;
+        assert_eq!(st, StatusCode::FORBIDDEN, "header {hdr} must be rejected");
+        let env: ErrorEnvelope = serde_json::from_slice(&bytes)?;
+        assert_eq!(env.code, "BROWSER_ORIGIN_REJECTED");
+    }
+
+    for bad_host in [
+        "evil.example:8800",
+        "192.168.1.5:8800",
+        "127.0.0.1.evil.com",
+    ] {
+        let (st, bytes) =
+            http_with_headers(server.addr, Method::GET, "/healthz", bad_host, &[], None).await?;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "host {bad_host} must be rejected"
+        );
+        let env: ErrorEnvelope = serde_json::from_slice(&bytes)?;
+        assert_eq!(env.code, "NON_LOOPBACK_HOST_REJECTED");
+    }
+    for good_host in [
+        format!("localhost:{}", server.addr.port()),
+        format!("[::1]:{}", server.addr.port()),
+        host_ok,
+    ] {
+        let (st, _) =
+            http_with_headers(server.addr, Method::GET, "/healthz", &good_host, &[], None).await?;
+        assert_eq!(st, StatusCode::OK, "loopback host {good_host} must pass");
+    }
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn query_cannot_weaken_excluded_build_root_and_prefix_flag_injection_is_rejected()
+-> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-runner-sec-")?;
+    let excluded_dir = dir.path().join("excluded-root");
+    fs::create_dir_all(&excluded_dir)?;
+    let canary_log = dir.path().join("canary.log");
+    let forbidden_script = write_executable_script(
+        &excluded_dir,
+        "forbidden-cli",
+        &format!(
+            "#!/bin/sh\necho executed >> \"{}\"\nexit 0\n",
+            canary_log.display()
+        ),
+    )?;
+    let server = TestServer::start(4, None).await?;
+
+    let excluded_canon = fs::canonicalize(&excluded_dir)?;
+    let (st, _) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&serde_json::json!({
+            "excluded_build_root": excluded_canon.to_str().ok_or("utf8")?,
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+
+    let forbidden_str = forbidden_script.to_str().ok_or("utf8")?;
+    for query in [
+        format!("/v1/cli/quotas?excluded_build_root=&claude_path={forbidden_str}"),
+        format!("/v1/cli/quotas?excluded_build_root=/tmp/other-root&claude_path={forbidden_str}"),
+    ] {
+        let (q_st, q_bytes) = http_json(server.addr, Method::GET, &query, None).await?;
+        assert_eq!(q_st, StatusCode::OK);
+        let quotas: CliQuotasResponse = serde_json::from_slice(&q_bytes)?;
+        assert_eq!(quotas.claude.state, CliQuotaState::Unavailable);
+        assert!(
+            !canary_log.exists(),
+            "forbidden script must never execute when query attempts to weaken excluded_build_root"
+        );
+    }
+
+    for (provider, bad_model) in [
+        ("agy", "agy/--dangerously-skip-permissions"),
+        ("claude", "claude/--permission-mode"),
+    ] {
+        let (run_st, run_bytes) = http_json(
+            server.addr,
+            Method::POST,
+            "/v1/runs",
+            Some(&serde_json::json!({
+                "run_id": format!("bad-model-{provider}"),
+                "provider": provider,
+                "model_id": bad_model,
+                "effect": "high",
+                "prompt": "hello"
+            })),
+        )
+        .await?;
+        assert_eq!(run_st, StatusCode::BAD_REQUEST);
+        let env: ErrorEnvelope = serde_json::from_slice(&run_bytes)?;
+        assert_eq!(env.code, "INVALID_RUN_REQUEST");
+    }
 
     server.stop().await;
     Ok(())

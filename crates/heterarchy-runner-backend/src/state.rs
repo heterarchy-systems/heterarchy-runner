@@ -47,6 +47,7 @@ pub enum BackendError {
 pub struct RunnerConfig {
     pub bind_addr: SocketAddr,
     pub max_concurrent_runs: usize,
+    pub allow_non_loopback: bool,
     pub home_override: Option<PathBuf>,
     pub termination_grace_ms: Option<u64>,
     pub agy_idle_after_response_ms: Option<u64>,
@@ -115,6 +116,7 @@ impl RunnerConfig {
         Ok(Self {
             bind_addr,
             max_concurrent_runs,
+            allow_non_loopback,
             home_override: None,
             termination_grace_ms: None,
             agy_idle_after_response_ms: None,
@@ -138,6 +140,7 @@ impl RunnerConfig {
         Ok(Self {
             bind_addr,
             max_concurrent_runs,
+            allow_non_loopback: false,
             home_override: None,
             termination_grace_ms: None,
             agy_idle_after_response_ms: None,
@@ -198,6 +201,7 @@ impl Drop for ActiveRunGuard {
 #[derive(Debug, Clone)]
 pub struct RunnerState {
     max_concurrent_runs: usize,
+    allow_non_loopback: bool,
     semaphore: Arc<Semaphore>,
     cli_config: Arc<RwLock<CliConfig>>,
     run_registry: Arc<Mutex<RunRegistry>>,
@@ -226,6 +230,7 @@ impl RunnerState {
         let boot_id = current_system_boot_id()?;
         Ok(Self {
             max_concurrent_runs: config.max_concurrent_runs,
+            allow_non_loopback: config.allow_non_loopback,
             semaphore: Arc::new(Semaphore::new(config.max_concurrent_runs)),
             cli_config: Arc::new(RwLock::new(CliConfig::default())),
             run_registry: Arc::new(Mutex::new(RunRegistry::default())),
@@ -244,6 +249,11 @@ impl RunnerState {
     #[must_use]
     pub const fn max_concurrent_runs(&self) -> usize {
         self.max_concurrent_runs
+    }
+
+    #[must_use]
+    pub const fn allow_non_loopback(&self) -> bool {
+        self.allow_non_loopback
     }
 
     #[must_use]

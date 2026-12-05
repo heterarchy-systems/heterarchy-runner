@@ -7,9 +7,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderName, HeaderValue};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,8 +24,9 @@ use heterarchy_runner_core::{
     CancelRunResponse, CliConfig, CliErrorCode, CliQuotasResponse, CliRunRequest, CliRunResponse,
     CliRunSupervisionOptions, CliSettingsResponse, ErrorEnvelope, ExecutionStatus, HealthResponse,
     LIVE_EVENT_CHANNEL_CAPACITY, StreamOutboundEvent, inspect_cli_settings_with_excluded,
-    parse_excluded_build_root, supervise_cli_run, validate_cli_executable_path_with_excluded,
-    validate_codex_executable_path_with_excluded, validate_run_request_with_excluded,
+    is_excluded_build_path, parse_excluded_build_root, supervise_cli_run,
+    validate_cli_executable_path_with_excluded, validate_codex_executable_path_with_excluded,
+    validate_run_request_with_excluded,
 };
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
@@ -33,8 +35,11 @@ use tokio_util::sync::CancellationToken;
 use crate::state::{ActiveRunGuard, ProtectedRunRegistrationError, RunnerState};
 
 const CONFIG_BODY_LIMIT_BYTES: usize = 64 * 1024;
-const RUN_BODY_LIMIT_BYTES: usize = 512 * 1024;
+const RUN_BODY_LIMIT_BYTES: usize = 1536 * 1024;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SEC_FETCH_SITE_HEADER: HeaderName = HeaderName::from_static("sec-fetch-site");
+const SEC_FETCH_MODE_HEADER: HeaderName = HeaderName::from_static("sec-fetch-mode");
+const SEC_FETCH_DEST_HEADER: HeaderName = HeaderName::from_static("sec-fetch-dest");
 
 #[derive(Debug, Default, Deserialize)]
 pub struct CliPathQuery {
@@ -74,7 +79,94 @@ pub fn build_router(state: RunnerState) -> Router {
         )
         .merge(config_routes)
         .merge(run_routes)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_local_request_guard,
+        ))
         .with_state(state)
+}
+
+async fn enforce_local_request_guard(
+    State(state): State<RunnerState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    if headers.contains_key(header::ORIGIN)
+        || headers.contains_key(&SEC_FETCH_SITE_HEADER)
+        || headers.contains_key(&SEC_FETCH_MODE_HEADER)
+        || headers.contains_key(&SEC_FETCH_DEST_HEADER)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorEnvelope {
+                code: "BROWSER_ORIGIN_REJECTED".to_owned(),
+                message: "Browser origin and Fetch metadata headers are rejected".to_owned(),
+            }),
+        )
+            .into_response();
+    }
+
+    if !state.allow_non_loopback() {
+        let mut host_iter = headers.get_all(header::HOST).iter();
+        if let Some(first_host) = host_iter.next()
+            && (host_iter.next().is_some()
+                || first_host
+                    .to_str()
+                    .ok()
+                    .is_none_or(|raw| !is_loopback_host_header(raw)))
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorEnvelope {
+                    code: "NON_LOOPBACK_HOST_REJECTED".to_owned(),
+                    message: "Non-loopback Host header rejected".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(request).await
+}
+
+fn is_loopback_host_header(raw: &str) -> bool {
+    if raw.is_empty() || raw.trim() != raw || raw.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some(end_bracket) = rest.find(']') else {
+            return false;
+        };
+        let host_part = &rest[..end_bracket];
+        let tail = &rest[end_bracket + 1..];
+        let port_part = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (host_part, port_part)
+    } else if let Some((host_part, port_part)) = raw.rsplit_once(':') {
+        if host_part.contains(':') {
+            return false;
+        }
+        (host_part, Some(port_part))
+    } else {
+        (raw, None)
+    };
+
+    if let Some(port_str) = port
+        && (port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().ok().is_none_or(|p| p == 0))
+    {
+        return false;
+    }
+
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
 }
 
 async fn get_healthz(State(state): State<RunnerState>) -> Json<HealthResponse> {
@@ -173,12 +265,21 @@ async fn get_cli_settings(
     Query(query): Query<CliPathQuery>,
 ) -> Json<CliSettingsResponse> {
     let configured = state.cli_config();
-    let codex_path = resolve_settings_override(query.codex_path, configured.codex_path);
-    let agy_path = resolve_settings_override(query.agy_path, configured.agy_path);
-    let claude_path = resolve_settings_override(query.claude_path, configured.claude_path);
-    let excluded_root = resolve_query_excluded_root(
+    let (excluded_root, extra_query_excluded) = resolve_query_excluded_roots(
         query.excluded_build_root.as_deref(),
-        configured.excluded_build_root,
+        configured.excluded_build_root.as_deref(),
+    );
+    let codex_path = guard_override_against_extra_excluded(
+        resolve_settings_override(query.codex_path, configured.codex_path),
+        extra_query_excluded.as_deref(),
+    );
+    let agy_path = guard_override_against_extra_excluded(
+        resolve_settings_override(query.agy_path, configured.agy_path),
+        extra_query_excluded.as_deref(),
+    );
+    let claude_path = guard_override_against_extra_excluded(
+        resolve_settings_override(query.claude_path, configured.claude_path),
+        extra_query_excluded.as_deref(),
     );
     Json(
         Box::pin(inspect_cli_settings_with_excluded(
@@ -208,17 +309,46 @@ fn resolve_settings_override(
     }
 }
 
-fn resolve_query_excluded_root(
+/// Resolve the effective excluded build root while guaranteeing that query
+/// parameters can NEVER clear or weaken the server-configured `excluded_build_root`.
+///
+/// Returns `(primary_root, optional_additional_query_root)` so both server and
+/// stricter query exclusions are enforced monotonically.
+fn resolve_query_excluded_roots(
     query_val: Option<&str>,
-    configured_val: Option<String>,
-) -> Option<PathBuf> {
-    match query_val {
-        Some(raw) => match parse_excluded_build_root(raw) {
-            Ok(parsed) => parsed,
-            Err(_) => configured_val.map(PathBuf::from),
-        },
-        None => configured_val.map(PathBuf::from),
+    configured_val: Option<&str>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let server_root = configured_val.and_then(|raw| parse_excluded_build_root(raw).ok().flatten());
+    let query_root = query_val.and_then(|raw| parse_excluded_build_root(raw).ok().flatten());
+
+    match (server_root, query_root) {
+        (Some(server), Some(query)) => {
+            if server == query || query.starts_with(&server) {
+                (Some(server), None)
+            } else if server.starts_with(&query) {
+                // Broader query root strictly subsumes server root.
+                (Some(query), None)
+            } else {
+                (Some(server), Some(query))
+            }
+        }
+        (Some(server), None) => (Some(server), None),
+        (None, Some(query)) => (Some(query), None),
+        (None, None) => (None, None),
     }
+}
+
+fn guard_override_against_extra_excluded(
+    candidate: Option<String>,
+    extra_excluded: Option<&std::path::Path>,
+) -> Option<String> {
+    let path_str = candidate?;
+    if let Some(extra_root) = extra_excluded
+        && is_excluded_build_path(std::path::Path::new(&path_str), Some(extra_root))
+    {
+        return Some("\0excluded-by-query".to_owned());
+    }
+    Some(path_str)
 }
 
 async fn get_cli_quotas(
@@ -226,19 +356,35 @@ async fn get_cli_quotas(
     Query(query): Query<CliPathQuery>,
 ) -> Json<CliQuotasResponse> {
     let configured = state.cli_config();
-    let excluded_root = resolve_query_excluded_root(
+    let (excluded_root, extra_query_excluded) = resolve_query_excluded_roots(
         query.excluded_build_root.as_deref(),
-        configured.excluded_build_root,
+        configured.excluded_build_root.as_deref(),
+    );
+    let guarded_query_codex =
+        guard_override_against_extra_excluded(query.codex_path, extra_query_excluded.as_deref());
+    let guarded_query_agy =
+        guard_override_against_extra_excluded(query.agy_path, extra_query_excluded.as_deref());
+    let guarded_query_claude =
+        guard_override_against_extra_excluded(query.claude_path, extra_query_excluded.as_deref());
+    let guarded_cfg_codex = guard_override_against_extra_excluded(
+        configured.codex_path,
+        extra_query_excluded.as_deref(),
+    );
+    let guarded_cfg_agy =
+        guard_override_against_extra_excluded(configured.agy_path, extra_query_excluded.as_deref());
+    let guarded_cfg_claude = guard_override_against_extra_excluded(
+        configured.claude_path,
+        extra_query_excluded.as_deref(),
     );
     let quotas = state
         .quota_prober()
         .probe_quotas_with_excluded(
-            query.codex_path.as_deref(),
-            query.agy_path.as_deref(),
-            query.claude_path.as_deref(),
-            configured.codex_path,
-            configured.agy_path,
-            configured.claude_path,
+            guarded_query_codex.as_deref(),
+            guarded_query_agy.as_deref(),
+            guarded_query_claude.as_deref(),
+            guarded_cfg_codex,
+            guarded_cfg_agy,
+            guarded_cfg_claude,
             excluded_root,
         )
         .await;
