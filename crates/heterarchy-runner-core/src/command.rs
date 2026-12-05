@@ -12,7 +12,8 @@ use crate::path_guard::{
     is_allowed_tmpdir_with_roots, scrub_search_path_with_roots,
 };
 use crate::types::{
-    ApprovalMode, CliProvider, EXCLUDED_BUILD_ROOT_ENV, RUST_BUILD_ROOT_ENV, ValidatedEnvContext,
+    ApprovalMode, CliProvider, EXCLUDED_BUILD_ROOT_ENV, RUST_BUILD_ROOT_ENV,
+    STDIN_PROMPT_THRESHOLD_BYTES, ValidatedEnvContext,
 };
 
 /// Host environment variable allowlist retained after `env_clear()`.
@@ -72,6 +73,26 @@ struct AgySettings<'a> {
 struct AgyPermissions<'a> {
     allow: Vec<&'static str>,
     deny: &'a [&'static str],
+}
+
+#[derive(Serialize)]
+struct AgyStreamInputEvent<'a> {
+    event: &'static str,
+    message: AgyStreamInputMessage<'a>,
+}
+
+#[derive(Serialize)]
+struct AgyStreamInputMessage<'a> {
+    content: &'a str,
+}
+
+/// Prepared CLI launch invocation pairing closed `argv` arguments with an optional
+/// UTF-8 `stdin` payload when the formatted prompt exceeds
+/// [`STDIN_PROMPT_THRESHOLD_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCliCommand {
+    pub argv: Vec<OsString>,
+    pub stdin_payload: Option<Vec<u8>>,
 }
 
 const AGY_CANONICAL_MODEL_FAMILIES: [&str; 6] = [
@@ -141,10 +162,10 @@ pub fn normalize_reasoning_effect(provider: CliProvider, model_id: &str, effect:
                 || effect.eq_ignore_ascii_case("max")
                 || effect.eq_ignore_ascii_case("xhigh")
             {
-                if agy_model_supports_xhigh(&canonical_model) {
-                    "xhigh".to_owned()
-                } else {
+                if agy_model_caps_at_high(&canonical_model) {
                     "high".to_owned()
+                } else {
+                    "xhigh".to_owned()
                 }
             } else {
                 effect.to_owned()
@@ -200,14 +221,20 @@ fn excluded_build_root_add_dir_args(
     args
 }
 
-fn agy_model_supports_xhigh(model_id: &str) -> bool {
-    let normalized = model_id.to_ascii_lowercase();
-    ["gemini-4-hydrogen", "gemini-4-neon"].iter().any(|family| {
-        normalized == *family
-            || normalized
-                .strip_prefix(family)
-                .is_some_and(|suffix| suffix.starts_with('-'))
-    })
+/// AGY model families known to cap reasoning effort at `"high"`.
+/// All other AGY models (including newly configured `models.toml` entries)
+/// default to permitting `"xhigh"` because Orchestration's catalog clamp is
+/// the authority on which effects a model accepts.
+fn agy_model_caps_at_high(normalized_model_id: &str) -> bool {
+    let lower = normalized_model_id.to_ascii_lowercase();
+    ["claude", "gemini-4-carbon", "gemini-4-argon"]
+        .iter()
+        .any(|family| {
+            lower == *family
+                || lower
+                    .strip_prefix(family)
+                    .is_some_and(|suffix| suffix.starts_with('-'))
+        })
 }
 
 /// Build the closed argument vector (excluding program name) for `codex` or `agy`.
@@ -350,8 +377,73 @@ pub fn build_cli_invocation_with_images_and_excluded(
     }
 }
 
+/// Build the closed CLI execution plan (`argv` plus optional `stdin` payload)
+/// for `codex`, `agy`, or `claude`.
+///
+/// Prompts whose formatted UTF-8 byte length is at most
+/// [`STDIN_PROMPT_THRESHOLD_BYTES`] stay inline in `argv`, matching
+/// [`build_cli_invocation_with_images_and_excluded`]. Larger prompts switch to
+/// each provider's native `stdin` protocol so `execve` stays well below OS
+/// argument length limits.
+#[must_use]
 #[allow(clippy::too_many_arguments)]
-fn build_codex_argv(
+pub fn build_cli_launch_command(
+    provider: CliProvider,
+    model_id: &str,
+    effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    timeout_ms: Option<u64>,
+    image_paths: &[PathBuf],
+    configured_excluded_root: Option<&Path>,
+    prompt: &str,
+) -> PreparedCliCommand {
+    let reasoning = normalize_reasoning_effect(provider, model_id, effect);
+    let existing_roots = existing_excluded_build_roots(configured_excluded_root);
+    match provider {
+        CliProvider::Codex => build_codex_launch_command(
+            model_id,
+            &reasoning,
+            approval_mode,
+            enable_web_search,
+            has_workspace_cwd,
+            image_paths,
+            &existing_roots,
+            prompt,
+        ),
+        CliProvider::Agy => {
+            let canonical_model = normalize_agy_model_id(model_id);
+            build_agy_launch_command(
+                &canonical_model,
+                &reasoning,
+                approval_mode,
+                enable_web_search,
+                has_workspace_cwd,
+                timeout_ms,
+                image_paths,
+                &existing_roots,
+                prompt,
+            )
+        }
+        CliProvider::Claude => {
+            let canonical_model = normalize_claude_model_id(model_id);
+            build_claude_launch_command(
+                &canonical_model,
+                &reasoning,
+                approval_mode,
+                enable_web_search,
+                has_workspace_cwd,
+                image_paths,
+                &existing_roots,
+                prompt,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_codex_base_args(
     model_id: &str,
     reasoning_effect: &str,
     approval_mode: ApprovalMode,
@@ -359,7 +451,6 @@ fn build_codex_argv(
     has_workspace_cwd: bool,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
-    prompt: &str,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("exec"),
@@ -441,10 +532,71 @@ fn build_codex_argv(
         args.push(image_path.as_os_str().to_os_string());
     }
 
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_codex_argv(
+    model_id: &str,
+    reasoning_effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    image_paths: &[PathBuf],
+    existing_excluded_roots: &[PathBuf],
+    prompt: &str,
+) -> Vec<OsString> {
+    let mut args = build_codex_base_args(
+        model_id,
+        reasoning_effect,
+        approval_mode,
+        enable_web_search,
+        has_workspace_cwd,
+        image_paths,
+        existing_excluded_roots,
+    );
     // Place `--` before prompt so leading `-` in prompt cannot be parsed as a flag.
     args.push(OsString::from("--"));
     args.push(OsString::from(prompt));
     args
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_codex_launch_command(
+    model_id: &str,
+    reasoning_effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    image_paths: &[PathBuf],
+    existing_excluded_roots: &[PathBuf],
+    prompt: &str,
+) -> PreparedCliCommand {
+    let mut argv = build_codex_base_args(
+        model_id,
+        reasoning_effect,
+        approval_mode,
+        enable_web_search,
+        has_workspace_cwd,
+        image_paths,
+        existing_excluded_roots,
+    );
+    let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "Read");
+    if formatted_prompt.len() > STDIN_PROMPT_THRESHOLD_BYTES {
+        argv.push(OsString::from("-"));
+        PreparedCliCommand {
+            argv,
+            stdin_payload: Some(formatted_prompt.into_bytes()),
+        }
+    } else {
+        // Place `--` before prompt so leading `-` in prompt cannot be parsed as a flag.
+        argv.push(OsString::from("--"));
+        argv.push(OsString::from(prompt));
+        PreparedCliCommand {
+            argv,
+            stdin_payload: None,
+        }
+    }
 }
 
 fn compute_agy_print_timeout_ms(timeout_ms: Option<u64>) -> Option<u64> {
@@ -459,7 +611,7 @@ fn compute_agy_print_timeout_ms(timeout_ms: Option<u64>) -> Option<u64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_agy_argv(
+fn build_agy_base_args(
     model_id: &str,
     reasoning_effect: &str,
     approval_mode: ApprovalMode,
@@ -468,7 +620,6 @@ fn build_agy_argv(
     timeout_ms: Option<u64>,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
-    prompt: &str,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--output-format"),
@@ -539,14 +690,88 @@ fn build_agy_argv(
     }
 
     append_deduped_image_add_dirs(&mut args, image_paths);
+    args
+}
 
+fn format_agy_stream_json_input_line(content: &str) -> Vec<u8> {
+    let payload = AgyStreamInputEvent {
+        event: "user",
+        message: AgyStreamInputMessage { content },
+    };
+    let mut line = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"event\":\"user\",\"message\":{\"content\":\"\"}}".to_owned());
+    line.push('\n');
+    line.into_bytes()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agy_argv(
+    model_id: &str,
+    reasoning_effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    timeout_ms: Option<u64>,
+    image_paths: &[PathBuf],
+    existing_excluded_roots: &[PathBuf],
+    prompt: &str,
+) -> Vec<OsString> {
+    let mut args = build_agy_base_args(
+        model_id,
+        reasoning_effect,
+        approval_mode,
+        enable_web_search,
+        has_workspace_cwd,
+        timeout_ms,
+        image_paths,
+        existing_excluded_roots,
+    );
     let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "read_file");
     args.push(OsString::from(format!("--print={formatted_prompt}")));
     args
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_claude_argv(
+fn build_agy_launch_command(
+    model_id: &str,
+    reasoning_effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    timeout_ms: Option<u64>,
+    image_paths: &[PathBuf],
+    existing_excluded_roots: &[PathBuf],
+    prompt: &str,
+) -> PreparedCliCommand {
+    let mut argv = build_agy_base_args(
+        model_id,
+        reasoning_effect,
+        approval_mode,
+        enable_web_search,
+        has_workspace_cwd,
+        timeout_ms,
+        image_paths,
+        existing_excluded_roots,
+    );
+    let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "read_file");
+    if formatted_prompt.len() > STDIN_PROMPT_THRESHOLD_BYTES {
+        argv.push(OsString::from("--input-format"));
+        argv.push(OsString::from("stream-json"));
+        PreparedCliCommand {
+            argv,
+            stdin_payload: Some(format_agy_stream_json_input_line(&formatted_prompt)),
+        }
+    } else {
+        argv.push(OsString::from(format!("--print={formatted_prompt}")));
+        PreparedCliCommand {
+            argv,
+            stdin_payload: None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_claude_base_args(
     model_id: &str,
     reasoning_effect: &str,
     approval_mode: ApprovalMode,
@@ -554,7 +779,6 @@ fn build_claude_argv(
     has_workspace_cwd: bool,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
-    prompt: &str,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("-p"),
@@ -631,11 +855,69 @@ fn build_claude_argv(
     }
 
     append_deduped_image_add_dirs(&mut args, image_paths);
+    args
+}
 
+#[allow(clippy::too_many_arguments)]
+fn build_claude_argv(
+    model_id: &str,
+    reasoning_effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    image_paths: &[PathBuf],
+    existing_excluded_roots: &[PathBuf],
+    prompt: &str,
+) -> Vec<OsString> {
+    let mut args = build_claude_base_args(
+        model_id,
+        reasoning_effect,
+        approval_mode,
+        enable_web_search,
+        has_workspace_cwd,
+        image_paths,
+        existing_excluded_roots,
+    );
     let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "Read");
     args.push(OsString::from("--"));
     args.push(OsString::from(formatted_prompt));
     args
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_claude_launch_command(
+    model_id: &str,
+    reasoning_effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    image_paths: &[PathBuf],
+    existing_excluded_roots: &[PathBuf],
+    prompt: &str,
+) -> PreparedCliCommand {
+    let mut argv = build_claude_base_args(
+        model_id,
+        reasoning_effect,
+        approval_mode,
+        enable_web_search,
+        has_workspace_cwd,
+        image_paths,
+        existing_excluded_roots,
+    );
+    let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "Read");
+    if formatted_prompt.len() > STDIN_PROMPT_THRESHOLD_BYTES {
+        PreparedCliCommand {
+            argv,
+            stdin_payload: Some(formatted_prompt.into_bytes()),
+        }
+    } else {
+        argv.push(OsString::from("--"));
+        argv.push(OsString::from(formatted_prompt));
+        PreparedCliCommand {
+            argv,
+            stdin_payload: None,
+        }
+    }
 }
 
 fn append_deduped_image_add_dirs(args: &mut Vec<OsString>, image_paths: &[PathBuf]) {
@@ -939,6 +1221,30 @@ mod tests {
         assert_eq!(
             normalize_reasoning_effect(CliProvider::Claude, "claude-opus-5-5", "max"),
             "max"
+        );
+    }
+
+    #[test]
+    fn agy_xhigh_defaults_open_for_new_models_and_caps_denylisted_families() {
+        assert_eq!(
+            normalize_reasoning_effect(CliProvider::Agy, "gemini-5-xenon", "extra"),
+            "xhigh"
+        );
+        assert_eq!(
+            normalize_reasoning_effect(CliProvider::Agy, "gemini-5-xenon", "xhigh"),
+            "xhigh"
+        );
+        assert_eq!(
+            normalize_reasoning_effect(CliProvider::Agy, "agy/claude-future-6", "extra"),
+            "high"
+        );
+        assert_eq!(
+            normalize_reasoning_effect(CliProvider::Agy, "agy/gemini-4-carbon-preview", "xhigh"),
+            "high"
+        );
+        assert_eq!(
+            normalize_reasoning_effect(CliProvider::Agy, "agy/gemini-4-carbonate", "xhigh"),
+            "xhigh"
         );
     }
 
@@ -1671,6 +1977,176 @@ mod tests {
         assert_eq!(add_dir_count, 1);
         let expected_print = "--print=[ATTACHED_IMAGES]\nThe user attached local image file(s). Inspect each image path directly with read_file before answering:\n- /tmp/media/one.png\n- /tmp/media/two.webp\n\nexplain both";
         assert_eq!(agy.last().map(String::as_str), Some(expected_print));
+        Ok(())
+    }
+
+    #[test]
+    fn launch_command_keeps_argv_at_exact_stdin_threshold_for_all_providers() {
+        let boundary_prompt = "b".repeat(STDIN_PROMPT_THRESHOLD_BYTES);
+        for (provider, model) in [
+            (CliProvider::Codex, "gpt-6.2-astra"),
+            (CliProvider::Claude, "claude-sonnet-5-5"),
+            (CliProvider::Agy, "gemini-4-hydrogen"),
+        ] {
+            let launch = build_cli_launch_command(
+                provider,
+                model,
+                "high",
+                ApprovalMode::ReadOnly,
+                false,
+                false,
+                None,
+                &[],
+                None,
+                &boundary_prompt,
+            );
+            let inline = build_cli_invocation_with_images_and_excluded(
+                provider,
+                model,
+                "high",
+                ApprovalMode::ReadOnly,
+                false,
+                false,
+                None,
+                &[],
+                None,
+                &boundary_prompt,
+            );
+            assert!(
+                launch.stdin_payload.is_none(),
+                "{provider} should stay on argv at exact threshold"
+            );
+            assert_eq!(launch.argv, inline);
+        }
+    }
+
+    fn assert_codex_stdin_switch(
+        large_prompt: &str,
+        sentinel: &str,
+        images: &[PathBuf],
+    ) -> TestResult {
+        let codex_plain = build_cli_launch_command(
+            CliProvider::Codex,
+            "gpt-6.2-astra",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            None,
+            &[],
+            None,
+            large_prompt,
+        );
+        let codex_plain_argv = args_to_strings(&codex_plain.argv);
+        assert_eq!(codex_plain_argv.last().map(String::as_str), Some("-"));
+        assert!(!codex_plain_argv.iter().any(|arg| arg == "--"));
+        assert!(!codex_plain_argv.iter().any(|arg| arg.contains(sentinel)));
+        let codex_plain_stdin =
+            String::from_utf8(codex_plain.stdin_payload.ok_or("codex stdin missing")?)?;
+        assert_eq!(codex_plain_stdin, large_prompt);
+        assert!(codex_plain_stdin.ends_with(sentinel));
+
+        let codex_img = build_cli_launch_command(
+            CliProvider::Codex,
+            "gpt-6.2-astra",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            None,
+            images,
+            None,
+            large_prompt,
+        );
+        let codex_img_argv = args_to_strings(&codex_img.argv);
+        assert!(
+            codex_img_argv
+                .windows(2)
+                .any(|w| w == ["-i", "/tmp/media/diagram.png"])
+        );
+        assert_eq!(codex_img_argv.last().map(String::as_str), Some("-"));
+        let codex_img_stdin =
+            String::from_utf8(codex_img.stdin_payload.ok_or("codex img stdin missing")?)?;
+        assert!(codex_img_stdin.starts_with("[ATTACHED_IMAGES]\n"));
+        assert!(codex_img_stdin.contains("with Read before answering:"));
+        assert!(codex_img_stdin.contains("- /tmp/media/diagram.png\n"));
+        assert!(codex_img_stdin.ends_with(sentinel));
+        Ok(())
+    }
+
+    #[test]
+    fn launch_command_switches_to_stdin_above_64kib_across_all_providers() -> TestResult {
+        let sentinel = "line1 \"quoted\"\n토론-SENTINEL-END-64K";
+        let pad_len = STDIN_PROMPT_THRESHOLD_BYTES + 1 - sentinel.len();
+        let large_prompt = format!("{}{sentinel}", "p".repeat(pad_len));
+        assert_eq!(large_prompt.len(), STDIN_PROMPT_THRESHOLD_BYTES + 1);
+        let images = vec![PathBuf::from("/tmp/media/diagram.png")];
+
+        assert_codex_stdin_switch(&large_prompt, sentinel, &images)?;
+
+        // Claude: keeps `-p`, omits trailing `-- <prompt>`, streams formatted prompt over stdin.
+        let claude = build_cli_launch_command(
+            CliProvider::Claude,
+            "claude-sonnet-5-5",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            None,
+            &images,
+            None,
+            &large_prompt,
+        );
+        let claude_argv = args_to_strings(&claude.argv);
+        assert_eq!(claude_argv.first().map(String::as_str), Some("-p"));
+        assert!(!claude_argv.iter().any(|arg| arg == "--"));
+        assert!(!claude_argv.iter().any(|arg| arg.contains(sentinel)));
+        let claude_stdin = String::from_utf8(claude.stdin_payload.ok_or("claude stdin missing")?)?;
+        assert!(claude_stdin.starts_with("[ATTACHED_IMAGES]\n"));
+        assert!(claude_stdin.contains("with Read before answering:"));
+        assert!(claude_stdin.ends_with(sentinel));
+
+        // Agy: omits `--print=...`, appends `--input-format stream-json`, emits single NDJSON user line.
+        let agy = build_cli_launch_command(
+            CliProvider::Agy,
+            "gemini-4-hydrogen",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            Some(120_000),
+            &images,
+            None,
+            &large_prompt,
+        );
+        let agy_argv = args_to_strings(&agy.argv);
+        assert!(
+            agy_argv
+                .windows(2)
+                .any(|w| w == ["--output-format", "stream-json"])
+        );
+        assert!(
+            agy_argv
+                .windows(2)
+                .any(|w| w == ["--input-format", "stream-json"])
+        );
+        assert!(!agy_argv.iter().any(|arg| arg.starts_with("--print=")));
+        assert!(agy_argv.contains(&"--print-timeout=115000ms".to_owned()));
+        let agy_stdin_raw = agy.stdin_payload.ok_or("agy stdin missing")?;
+        assert_eq!(agy_stdin_raw.last(), Some(&b'\n'));
+        let agy_line = std::str::from_utf8(&agy_stdin_raw[..agy_stdin_raw.len() - 1])?;
+        assert!(
+            !agy_line.contains('\n'),
+            "agy stream-json input must be a single NDJSON line"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(agy_line)?;
+        assert_eq!(parsed["event"].as_str(), Some("user"));
+        let decoded_content = parsed["message"]["content"]
+            .as_str()
+            .ok_or("missing agy message.content")?;
+        assert!(decoded_content.starts_with("[ATTACHED_IMAGES]\n"));
+        assert!(decoded_content.contains("with read_file before answering:"));
+        assert!(decoded_content.ends_with(sentinel));
         Ok(())
     }
 }

@@ -278,7 +278,7 @@ pub fn validate_cli_executable_path_with_excluded(
             canonical.display()
         )));
     }
-    Ok(path.to_path_buf())
+    Ok(canonical)
 }
 
 /// Check whether a candidate path is a valid, runnable Mach-O/ELF or `#!` executable
@@ -942,7 +942,17 @@ mod tests {
             valid_script.to_str().ok_or("non-utf8 path")?,
             Some(excluded_root),
         )?;
-        assert_eq!(validated, valid_script);
+        let canonical_script = fs::canonicalize(&valid_script)?;
+        assert_eq!(validated, canonical_script);
+
+        // Symlink resolves to canonical target (closes symlink TOCTOU).
+        let script_symlink = dir.path().join("mock-cli-link");
+        std::os::unix::fs::symlink(&valid_script, &script_symlink)?;
+        let validated_link = validate_cli_executable_path_with_excluded(
+            script_symlink.to_str().ok_or("non-utf8 path")?,
+            Some(excluded_root),
+        )?;
+        assert_eq!(validated_link, canonical_script);
 
         // Non-executable rejected.
         let non_exec = dir.path().join("non-exec");

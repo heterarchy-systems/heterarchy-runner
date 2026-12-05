@@ -12,14 +12,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::unix::pipe;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::command::{
-    build_cli_invocation_with_images_and_excluded, build_scrubbed_env_from_with_excluded,
-};
+use crate::command::{build_cli_launch_command, build_scrubbed_env_from_with_excluded};
 use crate::discovery::resolve_effective_cli_binary_with_excluded;
 use crate::parser::{
     LiveCliStreamProjector, classify_cli_failure, is_timeout_diagnostic, parse_agy_output,
@@ -27,7 +25,8 @@ use crate::parser::{
 };
 use crate::path_guard::{
     TempIsolatedCwd, is_excluded_build_path, validate_cli_executable_path_with_excluded,
-    validate_image_paths_with_excluded, validate_workspace_dir_with_excluded,
+    validate_codex_executable_path_with_excluded, validate_image_paths_with_excluded,
+    validate_workspace_dir_with_excluded,
 };
 use crate::types::{
     CliErrorCode, CliLiveEvent, CliProvider, CliRunRequest, CliRunResponse, CliRunStartedEvent,
@@ -870,6 +869,7 @@ struct PreparedLaunchPlan {
     child_env: BTreeMap<String, OsString>,
     agy_home_dir: Option<PathBuf>,
     argv: Vec<OsString>,
+    stdin_payload: Option<Vec<u8>>,
 }
 
 async fn prepare_launch_plan(
@@ -916,7 +916,7 @@ async fn prepare_launch_plan(
         excluded_root,
     );
     let agy_home_dir = child_env.get("HOME").map(PathBuf::from);
-    let argv = build_cli_invocation_with_images_and_excluded(
+    let launch_cmd = build_cli_launch_command(
         request.provider,
         &request.model_id,
         &request.effect,
@@ -934,7 +934,8 @@ async fn prepare_launch_plan(
         binary_path,
         child_env,
         agy_home_dir,
-        argv,
+        argv: launch_cmd.argv,
+        stdin_payload: launch_cmd.stdin_payload,
     })
 }
 
@@ -1012,6 +1013,7 @@ pub async fn supervise_cli_run(
         workspace_bound,
         &plan.binary_path,
         &plan.argv,
+        plan.stdin_payload,
         &plan.effective_cwd,
         &plan.child_env,
         plan.agy_home_dir,
@@ -1061,11 +1063,17 @@ async fn resolve_binary_for_run(
                 format!("binary_override cannot reside under excluded build root: {raw_override}"),
             ));
         }
-        return validate_cli_executable_path_with_excluded(
-            raw_override.trim(),
-            configured_excluded_root,
-        )
-        .map_err(|err| {
+        let validated = match provider {
+            CliProvider::Codex => validate_codex_executable_path_with_excluded(
+                raw_override.trim(),
+                configured_excluded_root,
+            ),
+            CliProvider::Agy | CliProvider::Claude => validate_cli_executable_path_with_excluded(
+                raw_override.trim(),
+                configured_excluded_root,
+            ),
+        };
+        return validated.map_err(|err| {
             (
                 ExecutionStatus::Unavailable,
                 CliErrorCode::CliNotFound,
@@ -1101,12 +1109,52 @@ async fn resolve_binary_for_run(
     })
 }
 
+struct StdinWriterGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StdinWriterGuard {
+    fn spawn(pending: Option<(pipe::Sender, Vec<u8>)>) -> Self {
+        let handle = pending.map(|(mut stdin_tx, payload)| {
+            tokio::spawn(async move {
+                if let Err(err) = stdin_tx.write_all(&payload).await
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    tracing::debug!(
+                        %err,
+                        "child stdin write stopped before full payload delivery"
+                    );
+                }
+                let _ = stdin_tx.shutdown().await;
+                drop(stdin_tx);
+            })
+        });
+        Self { handle }
+    }
+
+    async fn finish(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for StdinWriterGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_spawned_child(
     request: &CliRunRequest,
     workspace_bound: bool,
     binary_path: &Path,
     argv: &[OsString],
+    stdin_payload: Option<Vec<u8>>,
     cwd: &Path,
     child_env: &BTreeMap<String, OsString>,
     agy_home_dir: Option<PathBuf>,
@@ -1163,6 +1211,33 @@ async fn run_spawned_child(
         }
     };
 
+    let (stdin_stdio, pending_stdin) = match stdin_payload {
+        Some(payload) => {
+            let Ok((stdin_tx, stdin_rx)) = pipe::pipe() else {
+                return build_error_response(
+                    request,
+                    workspace_bound,
+                    ExecutionStatus::Failed,
+                    CliErrorCode::CliFailed,
+                    Some("failed to allocate stdin pipe".to_owned()),
+                    started_at,
+                );
+            };
+            let Ok(stdin_fd) = stdin_rx.into_blocking_fd() else {
+                return build_error_response(
+                    request,
+                    workspace_bound,
+                    ExecutionStatus::Failed,
+                    CliErrorCode::CliFailed,
+                    Some("failed to configure child stdin pipe descriptor".to_owned()),
+                    started_at,
+                );
+            };
+            (Stdio::from(stdin_fd), Some((stdin_tx, payload)))
+        }
+        None => (Stdio::null(), None),
+    };
+
     let bin_owned = binary_path.to_path_buf();
     let argv_owned = argv.to_vec();
     let cwd_owned = cwd.to_path_buf();
@@ -1170,11 +1245,12 @@ async fn run_spawned_child(
     let boot_clone = boot_id.clone();
 
     let spawn_result = tokio::task::spawn_blocking(move || {
-        spawn_group_isolated(
+        spawn_group_isolated_with_stdio(
             &bin_owned,
             &argv_owned,
             &cwd_owned,
             &env_owned,
+            stdin_stdio,
             Stdio::from(stdout_fd),
             Stdio::from(stderr_fd),
             boot_clone,
@@ -1228,6 +1304,8 @@ async fn run_spawned_child(
     let leader_pid = handle.ownership().pid;
     let group_id = handle.ownership().pgid;
     let start_time = handle.ownership().start_time.clone();
+
+    let stdin_writer_guard = StdinWriterGuard::spawn(pending_stdin);
 
     if let (Some(tx), Some(runner_instance_id)) = (live_tx, runner_instance_id.as_ref()) {
         let _ = tx.try_send(StreamOutboundEvent::Started(CliRunStartedEvent {
@@ -1412,6 +1490,8 @@ async fn run_spawned_child(
             }
         }
     }
+
+    stdin_writer_guard.finish().await;
 
     // Always run ownership-verified `-pgid` group cleanup BEFORE reaping `Child`!
     let grace = timing.termination_grace;

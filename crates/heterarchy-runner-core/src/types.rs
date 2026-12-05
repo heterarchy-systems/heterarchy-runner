@@ -16,8 +16,12 @@ pub const EXCLUDED_BUILD_ROOT_ENV: &str = "HETERARCHY_EXCLUDED_BUILD_ROOT";
 /// from child agent worktrees, executable targets, bearer files, and child `TMPDIR`.
 pub const RUST_BUILD_ROOT_ENV: &str = "HETERARCHY_RUST_BUILD_ROOT";
 
-/// Maximum UTF-8 byte length permitted for one CLI prompt (`256 KiB`).
-pub const MAX_CLI_PROMPT_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 byte length permitted for one CLI prompt (`768 KiB`).
+pub const MAX_CLI_PROMPT_BYTES: usize = 768 * 1024;
+
+/// Prompt UTF-8 byte threshold above which Runner pipes the prompt over `stdin`
+/// instead of `argv` (`64 KiB`, safely below Linux `MAX_ARG_STRLEN = 128 KiB`).
+pub const STDIN_PROMPT_THRESHOLD_BYTES: usize = 64 * 1024;
 
 /// Maximum retained child stdout bytes per run (`2 MiB`).
 pub const MAX_CLI_STDOUT_BYTES: usize = 2 * 1024 * 1024;
@@ -690,6 +694,17 @@ pub fn is_retired_model_id(model_id: &str) -> bool {
         || base.starts_with("gemini-3-8-flash-")
 }
 
+fn strip_provider_namespace(model_id: &str) -> &str {
+    for prefix in ["agy/", "claude/"] {
+        if let Some(head) = model_id.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return &model_id[prefix.len()..];
+        }
+    }
+    model_id
+}
+
 fn validate_model_token(model_id: &str) -> Result<(), InvalidRunRequestError> {
     if model_id.is_empty()
         || model_id.len() > MAX_MODEL_ID_BYTES
@@ -700,6 +715,12 @@ fn validate_model_token(model_id: &str) -> Result<(), InvalidRunRequestError> {
     {
         return Err(InvalidRunRequestError::new(
             "model_id must be a bounded safe CLI model token",
+        ));
+    }
+    let stripped = strip_provider_namespace(model_id);
+    if stripped.is_empty() || stripped.starts_with('-') {
+        return Err(InvalidRunRequestError::new(
+            "model_id must remain non-empty and not start with '-' after provider prefix stripping",
         ));
     }
     if is_retired_model_id(model_id) {
@@ -730,9 +751,9 @@ fn validate_prompt(prompt: &str) -> Result<(), InvalidRunRequestError> {
         return Err(InvalidRunRequestError::new("prompt cannot be empty"));
     }
     if prompt.len() > MAX_CLI_PROMPT_BYTES {
-        return Err(InvalidRunRequestError::new(
-            "prompt exceeds MAX_CLI_PROMPT_BYTES (262144 bytes)",
-        ));
+        return Err(InvalidRunRequestError::new(format!(
+            "prompt exceeds MAX_CLI_PROMPT_BYTES ({MAX_CLI_PROMPT_BYTES} bytes)"
+        )));
     }
     if prompt.as_bytes().contains(&0) {
         return Err(InvalidRunRequestError::new(
@@ -1008,5 +1029,38 @@ mod tests {
         let unknown = r#"{"codex_path":null,"agy_path":null,"unexpected":true}"#;
         assert!(serde_json::from_str::<CliConfig>(unknown).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn validate_run_request_rejects_flag_injection_after_provider_prefix_stripping() {
+        let make_req = |provider: CliProvider, model_id: &str| CliRunRequest {
+            run_id: "run-model-prefix-flag".to_owned(),
+            target_runner_instance_id: None,
+            provider,
+            binary_override: None,
+            model_id: model_id.to_owned(),
+            effect: "high".to_owned(),
+            workspace_path: None,
+            approval_mode: ApprovalMode::ReadOnly,
+            enable_web_search: false,
+            prompt: "hello".to_owned(),
+            timeout_ms: None,
+            env_context: None,
+            image_paths: Vec::new(),
+        };
+
+        for (provider, bad_model) in [
+            (CliProvider::Agy, "agy/--dangerously-skip-permissions"),
+            (CliProvider::Agy, "AGY/-m"),
+            (CliProvider::Agy, "agy/"),
+            (CliProvider::Claude, "claude/--permission-mode"),
+            (CliProvider::Claude, "CLAUDE/-p"),
+            (CliProvider::Claude, "claude/"),
+        ] {
+            assert!(
+                validate_run_request(&make_req(provider, bad_model)).is_err(),
+                "expected flag-injecting model_id {bad_model:?} to be rejected"
+            );
+        }
     }
 }

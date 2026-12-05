@@ -10,9 +10,9 @@ pub mod quota;
 pub mod types;
 
 pub use command::{
-    ALLOWLISTED_HOST_ENV_KEYS, build_cli_invocation, build_cli_invocation_with_images,
-    build_cli_invocation_with_timeout, build_scrubbed_env, normalize_agy_model_id,
-    normalize_claude_model_id,
+    ALLOWLISTED_HOST_ENV_KEYS, PreparedCliCommand, build_cli_invocation,
+    build_cli_invocation_with_images, build_cli_invocation_with_timeout, build_cli_launch_command,
+    build_scrubbed_env, normalize_agy_model_id, normalize_claude_model_id,
 };
 pub use discovery::{
     collect_cli_candidates, collect_cli_candidates_with_excluded, inspect_cli_settings,
@@ -49,6 +49,7 @@ pub use types::{
     LIVE_EVENT_CHANNEL_CAPACITY, MAX_ATTACHED_IMAGE_BYTES, MAX_ATTACHED_IMAGES,
     MAX_CLI_PROMPT_BYTES, MAX_TOTAL_ATTACHED_IMAGE_BYTES, ProcessReclamationOutcome,
     ProtectedProcessIdentity, ProtectedRunBinding, ProtectedRunOutcome, ProtectedRunReceipt,
-    RUST_BUILD_ROOT_ENV, RunEnvContext, ValidatedEnvContext, is_retired_model_id, validate_run_id,
-    validate_run_request, validate_run_request_with_excluded, validate_runner_instance_id,
+    RUST_BUILD_ROOT_ENV, RunEnvContext, STDIN_PROMPT_THRESHOLD_BYTES, ValidatedEnvContext,
+    is_retired_model_id, validate_run_id, validate_run_request, validate_run_request_with_excluded,
+    validate_runner_instance_id,
 };
