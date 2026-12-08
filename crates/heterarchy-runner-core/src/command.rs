@@ -48,10 +48,10 @@ const AGY_READ_ONLY_WORKSPACE_ALLOW_RULES: [&str; 23] = [
     "command(codegraph impact)",
 ];
 
-// `mcp(*)` must be an explicit deny: an absent rule falls back to "ask", which
-// headless `agy` auto-denies by ending the turn with no output. Built-in tools
-// such as the browser subagent's DevTools tools are MCP-class even with an
-// empty `mcp_config.json`.
+// `mcp(*)` must be an explicit deny in every `--settings` deny list below: an
+// absent rule falls back to "ask", which headless `agy` auto-denies by ending
+// the turn with no output. Built-in tools such as the browser subagent's
+// DevTools tools are MCP-class even with an empty `mcp_config.json`.
 const AGY_READ_ONLY_DENY_RULES: [&str; 5] = [
     "write_file(*)",
     "download_url(*)",
@@ -62,7 +62,9 @@ const AGY_READ_ONLY_DENY_RULES: [&str; 5] = [
 
 const AGY_WORKSPACE_WRITE_ALLOW_RULES: [&str; 1] = ["command(*)"];
 
-const AGY_WORKSPACE_WRITE_DENY_RULES: [&str; 2] = ["download_url(*)", "execute_url(*)"];
+const AGY_WORKSPACE_WRITE_DENY_RULES: [&str; 3] = ["download_url(*)", "execute_url(*)", "mcp(*)"];
+
+const AGY_PLAN_DENY_RULES: [&str; 1] = ["mcp(*)"];
 
 #[derive(Serialize)]
 struct AgySettings<'a> {
@@ -650,22 +652,17 @@ fn build_agy_base_args(
                 has_workspace_cwd,
                 existing_excluded_roots,
             ));
-            let settings = AgySettings {
-                permissions: AgyPermissions {
-                    allow: AGY_WORKSPACE_WRITE_ALLOW_RULES.to_vec(),
-                    deny: &AGY_WORKSPACE_WRITE_DENY_RULES,
-                },
-            };
-            let settings_json = serde_json::to_string(&settings)
-                .unwrap_or_else(|_| "{\"permissions\":{\"allow\":[],\"deny\":[]}}".to_owned());
-            args.push(OsString::from("--settings"));
-            args.push(OsString::from(settings_json));
+            args.extend(agy_settings_args(
+                AGY_WORKSPACE_WRITE_ALLOW_RULES.to_vec(),
+                &AGY_WORKSPACE_WRITE_DENY_RULES,
+            ));
         }
         ApprovalMode::ReadOnly => {
             if !has_workspace_cwd && !enable_web_search && image_paths.is_empty() {
                 args.push(OsString::from("--mode"));
                 args.push(OsString::from("plan"));
                 args.push(OsString::from("--sandbox"));
+                args.extend(agy_settings_args(Vec::new(), &AGY_PLAN_DENY_RULES));
             } else {
                 let mut allow = Vec::new();
                 if has_workspace_cwd {
@@ -674,23 +671,23 @@ fn build_agy_base_args(
                 if enable_web_search {
                     allow.push("read_url(*)");
                 }
-                let settings = AgySettings {
-                    permissions: AgyPermissions {
-                        deny: &AGY_READ_ONLY_DENY_RULES,
-                        allow,
-                    },
-                };
-                let settings_json = serde_json::to_string(&settings)
-                    .unwrap_or_else(|_| "{\"permissions\":{\"deny\":[],\"allow\":[]}}".to_owned());
                 args.push(OsString::from("--sandbox"));
-                args.push(OsString::from("--settings"));
-                args.push(OsString::from(settings_json));
+                args.extend(agy_settings_args(allow, &AGY_READ_ONLY_DENY_RULES));
             }
         }
     }
 
     append_deduped_image_add_dirs(&mut args, image_paths);
     args
+}
+
+fn agy_settings_args(allow: Vec<&'static str>, deny: &[&'static str]) -> [OsString; 2] {
+    let settings = AgySettings {
+        permissions: AgyPermissions { allow, deny },
+    };
+    let settings_json = serde_json::to_string(&settings)
+        .unwrap_or_else(|_| "{\"permissions\":{\"allow\":[],\"deny\":[]}}".to_owned());
+    [OsString::from("--settings"), OsString::from(settings_json)]
 }
 
 fn format_agy_stream_json_input_line(content: &str) -> Vec<u8> {
@@ -1560,6 +1557,8 @@ mod tests {
                 "--mode",
                 "plan",
                 "--sandbox",
+                "--settings",
+                r#"{"permissions":{"allow":[],"deny":["mcp(*)"]}}"#,
                 "--print=hi",
             ]
         );
@@ -1599,8 +1598,9 @@ mod tests {
         let ww_deny = ww_parsed["permissions"]["deny"]
             .as_array()
             .ok_or("missing ww deny array")?;
-        assert!(ww_deny.iter().any(|v| v == "download_url(*)"));
-        assert!(ww_deny.iter().any(|v| v == "execute_url(*)"));
+        for expected_deny in ["download_url(*)", "execute_url(*)", "mcp(*)"] {
+            assert!(ww_deny.iter().any(|v| v == expected_deny));
+        }
 
         let fa = args_to_strings(&build_cli_invocation(
             CliProvider::Agy,
