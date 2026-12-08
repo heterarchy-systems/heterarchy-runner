@@ -326,9 +326,9 @@ pub struct RunEnvContext {
     #[serde(default)]
     pub workspace_id: Option<String>,
     #[serde(default)]
-    pub swarm_run_id: Option<String>,
+    pub dag_run_id: Option<String>,
     #[serde(default)]
-    pub swarm_member_id: Option<String>,
+    pub dag_member_id: Option<String>,
     #[serde(default)]
     pub orchestration_backend_addr: Option<String>,
     #[serde(default)]
@@ -340,8 +340,8 @@ impl fmt::Debug for RunEnvContext {
         formatter
             .debug_struct("RunEnvContext")
             .field("workspace_id", &self.workspace_id)
-            .field("swarm_run_id", &self.swarm_run_id)
-            .field("swarm_member_id", &self.swarm_member_id)
+            .field("dag_run_id", &self.dag_run_id)
+            .field("dag_member_id", &self.dag_member_id)
             .field(
                 "orchestration_backend_addr",
                 &self.orchestration_backend_addr,
@@ -560,8 +560,8 @@ impl InvalidRunRequestError {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ValidatedEnvContext {
     pub workspace_id: Option<String>,
-    pub swarm_run_id: Option<String>,
-    pub swarm_member_id: Option<String>,
+    pub dag_run_id: Option<String>,
+    pub dag_member_id: Option<String>,
     pub orchestration_backend_addr: Option<SocketAddr>,
     pub bearer_file: Option<PathBuf>,
 }
@@ -571,8 +571,8 @@ impl fmt::Debug for ValidatedEnvContext {
         formatter
             .debug_struct("ValidatedEnvContext")
             .field("workspace_id", &self.workspace_id)
-            .field("swarm_run_id", &self.swarm_run_id)
-            .field("swarm_member_id", &self.swarm_member_id)
+            .field("dag_run_id", &self.dag_run_id)
+            .field("dag_member_id", &self.dag_member_id)
             .field(
                 "orchestration_backend_addr",
                 &self.orchestration_backend_addr,
@@ -798,9 +798,8 @@ fn validate_env_context(
     configured_excluded_root: Option<&Path>,
 ) -> Result<ValidatedEnvContext, InvalidRunRequestError> {
     let workspace_id = validate_context_id(context.workspace_id.as_deref(), "workspace_id")?;
-    let swarm_run_id = validate_context_id(context.swarm_run_id.as_deref(), "swarm_run_id")?;
-    let swarm_member_id =
-        validate_context_id(context.swarm_member_id.as_deref(), "swarm_member_id")?;
+    let dag_run_id = validate_context_id(context.dag_run_id.as_deref(), "dag_run_id")?;
+    let dag_member_id = validate_context_id(context.dag_member_id.as_deref(), "dag_member_id")?;
     let orchestration_backend_addr = match context.orchestration_backend_addr.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
             let addr: SocketAddr = raw.trim().parse().map_err(|_| {
@@ -828,8 +827,8 @@ fn validate_env_context(
     };
     Ok(ValidatedEnvContext {
         workspace_id,
-        swarm_run_id,
-        swarm_member_id,
+        dag_run_id,
+        dag_member_id,
         orchestration_backend_addr,
         bearer_file,
     })
@@ -1062,5 +1061,49 @@ mod tests {
                 "expected flag-injecting model_id {bad_model:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn env_context_validates_dag_run_and_member_ids() -> TestResult {
+        let valid_json = r#"{
+            "run_id": "run-dag-ctx",
+            "provider": "codex",
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "prompt": "hello",
+            "env_context": {
+                "workspace_id": "ws-1",
+                "dag_run_id": "dag-run-42",
+                "dag_member_id": "node:worker_1"
+            }
+        }"#;
+        let parsed: CliRunRequest = serde_json::from_str(valid_json)?;
+        let validated = validate_run_request(&parsed)?;
+        assert_eq!(validated.dag_run_id.as_deref(), Some("dag-run-42"));
+        assert_eq!(validated.dag_member_id.as_deref(), Some("node:worker_1"));
+
+        let mut nil_dag_run = parsed.clone();
+        nil_dag_run.env_context = Some(RunEnvContext {
+            dag_run_id: Some("00000000-0000-0000-0000-000000000000".to_owned()),
+            ..RunEnvContext::default()
+        });
+        let err = validate_run_request(&nil_dag_run)
+            .err()
+            .ok_or("expected nil UUID dag_run_id to fail")?;
+        assert_eq!(err.to_string(), "env_context.dag_run_id cannot be nil UUID");
+
+        let mut bad_member = parsed;
+        bad_member.env_context = Some(RunEnvContext {
+            dag_member_id: Some("bad/member$id".to_owned()),
+            ..RunEnvContext::default()
+        });
+        let err = validate_run_request(&bad_member)
+            .err()
+            .ok_or("expected invalid dag_member_id characters to fail")?;
+        assert_eq!(
+            err.to_string(),
+            "env_context.dag_member_id contains invalid characters"
+        );
+        Ok(())
     }
 }

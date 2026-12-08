@@ -1082,16 +1082,16 @@ fn insert_env_context_vars(env: &mut BTreeMap<String, OsString>, context: &Valid
             OsString::from(workspace_id),
         );
     }
-    if let Some(swarm_run_id) = &context.swarm_run_id {
+    if let Some(dag_run_id) = &context.dag_run_id {
         env.insert(
-            "HETERARCHY_SWARM_RUN_ID".to_owned(),
-            OsString::from(swarm_run_id),
+            "HETERARCHY_DAG_RUN_ID".to_owned(),
+            OsString::from(dag_run_id),
         );
     }
-    if let Some(swarm_member_id) = &context.swarm_member_id {
+    if let Some(dag_member_id) = &context.dag_member_id {
         env.insert(
-            "HETERARCHY_SWARM_MEMBER_ID".to_owned(),
-            OsString::from(swarm_member_id),
+            "HETERARCHY_DAG_MEMBER_ID".to_owned(),
+            OsString::from(dag_member_id),
         );
     }
     if let Some(addr) = context.orchestration_backend_addr {
@@ -1865,8 +1865,8 @@ mod tests {
         ];
         let ctx = ValidatedEnvContext {
             workspace_id: Some("ws-1".to_owned()),
-            swarm_run_id: Some("run-1".to_owned()),
-            swarm_member_id: None,
+            dag_run_id: Some("run-1".to_owned()),
+            dag_member_id: Some("member-1".to_owned()),
             orchestration_backend_addr: None,
             bearer_file: None,
         };
@@ -1887,8 +1887,12 @@ mod tests {
             Some("ws-1")
         );
         assert_eq!(
-            env.get("HETERARCHY_SWARM_RUN_ID").and_then(|v| v.to_str()),
+            env.get("HETERARCHY_DAG_RUN_ID").and_then(|v| v.to_str()),
             Some("run-1")
+        );
+        assert_eq!(
+            env.get("HETERARCHY_DAG_MEMBER_ID").and_then(|v| v.to_str()),
+            Some("member-1")
         );
         assert_eq!(env.get("USER").and_then(|v| v.to_str()), Some("tester"));
         assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));

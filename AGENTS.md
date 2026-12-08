@@ -24,7 +24,7 @@ Its scope is strictly:
 - live `stdout` JSONL + `agy` `transcript.jsonl` event projection over HTTP (`POST /v1/runs`) and native Axum SSE (`POST /v1/runs/stream`, `POST /v1/runs/{run_id}/cancel`).
 
 **`heterarchy-runner` MUST NOT contain business/domain logic:**
-- No Discussion, DAG, or Swarm orchestration state machines.
+- No Discussion or DAG run orchestration state machines.
 - No hardcoded discussion harness wording, participant role instructions, or prompt templates in Rust code.
 - No chat thread or project catalog database persistence.
 
