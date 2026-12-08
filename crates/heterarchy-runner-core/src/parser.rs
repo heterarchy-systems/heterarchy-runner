@@ -591,6 +591,7 @@ pub struct LiveCliStreamProjector {
     agy_home_dir: Option<PathBuf>,
     agy_conversation_id: Option<String>,
     agy_transcript_offset: u64,
+    agy_task_log_bytes: u64,
     seen_agy_tool_steps: HashSet<i64>,
     thinking_blocks: Vec<String>,
     agy_text_chunks: Vec<String>,
@@ -607,6 +608,7 @@ impl LiveCliStreamProjector {
             agy_home_dir,
             agy_conversation_id: None,
             agy_transcript_offset: 0,
+            agy_task_log_bytes: 0,
             seen_agy_tool_steps: HashSet::new(),
             thinking_blocks: Vec::new(),
             agy_text_chunks: Vec::new(),
@@ -710,7 +712,11 @@ impl LiveCliStreamProjector {
             self.agy_home_dir.as_deref(),
         );
         self.agy_transcript_offset = next_offset;
-        let offset_advanced = next_offset > prev_offset;
+        let next_task_bytes =
+            measure_agy_task_log_bytes(cid.as_deref(), self.agy_home_dir.as_deref());
+        let task_bytes_advanced = next_task_bytes > self.agy_task_log_bytes;
+        self.agy_task_log_bytes = self.agy_task_log_bytes.max(next_task_bytes);
+        let offset_advanced = (next_offset > prev_offset) || task_bytes_advanced;
         let thinking_changed = append_distinct_blocks(&mut self.thinking_blocks, new_thoughts);
         (thinking_changed, offset_advanced)
     }
@@ -1055,6 +1061,64 @@ fn resolve_agy_transcript_path(conversation_id: &str, home_dir: Option<&Path>) -
             .join("transcript.jsonl"),
     ];
     candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn measure_agy_task_log_bytes(conversation_id: Option<&str>, home_dir: Option<&Path>) -> u64 {
+    const MAX_SCANNED_TASK_LOGS: usize = 64;
+    let Some(raw_cid) = conversation_id else {
+        return 0;
+    };
+    let Ok(parsed) = Uuid::parse_str(raw_cid.trim()) else {
+        return 0;
+    };
+    let canonical_id = parsed.hyphenated().to_string();
+    let env_home;
+    let base_home = if let Some(dir) = home_dir {
+        dir
+    } else {
+        env_home = std::env::var_os("HOME").map(PathBuf::from);
+        let Some(dir) = env_home.as_deref() else {
+            return 0;
+        };
+        dir
+    };
+    let task_dirs = [
+        base_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(&canonical_id)
+            .join(".system_generated")
+            .join("tasks"),
+        base_home
+            .join(".gemini")
+            .join("antigravity")
+            .join("brain")
+            .join(&canonical_id)
+            .join(".system_generated")
+            .join("tasks"),
+    ];
+    let mut total: u64 = 0;
+    for dir in task_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(MAX_SCANNED_TASK_LOGS) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("log") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 /// Read the latest completed terminal `PLANNER_RESPONSE.content` from an `agy`

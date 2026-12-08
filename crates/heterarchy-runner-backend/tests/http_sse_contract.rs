@@ -1829,6 +1829,82 @@ async fn agy_background_idle_watchdog_recovers_reply_or_times_out_stalled_tasks(
     server.stop().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn agy_background_idle_watchdog_extends_deadline_on_task_log_progress() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-http-agy-build-")?;
+    let cid_build = "55555555-6666-4777-8888-999999999999";
+    let fake_home_build = dir.path().join("home-build");
+    let build_base = fake_home_build
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(cid_build)
+        .join(".system_generated");
+    fs::create_dir_all(build_base.join("logs"))?;
+    fs::create_dir_all(build_base.join("tasks"))?;
+    fs::write(
+        build_base.join("logs").join("transcript.jsonl"),
+        concat!(
+            r#"{"type":"USER_INPUT","content":"package app"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Packaging bundle","content":"Running build","tool_calls":[{"name":"run_command"}]}"#,
+            "\n",
+        ),
+    )?;
+    let task_log_path = build_base.join("tasks").join("task-1.log");
+    let mock_agy_build = write_executable_script(
+        dir.path(),
+        "mock-agy-build-progress",
+        &format!(
+            r#"#!/bin/sh
+printf '{{"event":"init","conversation_id":"{cid_build}"}}\n'
+printf 'root agent idle; waiting for 1 background task(s) to finish\n' >&2
+if printf '%s' "$*" | grep -q "CASE_ACTIVE_BUILD"; then
+  sleep 0.65
+  printf 'Compiling crate 1/3...\n' >> {task_log}
+  sleep 0.65
+  printf 'Signing app bundle...\n' >> {task_log}
+  sleep 0.45
+  printf '{{"event":"result","conversation_id":"{cid_build}","result":{{"status":"SUCCESS","response":"Packaged bundle cleanly"}}}}\n'
+  exit 0
+fi
+sleep 0.65
+printf 'Compiling crate 1/3...\n' >> {task_log}
+sleep 10
+exit 0
+"#,
+            task_log = task_log_path.display(),
+        ),
+    )?;
+    let build_server =
+        TestServer::start_with_agy_idle_limits(2, Some(fake_home_build), Some(150), Some(1150))
+            .await?;
+    let resp_build_ok = post_agy_idle_case(
+        build_server.addr,
+        &mock_agy_build,
+        "agy-active-build-ok",
+        "CASE_ACTIVE_BUILD",
+    )
+    .await?;
+    assert_eq!(resp_build_ok.execution_status, ExecutionStatus::Completed);
+    assert_eq!(
+        resp_build_ok.reply.as_deref(),
+        Some("Packaged bundle cleanly")
+    );
+
+    let resp_build_hung = post_agy_idle_case(
+        build_server.addr,
+        &mock_agy_build,
+        "agy-active-build-then-hung",
+        "CASE_BUILD_THEN_HANG",
+    )
+    .await?;
+    assert_eq!(resp_build_hung.execution_status, ExecutionStatus::Failed);
+    assert_eq!(resp_build_hung.error_code, Some(CliErrorCode::CliTimeout));
+    build_server.stop().await;
+    Ok(())
+}
 #[tokio::test]
 async fn one_shot_runs_validate_and_forward_image_paths_for_codex_and_agy() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-images-")?;

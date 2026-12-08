@@ -46,7 +46,7 @@ const UNCONFIRMED_SPAWN_TERM_GRACE: Duration = Duration::from_millis(50);
 const POST_SIGKILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 const DEFAULT_TERMINATION_GRACE_MS: u64 = 500;
 const DEFAULT_AGY_IDLE_AFTER_RESPONSE_MS: u64 = 10_000;
-const DEFAULT_AGY_IDLE_STALL_MS: u64 = 120_000;
+const DEFAULT_AGY_IDLE_STALL_MS: u64 = 900_000;
 const AGY_BACKGROUND_IDLE_MARKER: &str = "root agent idle; waiting ";
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_LINE_BUFFER_BYTES: usize = 256 * 1024;
@@ -1478,7 +1478,7 @@ async fn run_spawned_child(
                     if projector.check_agy_reply_ready() {
                         agy_background_idle_reply_ready = true;
                     } else {
-                        agy_background_idle_since = None;
+                        agy_background_idle_since = Some(tokio::time::Instant::now());
                         agy_background_idle_reply_ready = false;
                     }
                 }
