@@ -151,7 +151,8 @@ pub fn normalize_claude_model_id(model_id: &str) -> String {
 pub fn normalize_reasoning_effect(provider: CliProvider, model_id: &str, effect: &str) -> String {
     match provider {
         CliProvider::Codex => {
-            if effect.eq_ignore_ascii_case("extra") || effect.eq_ignore_ascii_case("ultra") {
+            // Only "extra" is a legacy alias. Codex resolves native modes such as Ultra.
+            if effect.eq_ignore_ascii_case("extra") {
                 "xhigh".to_owned()
             } else {
                 effect.to_owned()
@@ -1136,10 +1137,6 @@ mod tests {
             "xhigh"
         );
         assert_eq!(
-            normalize_reasoning_effect(CliProvider::Codex, "gpt-6.2-astra", "ultra"),
-            "xhigh"
-        );
-        assert_eq!(
             normalize_reasoning_effect(CliProvider::Codex, "gpt-6-luna", "max"),
             "max"
         );
@@ -1479,6 +1476,7 @@ mod tests {
         assert!(ww_no_search.contains(&"web_search=\"disabled\"".to_owned()));
 
         let fa = codex("ultra", ApprovalMode::FullAccess, false, true, "run");
+        assert_flag_pair(&fa, "-c", "model_reasoning_effort=\"ultra\"");
         assert!(fa.contains(&"--dangerously-bypass-approvals-and-sandbox".to_owned()));
         assert!(fa.contains(&"danger-full-access".to_owned()));
         assert!(fa.contains(&"web_search=\"disabled\"".to_owned()));

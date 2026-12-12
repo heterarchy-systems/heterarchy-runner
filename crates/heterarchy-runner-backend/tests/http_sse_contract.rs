@@ -904,7 +904,7 @@ echo '{{"type":"turn.completed"}}'
             "run_id": "run-codex-1",
             "provider": "codex",
             "binary_override": mock_codex.to_str().ok_or("utf8")?,
-            "model_id": "gpt-6.2-astra",
+            "model_id": "gpt-6.3-astra",
             "effect": "ultra",
             "prompt": "hello",
             "env_context": { "workspace_id": "ws-42" }
@@ -928,7 +928,8 @@ echo '{{"type":"turn.completed"}}'
     assert!(!isolated_cwd.starts_with(excluded_root));
     assert!(!Path::new(&isolated_cwd).exists());
     let captured_args = fs::read_to_string(&arg_log)?;
-    assert!(captured_args.contains("model_reasoning_effort=\"xhigh\""));
+    assert!(captured_args.contains("gpt-6.3-astra"));
+    assert!(captured_args.contains("model_reasoning_effort=\"ultra\""));
     assert!(captured_args.contains("model_provider=\"openai\""));
     assert!(captured_args.contains("openai_base_url=\"\""));
     assert!(captured_args.contains("features.shell_tool=false"));
@@ -1385,9 +1386,19 @@ async fn streaming_sse_disconnect_kills_child_and_grandchild_pgid() -> TestResul
     assert!(wait_for_pid_death(leader_pid).await);
     assert!(wait_for_pid_death(gc_pid).await);
 
-    let (_, h_bytes) = http_json(server.addr, Method::GET, "/healthz", None).await?;
-    let health: HealthResponse = serde_json::from_slice(&h_bytes)?;
-    assert_eq!(health.active_runs, 0);
+    // The SSE task holds the permit through final cleanup, after the process group exits.
+    tokio::time::timeout(Duration::from_millis(2500), async {
+        loop {
+            let (status, bytes) = http_json(server.addr, Method::GET, "/healthz", None).await?;
+            assert_eq!(status, StatusCode::OK);
+            let health: HealthResponse = serde_json::from_slice(&bytes)?;
+            if health.active_runs == 0 {
+                return TestResult::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
 
     server.stop().await;
     Ok(())
