@@ -49,10 +49,11 @@ const AGY_READ_ONLY_WORKSPACE_ALLOW_RULES: [&str; 23] = [
     "command(codegraph impact)",
 ];
 
-// `mcp(*)` must be an explicit deny in every `--settings` deny list below: an
-// absent rule falls back to "ask", which headless `agy` auto-denies by ending
-// the turn with no output. Built-in tools such as the browser subagent's
-// DevTools tools are MCP-class even with an empty `mcp_config.json`.
+// `mcp(*)` must be an explicit deny in every `--settings` deny list below when
+// no MCP servers are mounted: an absent rule falls back to "ask", which headless
+// `agy` auto-denies. When mounted MCP servers are present, `build_agy_settings_json`
+// omits `"mcp(*)"` from `deny` (since AGY evaluates `Deny > Ask > Allow`) and adds
+// explicit `mcp(<id>/*)` allow rules while unlisted servers remain auto-denied.
 const AGY_READ_ONLY_DENY_RULES: [&str; 5] = [
     "write_file(*)",
     "download_url(*)",
@@ -855,9 +856,14 @@ pub fn build_claude_mcp_config_json(
     })
 }
 
-/// Build the AGY `--settings` JSON payload combining approval-mode permissions,
-/// explicit `mcp(<id>:*)` allow entries ahead of `deny: ["mcp(*)"]`, and
-/// `mcpServers` descriptors for approved Streamable HTTP MCP servers.
+/// Build the AGY `--settings` JSON payload combining approval-mode permissions
+/// and explicit `mcp(<id>/*)` allow entries for approved MCP servers.
+///
+/// AGY 1.5.x rejects unknown top-level keys such as `mcpServers` inside `--settings`
+/// (MCP definitions are loaded from `mcp_config.json`) and enforces `Deny > Ask > Allow`.
+/// `"mcp(*)"` is retained in `permissions.deny` when no MCP servers are mounted, and
+/// omitted from `deny` when at least one server is mounted so `allow: ["mcp(<id>/*)"]`
+/// succeeds while headless AGY auto-denies unlisted servers.
 #[must_use]
 pub fn build_agy_settings_json(
     approval_mode: ApprovalMode,
@@ -865,10 +871,9 @@ pub fn build_agy_settings_json(
     has_workspace_cwd: bool,
     image_paths: &[PathBuf],
     mounted_mcp_servers: &[MountedMcpServer],
-    bridge_token: Option<&str>,
 ) -> serde_json::Value {
     let mut allow: Vec<String> = Vec::new();
-    let deny: &[&str] = match approval_mode {
+    let base_deny: &[&str] = match approval_mode {
         ApprovalMode::FullAccess => &AGY_PLAN_DENY_RULES,
         ApprovalMode::WorkspaceWrite => {
             allow.extend(
@@ -901,27 +906,20 @@ pub fn build_agy_settings_json(
         }
     };
     for server in mounted_mcp_servers {
-        allow.push(format!("mcp({}:*)", server.server_id));
+        allow.push(format!("mcp({}/*)", server.server_id));
     }
+    let deny: Vec<&str> = base_deny
+        .iter()
+        .copied()
+        .filter(|rule| mounted_mcp_servers.is_empty() || *rule != "mcp(*)")
+        .collect();
 
-    let mut root = serde_json::Map::new();
-    root.insert(
-        "permissions".to_owned(),
-        serde_json::json!({
+    serde_json::json!({
+        "permissions": {
             "allow": allow,
             "deny": deny,
-        }),
-    );
-    if !mounted_mcp_servers.is_empty() {
-        root.insert(
-            "mcpServers".to_owned(),
-            serde_json::Value::Object(build_http_mcp_servers_map(
-                mounted_mcp_servers,
-                bridge_token,
-            )),
-        );
-    }
-    serde_json::Value::Object(root)
+        }
+    })
 }
 
 fn build_http_mcp_servers_map(
@@ -1269,7 +1267,6 @@ fn append_agy_mounted_settings_args(
             has_workspace_cwd,
             image_paths,
             options.mounted_mcp_servers,
-            None,
         );
         let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| {
             "{\"permissions\":{\"allow\":[],\"deny\":[\"mcp(*)\"]}}".to_owned()
@@ -3181,7 +3178,8 @@ mod tests {
                 .is_none()
         );
 
-        // AGY: uses --settings <file>, avoids --mode plan in ReadOnly, places allow before deny.
+        // AGY: uses --settings <file>, avoids --mode plan in ReadOnly, emits mcp(<id>/*),
+        // omits mcp(*) from deny when mounted servers are present, and never emits unknown mcpServers key.
         let agy_args = args_to_strings(
             &build_cli_launch_command_with_options(
                 CliProvider::Agy,
@@ -3204,14 +3202,7 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--settings", "/tmp/runner-mcp-test.json"])
         );
-        let agy_json = build_agy_settings_json(
-            ApprovalMode::ReadOnly,
-            false,
-            false,
-            &[],
-            &mounted,
-            Some("cap-tok-123"),
-        );
+        let agy_json = build_agy_settings_json(ApprovalMode::ReadOnly, false, false, &[], &mounted);
         let allow: Vec<&str> = agy_json["permissions"]["allow"]
             .as_array()
             .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
@@ -3220,12 +3211,23 @@ mod tests {
             .as_array()
             .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
             .unwrap_or_default();
-        assert!(allow.contains(&"mcp(alexandria:*)") && allow.contains(&"mcp(docs_http:*)"));
-        assert!(deny.contains(&"mcp(*)") && deny.contains(&"write_file(*)"));
-        assert_eq!(
-            agy_json["mcpServers"]["alexandria"]["headers"]["Authorization"],
-            "Bearer cap-tok-123"
-        );
-        assert!(agy_json["mcpServers"]["docs_http"].get("headers").is_none());
+        assert!(allow.contains(&"mcp(alexandria/*)") && allow.contains(&"mcp(docs_http/*)"));
+        assert!(!deny.contains(&"mcp(*)") && deny.contains(&"write_file(*)"));
+        assert!(agy_json.get("mcpServers").is_none());
+
+        // When no MCP servers are mounted, AGY keeps explicit mcp(*) deny across approval modes.
+        for mode in [
+            ApprovalMode::ReadOnly,
+            ApprovalMode::WorkspaceWrite,
+            ApprovalMode::FullAccess,
+        ] {
+            let unmounted = build_agy_settings_json(mode, false, false, &[], &[]);
+            let unmounted_deny: Vec<&str> = unmounted["permissions"]["deny"]
+                .as_array()
+                .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            assert!(unmounted_deny.contains(&"mcp(*)"));
+            assert!(unmounted.get("mcpServers").is_none());
+        }
     }
 }

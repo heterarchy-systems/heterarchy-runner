@@ -3604,11 +3604,15 @@ done
 printf '%s' "$cfg" > '{}'
 mode=$(stat -f '%Lp' "$cfg" 2>/dev/null || stat -c '%a' "$cfg")
 has_allow=0
-grep -Fq 'mcp(ro_stdio:*)' "$cfg" && has_allow=1
-has_deny=0
-grep -Fq 'mcp(*)' "$cfg" && has_deny=1
+grep -Fq 'mcp(ro_stdio/*)' "$cfg" && has_allow=1
+has_mcp_deny=0
+grep -Fq 'mcp(*)' "$cfg" && has_mcp_deny=1
+has_write_deny=0
+grep -Fq 'write_file(*)' "$cfg" && has_write_deny=1
+has_mcp_servers=0
+grep -Fq 'mcpServers' "$cfg" && has_mcp_servers=1
 argv_safe=$(printf '%s' "$*" | tr '"' "'")
-printf '{{"event":"result","result":{{"status":"SUCCESS","response":"mode=%s allow=%s deny=%s argv=%s"}}}}\n' "$mode" "$has_allow" "$has_deny" "$argv_safe"
+printf '{{"event":"result","result":{{"status":"SUCCESS","response":"mode=%s allow=%s mcp_deny=%s write_deny=%s mcp_servers=%s argv=%s"}}}}\n' "$mode" "$has_allow" "$has_mcp_deny" "$has_write_deny" "$has_mcp_servers" "$argv_safe"
 "#,
             agy_path_log.display()
         ),
@@ -3685,7 +3689,7 @@ async fn assert_r2_three_cli_mounts(
     )
     .await?;
     let agy_reply = agy_resp.reply.as_deref().unwrap_or("");
-    assert!(agy_reply.contains("mode=600 allow=1 deny=1"));
+    assert!(agy_reply.contains("mode=600 allow=1 mcp_deny=0 write_deny=1 mcp_servers=0"));
     assert!(!PathBuf::from(fs::read_to_string(agy_path_log)?).exists());
     Ok(())
 }

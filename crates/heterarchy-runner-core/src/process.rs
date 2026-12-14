@@ -1075,7 +1075,6 @@ pub(crate) async fn materialize_temp_mcp_config(
                 workspace_bound,
                 validated_image_paths,
                 &options.mounted_mcp_servers,
-                options.mcp_bridge_token.as_deref(),
             ),
         ),
     };

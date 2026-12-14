@@ -1637,7 +1637,7 @@ pub fn validate_mcp_profile_hash(hash: &str) -> Result<(), InvalidRunRequestErro
 }
 
 /// Validate a pre-registered MCP `server_id` (safe across TOML dotted keys,
-/// Claude `mcp__<id>__*` tool patterns, AGY `mcp(<id>:*)`, and URL path segments).
+/// Claude `mcp__<id>__*` tool patterns, AGY `mcp(<id>/*)`, and URL path segments).
 ///
 /// # Errors
 /// Returns [`InvalidRunRequestError`] if empty, oversized, or outside `[A-Za-z0-9][A-Za-z0-9_-]*`.
