@@ -1,6 +1,6 @@
 //! Core wire contracts, validated execution types, and bounded runner limits.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -108,6 +108,8 @@ const MAX_MCP_ENV_ENTRIES: usize = 64;
 const MAX_MCP_ENV_KEY_BYTES: usize = 128;
 const MAX_MCP_ENV_VALUE_BYTES: usize = 4_096;
 const MAX_MCP_URL_BYTES: usize = 2_048;
+const MAX_MCP_WORKSPACE_IDS: usize = 32;
+const MAX_MCP_WORKSPACE_ID_CHARS: usize = 128;
 const REDACTED_SECRET_PLACEHOLDER: &str = "[REDACTED]";
 
 const FORBIDDEN_MCP_ENV_KEYS: [&str; 11] = [
@@ -296,6 +298,26 @@ pub enum McpAccessClass {
     WriteCapable,
 }
 
+/// Visibility scope of a pre-registered MCP server across workspaces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpScope {
+    #[default]
+    Global,
+    Workspace,
+}
+
+impl McpScope {
+    /// Canonical lowercase wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Workspace => "workspace",
+        }
+    }
+}
+
 /// Transport configuration for a pre-registered MCP server.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case", deny_unknown_fields)]
@@ -350,6 +372,10 @@ pub struct McpServerRegistration {
     pub access_class: McpAccessClass,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub scope: McpScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_ids: Vec<String>,
 }
 
 impl fmt::Debug for McpServerRegistration {
@@ -360,6 +386,8 @@ impl fmt::Debug for McpServerRegistration {
             .field("transport", &self.transport)
             .field("access_class", &self.access_class)
             .field("enabled", &self.enabled)
+            .field("scope", &self.scope)
+            .field("workspace_ids", &self.workspace_ids)
             .finish()
     }
 }
@@ -417,6 +445,25 @@ impl McpServerRegistration {
             transport,
             access_class: self.access_class,
             enabled: self.enabled,
+            scope: self.scope,
+            workspace_ids: self.workspace_ids.clone(),
+        }
+    }
+
+    /// Return whether this registration is eligible to mount for `workspace_id`.
+    #[must_use]
+    pub fn matches_workspace(&self, workspace_id: Option<&str>) -> bool {
+        match self.scope {
+            McpScope::Global => true,
+            McpScope::Workspace => {
+                let Some(trimmed) = workspace_id.map(str::trim).filter(|raw| !raw.is_empty())
+                else {
+                    return false;
+                };
+                self.workspace_ids
+                    .iter()
+                    .any(|id| id.trim().eq_ignore_ascii_case(trimmed))
+            }
         }
     }
 
@@ -444,6 +491,16 @@ impl McpServerRegistration {
             },
         );
         hasher.update_field("enabled", if self.enabled { "1" } else { "0" });
+        hasher.update_field("scope", self.scope.as_str());
+        let canonical_workspace_ids: BTreeSet<String> = self
+            .workspace_ids
+            .iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+            .collect();
+        for workspace_id in canonical_workspace_ids {
+            hasher.update_field("ws_id", &workspace_id);
+        }
         match &self.transport {
             McpTransportConfig::Stdio { command, args, env } => {
                 hasher.update_field("transport", "stdio");
@@ -1666,14 +1723,59 @@ pub fn validate_mcp_server_registrations(
                 McpTransportConfig::StreamableHttp { url: clean_url }
             }
         };
+        let workspace_ids =
+            validate_mcp_scope_workspaces(&entry.server_id, entry.scope, &entry.workspace_ids)?;
         normalized.push(McpServerRegistration {
             server_id: entry.server_id.clone(),
             transport,
             access_class: entry.access_class,
             enabled: entry.enabled,
+            scope: entry.scope,
+            workspace_ids,
         });
     }
     Ok(normalized)
+}
+
+fn validate_mcp_scope_workspaces(
+    server_id: &str,
+    scope: McpScope,
+    workspace_ids: &[String],
+) -> Result<Vec<String>, InvalidRunRequestError> {
+    match scope {
+        McpScope::Global => {
+            if !workspace_ids.is_empty() {
+                return Err(InvalidRunRequestError::new(format!(
+                    "mcp server {server_id:?}: global MCP server must not declare workspace_ids"
+                )));
+            }
+            Ok(Vec::new())
+        }
+        McpScope::Workspace => {
+            if workspace_ids.is_empty() || workspace_ids.len() > MAX_MCP_WORKSPACE_IDS {
+                return Err(InvalidRunRequestError::new(format!(
+                    "mcp server {server_id:?} workspace scope requires 1..={MAX_MCP_WORKSPACE_IDS} workspace_ids"
+                )));
+            }
+            let mut seen = HashSet::with_capacity(workspace_ids.len());
+            let mut normalized = Vec::with_capacity(workspace_ids.len());
+            for raw in workspace_ids {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > MAX_MCP_WORKSPACE_ID_CHARS
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(InvalidRunRequestError::new(format!(
+                        "mcp server {server_id:?} contains an empty, oversized, or control-character workspace_id"
+                    )));
+                }
+                if seen.insert(trimmed.to_ascii_lowercase()) {
+                    normalized.push(trimmed.to_owned());
+                }
+            }
+            Ok(normalized)
+        }
+    }
 }
 
 fn validate_mcp_stdio_args(server_id: &str, args: &[String]) -> Result<(), InvalidRunRequestError> {
@@ -2313,6 +2415,8 @@ mod tests {
             },
             access_class: McpAccessClass::ReadOnly,
             enabled: true,
+            scope: McpScope::Global,
+            workspace_ids: Vec::new(),
         };
         let valid_http = McpServerRegistration {
             server_id: "remote-write".to_owned(),
@@ -2321,6 +2425,8 @@ mod tests {
             },
             access_class: McpAccessClass::WriteCapable,
             enabled: true,
+            scope: McpScope::Global,
+            workspace_ids: Vec::new(),
         };
         let valid_loopback_http = McpServerRegistration {
             server_id: "local-http".to_owned(),
@@ -2329,6 +2435,8 @@ mod tests {
             },
             access_class: McpAccessClass::ReadOnly,
             enabled: true,
+            scope: McpScope::Global,
+            workspace_ids: Vec::new(),
         };
         validate_mcp_server_registrations(
             &[valid_stdio.clone(), valid_http.clone(), valid_loopback_http],
@@ -2386,6 +2494,8 @@ mod tests {
                 },
                 access_class: McpAccessClass::ReadOnly,
                 enabled: true,
+                scope: McpScope::Global,
+                workspace_ids: Vec::new(),
             };
             assert!(validate_mcp_server_registrations(&[bad_reg], None).is_err());
         }
@@ -2416,6 +2526,8 @@ mod tests {
                 },
                 access_class: McpAccessClass::ReadOnly,
                 enabled: true,
+                scope: McpScope::Global,
+                workspace_ids: Vec::new(),
             };
             validate_mcp_server_registrations(&[good_reg], None)?;
         }
@@ -2438,11 +2550,102 @@ mod tests {
                 },
                 access_class: McpAccessClass::ReadOnly,
                 enabled: true,
+                scope: McpScope::Global,
+                workspace_ids: Vec::new(),
             };
             assert!(
                 validate_mcp_server_registrations(&[bad_http], None).is_err(),
                 "expected URL {bad_url:?} to be rejected"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_scope_serde_validation_workspace_matching_and_fingerprint_boundaries() -> TestResult {
+        // Backward-compatible omission defaults to Global + empty workspace_ids, while unknown keys still fail.
+        let omitted_json = r#"{"server_id":"legacy_srv","transport":"streamable_http","url":"https://mcp.example.com/rpc","access_class":"read_only"}"#;
+        let legacy: McpServerRegistration = serde_json::from_str(omitted_json)?;
+        assert_eq!(legacy.scope, McpScope::Global);
+        assert!(legacy.workspace_ids.is_empty());
+        assert!(legacy.matches_workspace(None));
+        assert!(legacy.matches_workspace(Some("ws-any")));
+
+        // Gateway wire format: explicit scope="global" with workspace_ids=[] round-trips and validates.
+        let explicit_global: McpServerRegistration = serde_json::from_str(
+            r#"{"server_id":"global_srv","transport":"streamable_http","url":"https://mcp.example.com/rpc","access_class":"read_only","scope":"global","workspace_ids":[]}"#,
+        )?;
+        assert_eq!(explicit_global.scope, McpScope::Global);
+        validate_mcp_server_registrations(&[explicit_global], None)?;
+
+        // Explicit workspace scope round-trips through #[serde(flatten)] and matches case-insensitively.
+        let ws_raw: McpServerRegistration = serde_json::from_str(
+            r#"{"server_id":"sky-backcraft","transport":"streamable_http","url":"https://skybackcraft.store/mcp","access_class":"read_only","scope":"workspace","workspace_ids":["  2d89ddca-c911-4263-bd0a-b3322ee6d9ef  "]}"#,
+        )?;
+        let normalized = validate_mcp_server_registrations(&[ws_raw], None)?;
+        let ws_reg = &normalized[0];
+        assert_eq!(ws_reg.scope, McpScope::Workspace);
+        assert_eq!(
+            ws_reg.workspace_ids,
+            vec!["2d89ddca-c911-4263-bd0a-b3322ee6d9ef"]
+        );
+        let ws_roundtrip: McpServerRegistration =
+            serde_json::from_str(&serde_json::to_string(&ws_reg.redacted())?)?;
+        assert_eq!(ws_roundtrip, *ws_reg);
+        assert!(format!("{ws_reg:?}").contains("2d89ddca-c911-4263-bd0a-b3322ee6d9ef"));
+        assert!(!ws_reg.matches_workspace(None));
+        assert!(!ws_reg.matches_workspace(Some("   ")));
+        assert!(!ws_reg.matches_workspace(Some("fa4d3418-6e8c-4ffe-8a6a-b645a7c20a34")));
+        assert!(ws_reg.matches_workspace(Some(" 2D89DDCA-C911-4263-BD0A-B3322EE6D9EF ")));
+
+        // Fingerprint changes across scope/workspace bindings and canonicalizes case/order.
+        let mut ws_alt_order = ws_reg.clone();
+        ws_alt_order.workspace_ids = vec![
+            "ws-b".to_owned(),
+            " 2D89DDCA-C911-4263-BD0A-B3322EE6D9EF".to_owned(),
+        ];
+        let mut ws_same_set = ws_reg.clone();
+        ws_same_set.workspace_ids = vec![
+            "2d89ddca-c911-4263-bd0a-b3322ee6d9ef".to_owned(),
+            "WS-B".to_owned(),
+        ];
+        assert_eq!(
+            ws_alt_order.config_fingerprint(),
+            ws_same_set.config_fingerprint()
+        );
+        assert_ne!(
+            ws_reg.config_fingerprint(),
+            ws_same_set.config_fingerprint()
+        );
+        let mut as_global = ws_reg.clone();
+        as_global.scope = McpScope::Global;
+        as_global.workspace_ids.clear();
+        assert_ne!(ws_reg.config_fingerprint(), as_global.config_fingerprint());
+
+        // Validation rejections: global with workspace_ids; workspace with 0, >32, empty, oversized, or control chars.
+        let mut bad_global = as_global;
+        bad_global.workspace_ids = vec!["ws-1".to_owned()];
+        let err = validate_mcp_server_registrations(&[bad_global], None)
+            .err()
+            .ok_or("expected global with workspace_ids to fail")?;
+        assert!(
+            err.to_string()
+                .contains("global MCP server must not declare workspace_ids")
+        );
+
+        for bad_ids in [
+            Vec::new(),
+            vec!["   ".to_owned()],
+            vec!["a".repeat(MAX_MCP_WORKSPACE_ID_CHARS + 1)],
+            vec!["ws\n1".to_owned()],
+            vec!["ws\x00a".to_owned()],
+            (0..=MAX_MCP_WORKSPACE_IDS)
+                .map(|i| format!("ws-{i}"))
+                .collect(),
+        ] {
+            let mut bad_ws = ws_reg.clone();
+            bad_ws.workspace_ids = bad_ids;
+            assert!(validate_mcp_server_registrations(&[bad_ws], None).is_err());
         }
         Ok(())
     }

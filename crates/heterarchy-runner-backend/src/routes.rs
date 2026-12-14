@@ -25,11 +25,12 @@ use heterarchy_runner_core::{
     CancelRunResponse, CliConfig, CliErrorCode, CliQuotasResponse, CliRunRequest, CliRunResponse,
     CliRunSupervisionOptions, CliSettingsResponse, ErrorEnvelope, ExecutionStatus, HealthResponse,
     LIVE_EVENT_CHANNEL_CAPACITY, McpAccessClass, McpServerProbeResponse, McpServerRegistration,
-    McpServersListResponse, McpTransportConfig, MountedMcpServer, ProcessOwnershipIdentity,
-    StreamOutboundEvent, WarmLedgerEvent, inspect_cli_settings_with_excluded,
-    is_excluded_build_path, parse_excluded_build_root, supervise_cli_run,
-    validate_cli_executable_path_with_excluded, validate_codex_executable_path_with_excluded,
-    validate_mcp_server_id, validate_mcp_server_registrations, validate_model_catalog_policy,
+    McpServersListResponse, McpTransportConfig, ModelCatalogPolicy, MountedMcpServer,
+    ProcessOwnershipIdentity, StreamOutboundEvent, WarmLedgerEvent,
+    inspect_cli_settings_with_excluded, is_excluded_build_path, parse_excluded_build_root,
+    supervise_cli_run, validate_cli_executable_path_with_excluded,
+    validate_codex_executable_path_with_excluded, validate_mcp_server_id,
+    validate_mcp_server_registrations, validate_model_catalog_policy,
     validate_run_request_with_policy,
 };
 use serde::Deserialize;
@@ -85,6 +86,23 @@ pub struct CliQuotasQuery {
 struct RunStreamReplayQuery {
     #[serde(default)]
     since_seq: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutCliConfigRequest {
+    #[serde(default)]
+    codex_path: Option<String>,
+    #[serde(default)]
+    agy_path: Option<String>,
+    #[serde(default)]
+    claude_path: Option<String>,
+    #[serde(default)]
+    excluded_build_root: Option<String>,
+    #[serde(default)]
+    catalog_policy: Option<ModelCatalogPolicy>,
+    #[serde(default)]
+    mcp_servers: Option<Vec<McpServerRegistration>>,
 }
 
 /// Construct the complete Axum router with bounded body limits and shared state.
@@ -232,13 +250,28 @@ async fn get_cli_config(State(state): State<RunnerState>) -> Json<CliConfig> {
 
 async fn put_cli_config(
     State(state): State<RunnerState>,
-    Json(mut payload): Json<CliConfig>,
+    Json(req): Json<PutCliConfigRequest>,
 ) -> Result<Json<CliConfig>, (StatusCode, Json<ErrorEnvelope>)> {
     let state_for_persist = state.clone();
     let validated = tokio::task::spawn_blocking(move || {
         state_for_persist
             .update_cli_config_blocking(|prior| {
-                restore_redacted_mcp_env_secrets(&mut payload.mcp_servers, &prior.mcp_servers);
+                let mcp_servers = match req.mcp_servers {
+                    Some(mut next_servers) => {
+                        restore_redacted_mcp_env_secrets(&mut next_servers, &prior.mcp_servers);
+                        next_servers
+                    }
+                    None => prior.mcp_servers.clone(),
+                };
+                let catalog_policy = req.catalog_policy.or_else(|| prior.catalog_policy.clone());
+                let payload = CliConfig {
+                    codex_path: req.codex_path,
+                    agy_path: req.agy_path,
+                    claude_path: req.claude_path,
+                    excluded_build_root: req.excluded_build_root,
+                    catalog_policy,
+                    mcp_servers,
+                };
                 validate_cli_config_payload(payload)
             })
             .map_err(|err| match err {
@@ -345,15 +378,16 @@ fn validate_cli_config_payload(payload: CliConfig) -> Result<CliConfig, (&'stati
         validate_model_catalog_policy(policy)
             .map_err(|err| ("INVALID_CATALOG_POLICY", err.to_string()))?;
     }
-    validate_mcp_server_registrations(&payload.mcp_servers, excluded_root_path.as_deref())
-        .map_err(|err| ("INVALID_MCP_CONFIG", err.to_string()))?;
+    let mcp_servers =
+        validate_mcp_server_registrations(&payload.mcp_servers, excluded_root_path.as_deref())
+            .map_err(|err| ("INVALID_MCP_CONFIG", err.to_string()))?;
     Ok(CliConfig {
         codex_path,
         agy_path,
         claude_path,
         excluded_build_root: excluded_root_path.map(|path| path.to_string_lossy().into_owned()),
         catalog_policy: payload.catalog_policy,
-        mcp_servers: payload.mcp_servers,
+        mcp_servers,
     })
 }
 
@@ -1070,67 +1104,105 @@ fn build_supervision_options(
     }
 }
 
+fn build_mounted_mcp_server(state: &RunnerState, reg: &McpServerRegistration) -> MountedMcpServer {
+    let (url, uses_bridge_auth) = match &reg.transport {
+        McpTransportConfig::Stdio { .. } => (state.mcp_bridge_url(&reg.server_id), true),
+        McpTransportConfig::StreamableHttp { url } => (url.clone(), false),
+    };
+    MountedMcpServer {
+        server_id: reg.server_id.clone(),
+        url,
+        access_class: reg.access_class,
+        uses_bridge_auth,
+        config_fingerprint: reg.config_fingerprint(),
+    }
+}
+
 fn resolve_mounted_mcp_servers(
     state: &RunnerState,
     request: &CliRunRequest,
     catalog: &[McpServerRegistration],
 ) -> Result<Vec<MountedMcpServer>, (StatusCode, Json<ErrorEnvelope>)> {
-    let Some(policy) = request.mcp_mount_policy.as_ref() else {
+    let require_read_only = request.effective_require_read_only_mcp();
+    let workspace_id = request
+        .env_context
+        .as_ref()
+        .and_then(|ctx| ctx.workspace_id.as_deref())
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+
+    if let Some(policy) = request.mcp_mount_policy.as_ref() {
+        if policy.server_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unique_ids: BTreeSet<&str> = policy.server_ids.iter().map(String::as_str).collect();
+        let mut mounted = Vec::with_capacity(unique_ids.len());
+        for server_id in unique_ids {
+            let Some(reg) = find_mcp_registration(catalog, server_id) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorEnvelope {
+                        code: "INVALID_RUN_REQUEST".to_owned(),
+                        message: format!(
+                            "mcp_mount_policy references unregistered server_id {server_id:?}"
+                        ),
+                    }),
+                ));
+            };
+            if !reg.enabled {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorEnvelope {
+                        code: "INVALID_RUN_REQUEST".to_owned(),
+                        message: format!(
+                            "mcp_mount_policy references disabled server_id {server_id:?}"
+                        ),
+                    }),
+                ));
+            }
+            if !reg.matches_workspace(workspace_id) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorEnvelope {
+                        code: "INVALID_RUN_REQUEST".to_owned(),
+                        message: format!(
+                            "mcp_mount_policy server_id {server_id:?} is out of scope for workspace"
+                        ),
+                    }),
+                ));
+            }
+            if require_read_only && reg.access_class == McpAccessClass::WriteCapable {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorEnvelope {
+                        code: "INVALID_RUN_REQUEST".to_owned(),
+                        message: format!(
+                            "mcp_mount_policy server_id {server_id:?} is write_capable and rejected for read_only execution"
+                        ),
+                    }),
+                ));
+            }
+            mounted.push(build_mounted_mcp_server(state, reg));
+        }
+        return Ok(mounted);
+    }
+
+    let Some(ws_id) = workspace_id else {
         return Ok(Vec::new());
     };
-    if policy.server_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let require_read_only = request.effective_require_read_only_mcp();
-    let unique_ids: BTreeSet<&str> = policy.server_ids.iter().map(String::as_str).collect();
-    let mut mounted = Vec::with_capacity(unique_ids.len());
-    for server_id in unique_ids {
-        let Some(reg) = find_mcp_registration(catalog, server_id) else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorEnvelope {
-                    code: "INVALID_RUN_REQUEST".to_owned(),
-                    message: format!(
-                        "mcp_mount_policy references unregistered server_id {server_id:?}"
-                    ),
-                }),
-            ));
-        };
-        if !reg.enabled {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorEnvelope {
-                    code: "INVALID_RUN_REQUEST".to_owned(),
-                    message: format!(
-                        "mcp_mount_policy references disabled server_id {server_id:?}"
-                    ),
-                }),
-            ));
-        }
-        if require_read_only && reg.access_class == McpAccessClass::WriteCapable {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorEnvelope {
-                    code: "INVALID_RUN_REQUEST".to_owned(),
-                    message: format!(
-                        "mcp_mount_policy server_id {server_id:?} is write_capable and rejected for read_only execution"
-                    ),
-                }),
-            ));
-        }
-        let (url, uses_bridge_auth) = match &reg.transport {
-            McpTransportConfig::Stdio { .. } => (state.mcp_bridge_url(&reg.server_id), true),
-            McpTransportConfig::StreamableHttp { url } => (url.clone(), false),
-        };
-        mounted.push(MountedMcpServer {
-            server_id: reg.server_id.clone(),
-            url,
-            access_class: reg.access_class,
-            uses_bridge_auth,
-            config_fingerprint: reg.config_fingerprint(),
-        });
-    }
-    Ok(mounted)
+    let mut eligible: Vec<&McpServerRegistration> = catalog
+        .iter()
+        .filter(|reg| {
+            reg.enabled
+                && reg.matches_workspace(Some(ws_id))
+                && (!require_read_only || reg.access_class == McpAccessClass::ReadOnly)
+        })
+        .collect();
+    eligible.sort_by(|left, right| left.server_id.cmp(&right.server_id));
+    Ok(eligible
+        .into_iter()
+        .map(|reg| build_mounted_mcp_server(state, reg))
+        .collect())
 }
 
 async fn get_mcp_servers(State(state): State<RunnerState>) -> Json<McpServersListResponse> {

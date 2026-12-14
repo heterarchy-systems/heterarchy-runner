@@ -58,7 +58,7 @@ pub use types::{
     InvalidRunRequestError, LIVE_EVENT_CHANNEL_CAPACITY, MAX_ACQUIRE_TIMEOUT_MS,
     MAX_ATTACHED_IMAGE_BYTES, MAX_ATTACHED_IMAGES, MAX_CLI_PROMPT_BYTES,
     MAX_OUTPUT_JSON_SCHEMA_BYTES, MAX_REPLAY_EVENTS_PER_RUN, MAX_TOTAL_ATTACHED_IMAGE_BYTES,
-    MAX_WARM_SESSION_TTL_MS, MCP_BRIDGE_TOKEN_ENV, McpAccessClass, McpMountPolicy,
+    MAX_WARM_SESSION_TTL_MS, MCP_BRIDGE_TOKEN_ENV, McpAccessClass, McpMountPolicy, McpScope,
     McpServerProbeResponse, McpServerRegistration, McpServerStatusItem, McpServersListResponse,
     McpTransportConfig, ModelCatalogPolicy, MountedMcpServer, ProcessReclamationOutcome,
     ProtectedProcessIdentity, ProtectedRunBinding, ProtectedRunOutcome, ProtectedRunReceipt,

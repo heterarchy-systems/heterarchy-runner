@@ -3974,3 +3974,251 @@ async fn r2_mcp_hub_prewarms_single_stdio_daemon_multiplexes_bridge_auth_probes_
     assert!(final_ledger.is_empty());
     Ok(())
 }
+
+async fn assert_invalid_mcp_scope_configs_rejected(addr: SocketAddr) -> TestResult {
+    for bad_server in [
+        serde_json::json!({
+            "server_id": "bad_global",
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/rpc",
+            "access_class": "read_only",
+            "scope": "global",
+            "workspace_ids": ["2d89ddca-c911-4263-bd0a-b3322ee6d9ef"]
+        }),
+        serde_json::json!({
+            "server_id": "bad_ws",
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/rpc",
+            "access_class": "read_only",
+            "scope": "workspace",
+            "workspace_ids": []
+        }),
+    ] {
+        let (bad_st, bad_bytes) = http_json(
+            addr,
+            Method::PUT,
+            "/v1/cli/config",
+            Some(&serde_json::json!({"mcp_servers": [bad_server]})),
+        )
+        .await?;
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST);
+        let env: ErrorEnvelope = serde_json::from_slice(&bad_bytes)?;
+        assert_eq!(env.code, "INVALID_MCP_CONFIG");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn put_cli_config_preserves_mcp_servers_and_catalog_policy_on_partial_sync_and_clears_on_explicit_empty()
+-> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-mcp-partial-put")?;
+    let state_dir = dir.path().join("state");
+    let init_log = dir.path().join("init.log");
+    let fake_mcp = write_mock_stdio_mcp_script(dir.path(), "mock-partial-mcp")?;
+    let (mock_codex, _, _, _) = write_config_quota_mocks(dir.path())?;
+    let server = TestServer::start_with_state_dir(4, state_dir.clone()).await?;
+
+    let initial_body = serde_json::json!({
+        "catalog_policy": {"catalog_version": "2026.12.14", "retired_model_ids": ["retired-check"], "models": []},
+        "mcp_servers": [
+            {"server_id": "global_stdio", "transport": "stdio", "command": fake_mcp.to_string_lossy(), "args": [init_log.to_string_lossy()], "env": {"MCP_SECRET_TOKEN": "keep-secret-99"}, "access_class": "read_only", "enabled": true, "scope": "global", "workspace_ids": []},
+            {"server_id": "sky-backcraft", "transport": "streamable_http", "url": "https://skybackcraft.store/mcp", "access_class": "read_only", "enabled": true, "scope": "workspace", "workspace_ids": ["2d89ddca-c911-4263-bd0a-b3322ee6d9ef"]}
+        ]
+    });
+    let (init_st, _) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&initial_body),
+    )
+    .await?;
+    assert_eq!(init_st, StatusCode::OK);
+
+    // Pre-warm stdio daemon and verify Orchestration-style partial PUT preserves both mcp_servers & catalog_policy.
+    let (probe_st, probe_bytes) = http_json(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/servers/global_stdio/probe",
+        None,
+    )
+    .await?;
+    assert_eq!(probe_st, StatusCode::OK);
+    let probe: heterarchy_runner_core::McpServerProbeResponse =
+        serde_json::from_slice(&probe_bytes)?;
+    let daemon_pid = probe.pid.ok_or("missing pre-warmed stdio pid")?;
+    assert!(is_pid_alive(daemon_pid));
+
+    let (sync_st, sync_bytes) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&serde_json::json!({
+            "codex_path": mock_codex.to_str().ok_or("utf8")?,
+            "agy_path": null,
+            "claude_path": null,
+            "excluded_build_root": null
+        })),
+    )
+    .await?;
+    assert_eq!(sync_st, StatusCode::OK);
+    let synced: CliConfig = serde_json::from_slice(&sync_bytes)?;
+    assert_eq!(
+        synced
+            .catalog_policy
+            .as_ref()
+            .and_then(|p| p.catalog_version.as_deref()),
+        Some("2026.12.14")
+    );
+    assert_eq!(synced.mcp_servers.len(), 2);
+    assert_eq!(
+        synced.mcp_servers[0].scope,
+        heterarchy_runner_core::McpScope::Global
+    );
+    assert_eq!(
+        synced.mcp_servers[1].scope,
+        heterarchy_runner_core::McpScope::Workspace
+    );
+    assert_eq!(
+        synced.mcp_servers[1].workspace_ids,
+        vec!["2d89ddca-c911-4263-bd0a-b3322ee6d9ef"]
+    );
+    assert!(is_pid_alive(daemon_pid));
+    assert!(fs::read_to_string(state_dir.join("cli_config.json"))?.contains("keep-secret-99"));
+
+    assert_invalid_mcp_scope_configs_rejected(server.addr).await?;
+
+    // Explicit empty mcp_servers clears registrations and drains stdio daemons while keeping catalog_policy.
+    let (clear_st, clear_bytes) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&serde_json::json!({"mcp_servers": []})),
+    )
+    .await?;
+    assert_eq!(clear_st, StatusCode::OK);
+    let cleared: CliConfig = serde_json::from_slice(&clear_bytes)?;
+    assert!(cleared.mcp_servers.is_empty());
+    assert_eq!(
+        cleared
+            .catalog_policy
+            .as_ref()
+            .and_then(|p| p.catalog_version.as_deref()),
+        Some("2026.12.14")
+    );
+    assert!(wait_for_pid_death(daemon_pid).await);
+
+    server.stop().await;
+    Ok(())
+}
+
+fn scoped_mcp_test_catalog_json(sky_ws: &str) -> Value {
+    serde_json::json!({
+        "mcp_servers": [
+            {"server_id": "sky_ro", "transport": "streamable_http", "url": "https://skybackcraft.store/mcp", "access_class": "read_only", "enabled": true, "scope": "workspace", "workspace_ids": [sky_ws]},
+            {"server_id": "global_ro", "transport": "streamable_http", "url": "https://skyalxandria.store/mcp", "access_class": "read_only", "enabled": true, "scope": "global"},
+            {"server_id": "global_rw", "transport": "streamable_http", "url": "https://write.example.com/mcp", "access_class": "write_capable", "enabled": true, "scope": "global"},
+            {"server_id": "sky_rw", "transport": "streamable_http", "url": "https://skywrite.example.com/mcp", "access_class": "write_capable", "enabled": true, "scope": "workspace", "workspace_ids": [sky_ws]},
+            {"server_id": "sky_disabled", "transport": "streamable_http", "url": "https://disabled.example.com/mcp", "access_class": "read_only", "enabled": false, "scope": "workspace", "workspace_ids": [sky_ws]}
+        ]
+    })
+}
+
+async fn assert_out_of_scope_and_opt_out_runs(
+    addr: SocketAddr,
+    codex_str: &str,
+    sky_ws: &str,
+    other_ws: &str,
+) -> TestResult {
+    // Bare run without workspace_id and explicit empty mcp_mount_policy mount 0 MCPs.
+    for bare_body in [
+        serde_json::json!({"run_id": "ws-auto-none", "provider": "codex", "binary_override": codex_str, "model_id": "gpt-6.2-astra", "effect": "high", "approval_mode": "read-only", "prompt": "bare"}),
+        serde_json::json!({"run_id": "ws-explicit-empty", "provider": "codex", "binary_override": codex_str, "model_id": "gpt-6.2-astra", "effect": "high", "approval_mode": "read-only", "prompt": "empty", "env_context": {"workspace_id": sky_ws}, "mcp_mount_policy": {"server_ids": []}}),
+    ] {
+        let (_, resp) = post_run_json(addr, bare_body).await?;
+        let argv = resp.reply.as_deref().unwrap_or("");
+        assert!(!argv.contains("mcp_servers.global_ro.url="));
+        assert!(!argv.contains("mcp_servers.sky_ro.url="));
+    }
+
+    // Explicit policy requesting an out-of-scope workspace server fails closed with 400 INVALID_RUN_REQUEST.
+    for oos_body in [
+        serde_json::json!({"run_id": "ws-policy-oos-other", "provider": "codex", "binary_override": codex_str, "model_id": "gpt-6.2-astra", "effect": "high", "approval_mode": "read-only", "prompt": "deny", "env_context": {"workspace_id": other_ws}, "mcp_mount_policy": {"server_ids": ["sky_ro"]}}),
+        serde_json::json!({"run_id": "ws-policy-oos-none", "provider": "codex", "binary_override": codex_str, "model_id": "gpt-6.2-astra", "effect": "high", "approval_mode": "read-only", "prompt": "deny", "mcp_mount_policy": {"server_ids": ["sky_ro"]}}),
+    ] {
+        let (st, bytes) = http_json(addr, Method::POST, "/v1/runs", Some(&oos_body)).await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let env: ErrorEnvelope = serde_json::from_slice(&bytes)?;
+        assert_eq!(env.code, "INVALID_RUN_REQUEST");
+        assert!(env.message.contains("out of scope for workspace"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn orchestration_workspace_runs_automount_scoped_mcps_and_reject_out_of_scope_policy()
+-> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-mcp-ws-automount")?;
+    let (fake_codex, _, _, _, _) = write_r2_inspecting_cli_scripts(dir.path())?;
+    let server = TestServer::start(4, None).await?;
+    let sky_ws = "2d89ddca-c911-4263-bd0a-b3322ee6d9ef";
+    let other_ws = "fa4d3418-6e8c-4ffe-8a6a-b645a7c20a34";
+
+    let (put_st, _) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&scoped_mcp_test_catalog_json(sky_ws)),
+    )
+    .await?;
+    assert_eq!(put_st, StatusCode::OK);
+    let codex_str = fake_codex.to_string_lossy().into_owned();
+
+    // Read-only run in sky_ws mounts global_ro + sky_ro in sorted order, excluding write_capable & disabled.
+    let (_, sky_ro_resp) = post_run_json(
+        server.addr,
+        serde_json::json!({"run_id": "ws-auto-ro", "provider": "codex", "binary_override": &codex_str, "model_id": "gpt-6.2-astra", "effect": "high", "approval_mode": "read-only", "prompt": "inspect", "env_context": {"workspace_id": sky_ws}}),
+    )
+    .await?;
+    let sky_ro_argv = sky_ro_resp.reply.as_deref().unwrap_or("");
+    let global_idx = sky_ro_argv
+        .find("mcp_servers.global_ro.url=")
+        .ok_or("missing global_ro")?;
+    let sky_idx = sky_ro_argv
+        .find("mcp_servers.sky_ro.url=")
+        .ok_or("missing sky_ro")?;
+    assert!(
+        global_idx < sky_idx,
+        "auto-mounted servers must be sorted by server_id"
+    );
+    assert!(!sky_ro_argv.contains("mcp_servers.global_rw.url="));
+    assert!(!sky_ro_argv.contains("mcp_servers.sky_rw.url="));
+    assert!(!sky_ro_argv.contains("mcp_servers.sky_disabled.url="));
+
+    // Workspace-write run in sky_ws mounts both read_only and write_capable matching servers.
+    let (_, sky_ww_resp) = post_run_json(
+        server.addr,
+        serde_json::json!({"run_id": "ws-auto-ww", "provider": "codex", "binary_override": &codex_str, "model_id": "gpt-6.2-astra", "effect": "high", "approval_mode": "workspace-write", "prompt": "build", "env_context": {"workspace_id": sky_ws}}),
+    )
+    .await?;
+    let sky_ww_argv = sky_ww_resp.reply.as_deref().unwrap_or("");
+    assert!(sky_ww_argv.contains("mcp_servers.global_ro.url="));
+    assert!(sky_ww_argv.contains("mcp_servers.global_rw.url="));
+    assert!(sky_ww_argv.contains("mcp_servers.sky_ro.url="));
+    assert!(sky_ww_argv.contains("mcp_servers.sky_rw.url="));
+    assert!(!sky_ww_argv.contains("mcp_servers.sky_disabled.url="));
+
+    // Read-only run in another workspace mounts only global_ro (sky_ro isolated out).
+    let (_, other_resp) = post_run_json(
+        server.addr,
+        serde_json::json!({"run_id": "ws-auto-other", "provider": "codex", "binary_override": &codex_str, "model_id": "gpt-6.2-astra", "effect": "high", "approval_mode": "read-only", "prompt": "inspect", "env_context": {"workspace_id": other_ws}}),
+    )
+    .await?;
+    let other_argv = other_resp.reply.as_deref().unwrap_or("");
+    assert!(other_argv.contains("mcp_servers.global_ro.url="));
+    assert!(!other_argv.contains("mcp_servers.sky_ro.url="));
+    assert!(!other_argv.contains("mcp_servers.global_rw.url="));
+
+    assert_out_of_scope_and_opt_out_runs(server.addr, &codex_str, sky_ws, other_ws).await?;
+    server.stop().await;
+    Ok(())
+}
