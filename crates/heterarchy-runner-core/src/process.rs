@@ -8,6 +8,7 @@ use std::fs;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,21 +18,25 @@ use tokio::net::unix::pipe;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::command::{build_cli_launch_command, build_scrubbed_env_from_with_excluded};
+use crate::command::{
+    CliLaunchOptions, build_agy_settings_json, build_claude_mcp_config_json,
+    build_cli_launch_command_with_options, build_scrubbed_env_from_with_excluded,
+};
 use crate::discovery::resolve_effective_cli_binary_with_excluded;
 use crate::parser::{
-    LiveCliStreamProjector, classify_cli_failure, is_timeout_diagnostic, parse_agy_output,
-    parse_agy_recovery_output, parse_claude_output, parse_codex_output,
+    LiveCliStreamProjector, is_timeout_diagnostic, parse_agy_output, parse_agy_recovery_output,
+    parse_claude_output, parse_codex_output, resolve_cli_failure,
 };
 use crate::path_guard::{
-    TempIsolatedCwd, is_excluded_build_path, validate_cli_executable_path_with_excluded,
-    validate_codex_executable_path_with_excluded, validate_image_paths_with_excluded,
-    validate_workspace_dir_with_excluded,
+    TempIsolatedCwd, TempMcpConfigFile, TempOutputSchemaFile, is_excluded_build_path,
+    validate_cli_executable_path_with_excluded, validate_codex_executable_path_with_excluded,
+    validate_image_paths_with_excluded, validate_workspace_dir_with_excluded,
 };
 use crate::types::{
-    CliErrorCode, CliLiveEvent, CliProvider, CliRunRequest, CliRunResponse, CliRunStartedEvent,
-    ExecutionStatus, MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MAX_DIAGNOSTIC_CHARS,
-    ProcessReclamationOutcome, ValidatedEnvContext, truncate_prefix_chars,
+    CliErrorCode, CliExecutionUsageReceipt, CliLiveEvent, CliProvider, CliRateLimitDetail,
+    CliRunRequest, CliRunResponse, CliRunStartedEvent, ExecutionStatus, MAX_CLI_STDERR_BYTES,
+    MAX_CLI_STDOUT_BYTES, MAX_DIAGNOSTIC_CHARS, MCP_BRIDGE_TOKEN_ENV, ModelCatalogPolicy,
+    MountedMcpServer, ProcessReclamationOutcome, ValidatedEnvContext, truncate_prefix_chars,
 };
 
 const PS_BINARY: &str = "/bin/ps";
@@ -40,16 +45,23 @@ const MACOS_SYSCTL_BINARY: &str = "/usr/sbin/sysctl";
 const LINUX_BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 pub(crate) const IMMEDIATE_EXIT_START_TIME: &str = "exited-immediately";
 const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const LEADER_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const AGY_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(800);
+pub(crate) const LEADER_POLL_INITIAL_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const LEADER_POLL_MAX_INTERVAL: Duration = Duration::from_millis(2_000);
+const LEADER_EOF_POLL_INITIAL_INTERVAL: Duration = Duration::from_millis(50);
+const LEADER_EOF_POLL_MAX_INTERVAL: Duration = Duration::from_millis(500);
+const PROBE_LEADER_POLL_INITIAL_INTERVAL: Duration = Duration::from_millis(200);
+const PROBE_LEADER_POLL_MAX_INTERVAL: Duration = Duration::from_millis(1_000);
+pub(crate) const AGY_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(800);
 const UNCONFIRMED_SPAWN_TERM_GRACE: Duration = Duration::from_millis(50);
 const POST_SIGKILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
-const DEFAULT_TERMINATION_GRACE_MS: u64 = 500;
-const DEFAULT_AGY_IDLE_AFTER_RESPONSE_MS: u64 = 10_000;
-const DEFAULT_AGY_IDLE_STALL_MS: u64 = 900_000;
+pub(crate) const DEFAULT_TERMINATION_GRACE_MS: u64 = 500;
+pub(crate) const DEFAULT_AGY_IDLE_AFTER_RESPONSE_MS: u64 = 10_000;
+pub(crate) const DEFAULT_AGY_IDLE_STALL_MS: u64 = 900_000;
 const AGY_BACKGROUND_IDLE_MARKER: &str = "root agent idle; waiting ";
-const READ_CHUNK_BYTES: usize = 8 * 1024;
-const MAX_LINE_BUFFER_BYTES: usize = 256 * 1024;
+pub(crate) const READ_CHUNK_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_LINE_BUFFER_BYTES: usize = 256 * 1024;
+
+static CACHED_BOOT_ID: OnceLock<String> = OnceLock::new();
 
 /// Typed OS-level process supervision errors.
 #[derive(Debug, Error)]
@@ -115,6 +127,17 @@ pub enum TerminationDisposition {
     TerminatedAfterKill,
 }
 
+/// Outcome of a boot-time orphan process-group reclamation attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrphanSweepDisposition {
+    /// Ownership invariants (`boot_id`, `pid == pgid`, `start_time`) did not match.
+    SkippedNotOwned,
+    /// Leader process is no longer present; skipped fail-closed without signalling `-pgid`.
+    SkippedAlreadyAbsent,
+    /// Verified orphan group was signalled and drained cleanly.
+    Swept(TerminationDisposition),
+}
+
 /// Live handle pinning an isolated OS leader `Child` until group cleanup completes.
 #[derive(Debug)]
 pub struct SpawnedProcessHandle {
@@ -143,7 +166,7 @@ impl SpawnedProcessHandle {
     ///
     /// # Errors
     /// Returns [`ProcessError::Io`] if `Child::wait` fails.
-    pub(crate) fn reap(&mut self) -> Result<Option<ExitStatus>, ProcessError> {
+    pub fn reap(&mut self) -> Result<Option<ExitStatus>, ProcessError> {
         if !self.group_drained {
             return Err(ProcessError::GroupNotDrained {
                 pgid: self.ownership.pgid,
@@ -244,12 +267,22 @@ struct ProcessGroupSnapshot {
     zombie_pids: Vec<u32>,
 }
 
-/// Observe the current OS kernel boot identifier (`sysctl kern.bootsessionuuid`
-/// on macOS; `/proc/sys/kernel/random/boot_id` on Linux).
+/// Observe the immutable OS kernel boot identifier (`sysctl kern.bootsessionuuid`
+/// on macOS; `/proc/sys/kernel/random/boot_id` on Linux), caching the first
+/// successful probe process-wide via [`OnceLock`] so repeated supervision checks
+/// never fork `/usr/sbin/sysctl`.
 ///
 /// # Errors
 /// Returns [`ProcessError::BootIdUnavailable`] if the OS probe fails or is empty.
 pub fn current_system_boot_id() -> Result<String, ProcessError> {
+    if let Some(cached) = CACHED_BOOT_ID.get() {
+        return Ok(cached.clone());
+    }
+    let observed = probe_system_boot_id()?;
+    Ok(CACHED_BOOT_ID.get_or_init(|| observed).clone())
+}
+
+fn probe_system_boot_id() -> Result<String, ProcessError> {
     if cfg!(target_os = "macos") {
         if let Ok(uuid) = run_sysctl("kern.bootsessionuuid") {
             return Ok(uuid);
@@ -331,8 +364,11 @@ pub fn spawn_group_isolated(
 
 /// Spawn an executable in an isolated process group (`pgid == pid`) with
 /// explicit `stdin`, `stdout`, and `stderr` descriptors.
+///
+/// # Errors
+/// Returns [`ProcessError`] if spawning fails, `pgid != pid`, or `/bin/ps` fails.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_group_isolated_with_stdio(
+pub fn spawn_group_isolated_with_stdio(
     executable: &Path,
     args: &[OsString],
     cwd: &Path,
@@ -489,6 +525,67 @@ fn verify_owned_process_group(handle: &SpawnedProcessHandle) -> Result<(), Proce
     Ok(())
 }
 
+/// Observe the current OS ownership identity `(pid, pgid, boot_id, start_time)`
+/// of an existing process, returning `Ok(None)` if the process does not exist.
+///
+/// # Errors
+/// Returns [`ProcessError`] if boot ID or process-table inspection fails.
+pub fn inspect_process_ownership(
+    pid: u32,
+) -> Result<Option<ProcessOwnershipIdentity>, ProcessError> {
+    if pid == 0 {
+        return Ok(None);
+    }
+    let boot_id = current_system_boot_id()?;
+    let Some(observed) = inspect_process_leader(pid)? else {
+        return Ok(None);
+    };
+    Ok(Some(ProcessOwnershipIdentity {
+        pid: observed.pid,
+        pgid: observed.pgid,
+        boot_id,
+        start_time: observed.start_time,
+    }))
+}
+
+/// Safely sweep an orphaned `-pgid` recorded by a crashed Runner instance.
+///
+/// Fails closed (never signalling `-pgid`) unless the current host `boot_id`
+/// matches AND the live OS leader `(pid, pgid, start_time)` positively matches
+/// the persisted ledger entry.
+///
+/// # Errors
+/// Returns [`ProcessError`] if process-table inspection or group termination fails.
+pub fn sweep_orphaned_process_group(
+    ownership: &ProcessOwnershipIdentity,
+    grace_period: Duration,
+) -> Result<OrphanSweepDisposition, ProcessError> {
+    if ownership.pid == 0
+        || ownership.pgid == 0
+        || ownership.pid != ownership.pgid
+        || ownership.pid == std::process::id()
+        || ownership.start_time.trim().is_empty()
+        || ownership.start_time == IMMEDIATE_EXIT_START_TIME
+    {
+        return Ok(OrphanSweepDisposition::SkippedNotOwned);
+    }
+    let current_boot = current_system_boot_id()?;
+    if ownership.boot_id != current_boot {
+        return Ok(OrphanSweepDisposition::SkippedNotOwned);
+    }
+    let Some(observed) = inspect_process_leader(ownership.pid)? else {
+        return Ok(OrphanSweepDisposition::SkippedAlreadyAbsent);
+    };
+    if observed.pid != ownership.pid
+        || observed.pgid != ownership.pgid
+        || observed.start_time != ownership.start_time
+    {
+        return Ok(OrphanSweepDisposition::SkippedNotOwned);
+    }
+    let disposition = signal_and_drain_process_group(ownership.pgid, grace_period)?;
+    Ok(OrphanSweepDisposition::Swept(disposition))
+}
+
 /// Run a bounded one-shot probe command in an isolated process group, killing
 /// `-pgid` immediately if `timeout` expires.
 ///
@@ -596,25 +693,36 @@ async fn read_probe_pipes(
     let mut err_chunk = vec![0_u8; 4096];
     let mut out_eof = false;
     let mut err_eof = false;
-    let mut leader_poll = tokio::time::interval(Duration::from_millis(50));
-    leader_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    leader_poll.reset();
+    let mut poll_backoff = PROBE_LEADER_POLL_INITIAL_INTERVAL;
+    let mut leader_poll = Box::pin(tokio::time::sleep(poll_backoff));
 
     while !out_eof || !err_eof {
         tokio::select! {
             res = stdout_rx.read(&mut out_chunk), if !out_eof => {
                 match res {
                     Ok(0) | Err(_) => out_eof = true,
-                    Ok(n) => append_bounded_bytes(&mut out_buf, &out_chunk[..n], max_output_bytes),
+                    Ok(n) => {
+                        append_bounded_bytes(&mut out_buf, &out_chunk[..n], max_output_bytes);
+                        poll_backoff = PROBE_LEADER_POLL_INITIAL_INTERVAL;
+                        leader_poll
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + poll_backoff);
+                    }
                 }
             }
             res = stderr_rx.read(&mut err_chunk), if !err_eof => {
                 match res {
                     Ok(0) | Err(_) => err_eof = true,
-                    Ok(n) => append_bounded_bytes(&mut err_buf, &err_chunk[..n], max_output_bytes),
+                    Ok(n) => {
+                        append_bounded_bytes(&mut err_buf, &err_chunk[..n], max_output_bytes);
+                        poll_backoff = PROBE_LEADER_POLL_INITIAL_INTERVAL;
+                        leader_poll
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + poll_backoff);
+                    }
                 }
             }
-            _ = leader_poll.tick() => {
+            () = &mut leader_poll => {
                 // Only break early if the leader exited AND descendants might hold pipes open.
                 let exited_with_descendants = tokio::task::spawn_blocking(move || {
                     matches!(inspect_process_leader(leader_pid), Ok(Some(obs)) if obs.is_zombie)
@@ -625,6 +733,10 @@ async fn read_probe_pipes(
                 if exited_with_descendants {
                     break;
                 }
+                poll_backoff = (poll_backoff.saturating_mul(2)).min(PROBE_LEADER_POLL_MAX_INTERVAL);
+                leader_poll
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + poll_backoff);
             }
         }
     }
@@ -632,6 +744,11 @@ async fn read_probe_pipes(
 }
 
 fn inspect_process_leader(pid: u32) -> Result<Option<ObservedProcessLeader>, ProcessError> {
+    #[cfg(target_os = "linux")]
+    if let Some(linux_obs) = inspect_linux_proc_leader(pid) {
+        return Ok(linux_obs);
+    }
+
     let pid_arg = pid.to_string();
     let output = Command::new(PS_BINARY)
         .args(["-o", "pid=,pgid=,state=,lstart=", "-p", &pid_arg])
@@ -654,6 +771,31 @@ fn inspect_process_leader(pid: u32) -> Result<Option<ObservedProcessLeader>, Pro
         )));
     }
     parse_ps_leader_row(&stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_linux_proc_leader(pid: u32) -> Option<Option<ObservedProcessLeader>> {
+    let path = format!("/proc/{pid}/stat");
+    let raw = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    let close_paren = raw.rfind(')')?;
+    let after_comm = raw.get(close_paren + 2..)?;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    let state = *fields.first()?;
+    let pgid = fields.get(2)?.parse::<u32>().ok()?;
+    let start_ticks = *fields.get(19)?;
+    if start_ticks.is_empty() || !start_ticks.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(Some(ObservedProcessLeader {
+        pid,
+        pgid,
+        is_zombie: state.starts_with('Z') || state.starts_with('z'),
+        start_time: format!("proc-ticks:{start_ticks}"),
+    }))
 }
 
 fn parse_ps_leader_row(stdout: &str) -> Result<Option<ObservedProcessLeader>, ProcessError> {
@@ -834,28 +976,61 @@ pub enum StreamOutboundEvent {
 }
 
 /// Runtime options passed to [`supervise_cli_run`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CliRunSupervisionOptions {
     pub configured_codex: Option<String>,
     pub configured_agy: Option<String>,
     pub configured_claude: Option<String>,
     pub configured_excluded_build_root: Option<PathBuf>,
+    pub catalog_policy: Option<ModelCatalogPolicy>,
+    pub mounted_mcp_servers: Vec<MountedMcpServer>,
+    pub mcp_bridge_token: Option<String>,
     pub home_override: Option<PathBuf>,
     pub runner_instance_id: Option<String>,
     pub termination_grace_ms: Option<u64>,
     pub agy_idle_after_response_ms: Option<u64>,
     pub agy_idle_stall_ms: Option<u64>,
+    pub process_spawned_tx: Option<mpsc::Sender<ProcessOwnershipIdentity>>,
+}
+
+impl std::fmt::Debug for CliRunSupervisionOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CliRunSupervisionOptions")
+            .field("configured_codex", &self.configured_codex)
+            .field("configured_agy", &self.configured_agy)
+            .field("configured_claude", &self.configured_claude)
+            .field(
+                "configured_excluded_build_root",
+                &self.configured_excluded_build_root,
+            )
+            .field("catalog_policy", &self.catalog_policy)
+            .field("mounted_mcp_servers", &self.mounted_mcp_servers)
+            .field(
+                "mcp_bridge_token",
+                &self.mcp_bridge_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("home_override", &self.home_override)
+            .field("runner_instance_id", &self.runner_instance_id)
+            .field("termination_grace_ms", &self.termination_grace_ms)
+            .field(
+                "agy_idle_after_response_ms",
+                &self.agy_idle_after_response_ms,
+            )
+            .field("agy_idle_stall_ms", &self.agy_idle_stall_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ChildTimingConfig {
-    termination_grace: Duration,
-    idle_after_response: Duration,
-    idle_stall: Duration,
+pub(crate) struct ChildTimingConfig {
+    pub(crate) termination_grace: Duration,
+    pub(crate) idle_after_response: Duration,
+    pub(crate) idle_stall: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TerminationReason {
+pub(crate) enum TerminationReason {
     Cancelled,
     TimedOut,
     AgyBackgroundIdleStall { idle_ms: u64 },
@@ -865,11 +1040,106 @@ enum TerminationReason {
 struct PreparedLaunchPlan {
     effective_cwd: PathBuf,
     temp_cwd_guard: Option<TempIsolatedCwd>,
+    temp_schema_guard: Option<TempOutputSchemaFile>,
+    temp_mcp_config_guard: Option<TempMcpConfigFile>,
     binary_path: PathBuf,
     child_env: BTreeMap<String, OsString>,
     agy_home_dir: Option<PathBuf>,
     argv: Vec<OsString>,
     stdin_payload: Option<Vec<u8>>,
+}
+
+pub(crate) async fn materialize_temp_mcp_config(
+    request: &CliRunRequest,
+    options: &CliRunSupervisionOptions,
+    workspace_bound: bool,
+    validated_image_paths: &[PathBuf],
+) -> Result<Option<TempMcpConfigFile>, (ExecutionStatus, CliErrorCode, String)> {
+    if options.mounted_mcp_servers.is_empty() {
+        return Ok(None);
+    }
+    let (file_name, payload) = match request.provider {
+        CliProvider::Codex => return Ok(None),
+        CliProvider::Claude => (
+            "mcp-config.json",
+            build_claude_mcp_config_json(
+                &options.mounted_mcp_servers,
+                options.mcp_bridge_token.as_deref(),
+            ),
+        ),
+        CliProvider::Agy => (
+            "agy-settings.json",
+            build_agy_settings_json(
+                request.approval_mode,
+                request.enable_web_search,
+                workspace_bound,
+                validated_image_paths,
+                &options.mounted_mcp_servers,
+                options.mcp_bridge_token.as_deref(),
+            ),
+        ),
+    };
+    tokio::task::spawn_blocking(move || TempMcpConfigFile::write_json(file_name, &payload))
+        .await
+        .map_err(|err| {
+            (
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                format!("temporary MCP config join failure: {err}"),
+            )
+        })?
+        .map(Some)
+        .map_err(|err| {
+            (
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                format!("failed to create temporary MCP config file: {err}"),
+            )
+        })
+}
+
+pub(crate) fn inject_mcp_bridge_env_if_needed(
+    child_env: &mut BTreeMap<String, OsString>,
+    provider: CliProvider,
+    options: &CliRunSupervisionOptions,
+) {
+    if provider == CliProvider::Codex
+        && options
+            .mounted_mcp_servers
+            .iter()
+            .any(|srv| srv.uses_bridge_auth)
+        && let Some(token) = options.mcp_bridge_token.as_deref()
+    {
+        child_env.insert(MCP_BRIDGE_TOKEN_ENV.to_owned(), OsString::from(token));
+    }
+}
+
+async fn materialize_temp_output_schema(
+    request: &CliRunRequest,
+) -> Result<Option<TempOutputSchemaFile>, (ExecutionStatus, CliErrorCode, String)> {
+    if request.provider != CliProvider::Codex {
+        return Ok(None);
+    }
+    let Some(schema) = request.output_json_schema.clone() else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || TempOutputSchemaFile::write_schema(&schema))
+        .await
+        .map_err(|err| {
+            (
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                format!("temporary output schema join failure: {err}"),
+            )
+        })?
+        .map(Some)
+        .map_err(|err| {
+            (
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                format!("failed to create temporary output schema file: {err}"),
+            )
+        })
 }
 
 async fn prepare_launch_plan(
@@ -908,15 +1178,46 @@ async fn prepare_launch_plan(
 
     let bound_workspace =
         workspace_bound.then_some((effective_cwd.as_path(), effective_cwd.as_path()));
-    let child_env = build_scrubbed_env_from_with_excluded(
+    let mut child_env = build_scrubbed_env_from_with_excluded(
         std::env::vars_os(),
         validated_env_ctx,
         bound_workspace,
         options.home_override.as_deref(),
         excluded_root,
     );
+    inject_mcp_bridge_env_if_needed(&mut child_env, request.provider, options);
     let agy_home_dir = child_env.get("HOME").map(PathBuf::from);
-    let launch_cmd = build_cli_launch_command(
+    let temp_schema_guard = match materialize_temp_output_schema(request).await {
+        Ok(guard) => guard,
+        Err(err) => {
+            drop(temp_cwd_guard);
+            return Err(err);
+        }
+    };
+    let temp_mcp_config_guard = match materialize_temp_mcp_config(
+        request,
+        options,
+        workspace_bound,
+        &validated_image_paths,
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            drop(temp_schema_guard);
+            drop(temp_cwd_guard);
+            return Err(err);
+        }
+    };
+    let launch_options = CliLaunchOptions {
+        catalog_policy: options.catalog_policy.as_ref(),
+        output_schema_file: temp_schema_guard.as_ref().map(TempOutputSchemaFile::path),
+        output_json_schema: request.output_json_schema.as_ref(),
+        resume_provider_session_id: request.resume_provider_session_id.as_deref(),
+        mounted_mcp_servers: &options.mounted_mcp_servers,
+        mcp_config_file: temp_mcp_config_guard.as_ref().map(TempMcpConfigFile::path),
+    };
+    let launch_cmd = build_cli_launch_command_with_options(
         request.provider,
         &request.model_id,
         &request.effect,
@@ -926,11 +1227,14 @@ async fn prepare_launch_plan(
         request.timeout_ms,
         &validated_image_paths,
         excluded_root,
+        &launch_options,
         &request.prompt,
     );
     Ok(PreparedLaunchPlan {
         effective_cwd,
         temp_cwd_guard,
+        temp_schema_guard,
+        temp_mcp_config_guard,
         binary_path,
         child_env,
         agy_home_dir,
@@ -980,6 +1284,8 @@ pub async fn supervise_cli_run(
         };
 
     if cancel_token.is_cancelled() {
+        drop(plan.temp_mcp_config_guard);
+        drop(plan.temp_schema_guard);
         drop(plan.temp_cwd_guard);
         return build_error_response(
             &request,
@@ -1021,15 +1327,18 @@ pub async fn supervise_cli_run(
         &cancel_token,
         live_tx.as_ref(),
         options.runner_instance_id.clone(),
+        options.process_spawned_tx.as_ref(),
         started_at,
     ))
     .await;
 
+    drop(plan.temp_mcp_config_guard);
+    drop(plan.temp_schema_guard);
     drop(plan.temp_cwd_guard);
     response
 }
 
-fn resolve_effective_cwd(
+pub(crate) fn resolve_effective_cwd(
     workspace_path: Option<&str>,
     configured_excluded_root: Option<&Path>,
 ) -> Result<(PathBuf, Option<TempIsolatedCwd>), (CliErrorCode, String)> {
@@ -1048,7 +1357,7 @@ fn resolve_effective_cwd(
     }
 }
 
-async fn resolve_binary_for_run(
+pub(crate) async fn resolve_binary_for_run(
     provider: CliProvider,
     binary_override: Option<&str>,
     configured_path: Option<&str>,
@@ -1162,6 +1471,7 @@ async fn run_spawned_child(
     cancel_token: &CancellationToken,
     live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
     runner_instance_id: Option<String>,
+    process_spawned_tx: Option<&mpsc::Sender<ProcessOwnershipIdentity>>,
     started_at: Instant,
 ) -> CliRunResponse {
     let Ok((stdout_tx, mut stdout_rx)) = pipe::pipe() else {
@@ -1305,6 +1615,12 @@ async fn run_spawned_child(
     let group_id = handle.ownership().pgid;
     let start_time = handle.ownership().start_time.clone();
 
+    if start_time != IMMEDIATE_EXIT_START_TIME
+        && let Some(tx) = process_spawned_tx
+    {
+        let _ = tx.send(handle.ownership().clone()).await;
+    }
+
     let stdin_writer_guard = StdinWriterGuard::spawn(pending_stdin);
 
     if let (Some(tx), Some(runner_instance_id)) = (live_tx, runner_instance_id.as_ref()) {
@@ -1322,15 +1638,13 @@ async fn run_spawned_child(
     let mut stdout_buf = Vec::with_capacity(64 * 1024);
     let mut stderr_buf = Vec::new();
     let mut pending_line = Vec::new();
-    let mut stderr_pending_line = Vec::new();
     let mut stdout_eof = false;
     let mut stderr_eof = false;
     let mut stdout_truncated = false;
     let mut stderr_truncated = false;
     let leader_exited = !handle.has_pinned_child();
     let mut termination_reason: Option<TerminationReason> = None;
-    let mut agy_background_idle_since: Option<tokio::time::Instant> = None;
-    let mut agy_background_idle_reply_ready = false;
+    let mut agy_watchdog = AgyIdleWatchdog::new(request.provider);
 
     let mut projector = LiveCliStreamProjector::new(request.provider, agy_home_dir.clone());
     let mut live_seq: u64 = 0;
@@ -1339,9 +1653,9 @@ async fn run_spawned_child(
         .timeout_ms
         .map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
     let mut timeout_sleep = timeout_sleep;
-    let mut leader_poll = tokio::time::interval(LEADER_POLL_INTERVAL);
-    leader_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    leader_poll.reset();
+    let mut leader_poll_backoff = LEADER_POLL_INITIAL_INTERVAL;
+    let mut leader_poll_sleep = Box::pin(tokio::time::sleep(leader_poll_backoff));
+    let mut eof_initial_check_done = false;
     let mut agy_poll = tokio::time::interval(AGY_TRANSCRIPT_POLL_INTERVAL);
     agy_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Burn the initial immediate tick so the first transcript check fires after 800ms.
@@ -1359,19 +1673,19 @@ async fn run_spawned_child(
             if leader_exited {
                 break;
             }
-            if check_leader_exited_blocking(&mut handle).await {
-                break;
+            if !eof_initial_check_done {
+                eof_initial_check_done = true;
+                if check_leader_exited_blocking(&mut handle).await {
+                    break;
+                }
+                leader_poll_backoff = LEADER_EOF_POLL_INITIAL_INTERVAL;
+                leader_poll_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + leader_poll_backoff);
             }
         }
 
-        let agy_idle_deadline = agy_background_idle_since.map(|since| {
-            let budget = if agy_background_idle_reply_ready {
-                timing.idle_after_response
-            } else {
-                timing.idle_stall
-            };
-            since + budget
-        });
+        let agy_idle_deadline = agy_watchdog.next_deadline(timing);
 
         tokio::select! {
             biased;
@@ -1396,10 +1710,12 @@ async fn run_spawned_child(
                     std::future::pending::<()>().await;
                 }
             }, if agy_idle_deadline.is_some() => {
-                let idle_ms = agy_background_idle_since
-                    .map_or(0, |since| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
-                termination_reason = Some(TerminationReason::AgyBackgroundIdleStall { idle_ms });
-                break;
+                if let Some(idle_ms) =
+                    agy_watchdog.on_idle_deadline(&mut projector, &mut live_seq, live_tx)
+                {
+                    termination_reason = Some(TerminationReason::AgyBackgroundIdleStall { idle_ms });
+                    break;
+                }
             }
             res = stdout_rx.read(&mut out_chunk), if !stdout_eof => {
                 match res {
@@ -1424,12 +1740,11 @@ async fn run_spawned_child(
                             &mut live_seq,
                             live_tx,
                         );
-                        if request.provider == CliProvider::Agy
-                            && accepted.iter().any(|b| !b.is_ascii_whitespace())
-                        {
-                            agy_background_idle_since = None;
-                            agy_background_idle_reply_ready = false;
-                        }
+                        leader_poll_backoff = LEADER_POLL_INITIAL_INTERVAL;
+                        leader_poll_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + leader_poll_backoff);
+                        agy_watchdog.on_stdout_bytes(accepted);
                         if n > remaining {
                             stdout_truncated = true;
                             termination_reason = Some(TerminationReason::OutputLimit);
@@ -1449,13 +1764,11 @@ async fn run_spawned_child(
                         let remaining = MAX_CLI_STDERR_BYTES.saturating_sub(stderr_buf.len());
                         let accepted = &slice[..n.min(remaining)];
                         stderr_buf.extend_from_slice(accepted);
-                        if request.provider == CliProvider::Agy
-                            && scan_stderr_for_agy_idle(accepted, &mut stderr_pending_line)
-                            && agy_background_idle_since.is_none()
-                        {
-                            agy_background_idle_since = Some(tokio::time::Instant::now());
-                            agy_background_idle_reply_ready = projector.check_agy_reply_ready();
-                        }
+                        leader_poll_backoff = LEADER_POLL_INITIAL_INTERVAL;
+                        leader_poll_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + leader_poll_backoff);
+                        agy_watchdog.on_stderr_bytes(accepted, &mut projector, &mut agy_poll);
                         if n > remaining {
                             stderr_truncated = true;
                             termination_reason = Some(TerminationReason::OutputLimit);
@@ -1465,28 +1778,21 @@ async fn run_spawned_child(
                 }
             }
             _ = agy_poll.tick(), if request.provider == CliProvider::Agy => {
-                let (maybe_evt, transcript_advanced) =
-                    projector.poll_transcript_with_progress(live_seq + 1);
-                if let Some(evt) = maybe_evt {
-                    live_seq += 1;
-                    if let Some(tx) = live_tx {
-                        let _ = tx.try_send(StreamOutboundEvent::Live(evt));
-                    }
-                    agy_background_idle_since = None;
-                    agy_background_idle_reply_ready = false;
-                } else if transcript_advanced && agy_background_idle_since.is_some() {
-                    if projector.check_agy_reply_ready() {
-                        agy_background_idle_reply_ready = true;
-                    } else {
-                        agy_background_idle_since = Some(tokio::time::Instant::now());
-                        agy_background_idle_reply_ready = false;
-                    }
-                }
+                agy_watchdog.on_poll_tick(&mut projector, &mut live_seq, live_tx);
             }
-            _ = leader_poll.tick(), if !leader_exited => {
+            () = &mut leader_poll_sleep, if !leader_exited => {
                 if check_leader_exited_blocking(&mut handle).await {
                     break;
                 }
+                let max_backoff = if stdout_eof && stderr_eof {
+                    LEADER_EOF_POLL_MAX_INTERVAL
+                } else {
+                    LEADER_POLL_MAX_INTERVAL
+                };
+                leader_poll_backoff = leader_poll_backoff.saturating_mul(2).min(max_backoff);
+                leader_poll_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + leader_poll_backoff);
             }
         }
     }
@@ -1601,12 +1907,7 @@ async fn run_spawned_child(
     let exit_code = reap_status.map(exit_code_from_status);
     let latency_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let stderr_str = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
-    let bounded_stderr = if stderr_str.is_empty() {
-        None
-    } else {
-        Some(truncate_prefix_chars(&stderr_str, MAX_DIAGNOSTIC_CHARS))
-    };
+    let bounded_stderr = build_bounded_stderr_diagnostic(&stderr_buf);
 
     let proc_meta = ChildProcessMeta {
         workspace_bound,
@@ -1679,10 +1980,14 @@ async fn run_spawned_child(
             &proc_meta,
             ExecutionStatus::Failed,
             Some(code),
+            None,
             diagnostic,
             None,
             projector.current_reasoning_summary(),
+            None,
             Vec::new(),
+            None,
+            false,
         );
     }
 
@@ -1699,10 +2004,14 @@ async fn run_spawned_child(
             &overflow_meta,
             ExecutionStatus::Failed,
             Some(CliErrorCode::CliOutputLimit),
+            None,
             Some("CLI assistant reply exceeded character limit".to_owned()),
             None,
             projector.current_reasoning_summary(),
+            None,
             Vec::new(),
+            None,
+            false,
         );
     };
 
@@ -1725,17 +2034,25 @@ async fn run_spawned_child(
         {
             return recovered;
         }
-        let (execution_status, error_code) = classify_cli_failure(raw_diagnostic.as_deref());
+        let (execution_status, error_code, rate_limit) = resolve_cli_failure(
+            raw_diagnostic.as_deref(),
+            parsed.rate_limit_kind,
+            parsed.rate_limit,
+        );
         return build_child_response(
             request,
             &proc_meta,
             execution_status,
             Some(error_code),
+            rate_limit,
             raw_diagnostic
                 .or_else(|| exit_code.map(|code| format!("CLI exited with non-zero code {code}"))),
             None,
             reasoning_summary,
+            parsed.usage_receipt,
             parsed.events,
+            parsed.provider_session_id,
+            false,
         );
     }
 
@@ -1745,10 +2062,14 @@ async fn run_spawned_child(
             &proc_meta,
             ExecutionStatus::Failed,
             Some(CliErrorCode::CliOutputMissing),
+            None,
             raw_diagnostic.or_else(|| Some("CLI exited without an assistant reply".to_owned())),
             None,
             reasoning_summary,
+            parsed.usage_receipt,
             parsed.events,
+            parsed.provider_session_id,
+            false,
         );
     }
 
@@ -1757,36 +2078,44 @@ async fn run_spawned_child(
         &proc_meta,
         ExecutionStatus::Completed,
         None,
+        None,
         parsed.diagnostic,
         parsed.reply,
         reasoning_summary,
+        parsed.usage_receipt,
         parsed.events,
+        parsed.provider_session_id,
+        false,
     )
 }
 
-struct ChildProcessMeta {
-    workspace_bound: bool,
-    exit_code: Option<i32>,
-    pid: u32,
-    pgid: u32,
-    boot_id: String,
-    start_time: String,
-    reclamation: ProcessReclamationOutcome,
-    stdout_truncated: bool,
-    stderr_truncated: bool,
-    latency_ms: u64,
+pub(crate) struct ChildProcessMeta {
+    pub(crate) workspace_bound: bool,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) pid: u32,
+    pub(crate) pgid: u32,
+    pub(crate) boot_id: String,
+    pub(crate) start_time: String,
+    pub(crate) reclamation: ProcessReclamationOutcome,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
+    pub(crate) latency_ms: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_child_response(
+pub(crate) fn build_child_response(
     request: &CliRunRequest,
     meta: &ChildProcessMeta,
     execution_status: ExecutionStatus,
     error_code: Option<CliErrorCode>,
+    rate_limit: Option<CliRateLimitDetail>,
     diagnostic: Option<String>,
     reply: Option<String>,
     reasoning_summary: Option<String>,
+    usage_receipt: Option<CliExecutionUsageReceipt>,
     events: Vec<crate::types::CliEventMetadata>,
+    provider_session_id: Option<String>,
+    warm_hit: bool,
 ) -> CliRunResponse {
     CliRunResponse {
         run_id: request.run_id.clone(),
@@ -1797,10 +2126,12 @@ fn build_child_response(
         execution_status,
         process_reclamation: meta.reclamation,
         error_code,
+        rate_limit,
         diagnostic: diagnostic.map(|d| truncate_prefix_chars(&d, MAX_DIAGNOSTIC_CHARS)),
         exit_code: meta.exit_code,
         reply,
         reasoning_summary,
+        usage_receipt,
         events,
         pid: (meta.start_time != IMMEDIATE_EXIT_START_TIME).then_some(meta.pid),
         pgid: (meta.start_time != IMMEDIATE_EXIT_START_TIME).then_some(meta.pgid),
@@ -1810,10 +2141,12 @@ fn build_child_response(
         stdout_truncated: meta.stdout_truncated,
         stderr_truncated: meta.stderr_truncated,
         latency_ms: meta.latency_ms,
+        provider_session_id,
+        warm_hit,
     }
 }
 
-fn try_recover_agy_completed_response(
+pub(crate) fn try_recover_agy_completed_response(
     request: &CliRunRequest,
     stdout_buf: &[u8],
     agy_home_dir: Option<&Path>,
@@ -1843,10 +2176,14 @@ fn try_recover_agy_completed_response(
             &overflow_meta,
             ExecutionStatus::Failed,
             Some(CliErrorCode::CliOutputLimit),
+            None,
             Some("CLI assistant reply exceeded character limit".to_owned()),
             None,
             projector_reasoning,
+            None,
             Vec::new(),
+            None,
+            false,
         ));
     };
     let only_timeout_err =
@@ -1860,14 +2197,136 @@ fn try_recover_agy_completed_response(
         meta,
         ExecutionStatus::Completed,
         None,
+        None,
         Some(diagnostic_note),
         Some(reply),
         parsed.reasoning_summary.or(projector_reasoning),
+        parsed.usage_receipt,
         parsed.events,
+        parsed.provider_session_id,
+        false,
     ))
 }
 
-fn format_agy_idle_stall_diagnostic(idle_ms: u64, stderr_diag: Option<&str>) -> String {
+pub(crate) fn build_bounded_stderr_diagnostic(stderr_buf: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr_buf).trim().to_owned();
+    (!text.is_empty()).then(|| truncate_prefix_chars(&text, MAX_DIAGNOSTIC_CHARS))
+}
+
+/// Shared AGY background-idle watchdog monitoring stderr idle markers,
+/// stdout activity resets, and `transcript.jsonl` / task-log progress.
+pub(crate) struct AgyIdleWatchdog {
+    provider: CliProvider,
+    stderr_pending_line: Vec<u8>,
+    idle_since: Option<tokio::time::Instant>,
+    reply_ready: bool,
+}
+
+impl AgyIdleWatchdog {
+    pub(crate) const fn new(provider: CliProvider) -> Self {
+        Self {
+            provider,
+            stderr_pending_line: Vec::new(),
+            idle_since: None,
+            reply_ready: false,
+        }
+    }
+
+    pub(crate) fn next_deadline(&self, timing: ChildTimingConfig) -> Option<tokio::time::Instant> {
+        self.idle_since.map(|since| {
+            let budget = if self.reply_ready {
+                timing.idle_after_response
+            } else {
+                timing.idle_stall
+            };
+            since + budget
+        })
+    }
+
+    pub(crate) fn on_stdout_bytes(&mut self, bytes: &[u8]) {
+        if self.provider == CliProvider::Agy && bytes.iter().any(|b| !b.is_ascii_whitespace()) {
+            self.idle_since = None;
+            self.reply_ready = false;
+        }
+    }
+
+    pub(crate) fn on_stderr_bytes(
+        &mut self,
+        accepted: &[u8],
+        projector: &mut LiveCliStreamProjector,
+        agy_poll: &mut tokio::time::Interval,
+    ) {
+        if self.provider == CliProvider::Agy
+            && scan_stderr_for_agy_idle(accepted, &mut self.stderr_pending_line)
+            && self.idle_since.is_none()
+        {
+            self.idle_since = Some(tokio::time::Instant::now());
+            self.reply_ready = projector.check_agy_reply_ready();
+            agy_poll.reset();
+        }
+    }
+
+    pub(crate) fn on_poll_tick(
+        &mut self,
+        projector: &mut LiveCliStreamProjector,
+        live_seq: &mut u64,
+        live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
+    ) {
+        let _ = self.poll_inner(projector, live_seq, live_tx, false);
+    }
+
+    pub(crate) fn on_idle_deadline(
+        &mut self,
+        projector: &mut LiveCliStreamProjector,
+        live_seq: &mut u64,
+        live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
+    ) -> Option<u64> {
+        self.poll_inner(projector, live_seq, live_tx, true)
+    }
+
+    fn poll_inner(
+        &mut self,
+        projector: &mut LiveCliStreamProjector,
+        live_seq: &mut u64,
+        live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
+        on_deadline: bool,
+    ) -> Option<u64> {
+        let (maybe_evt, transcript_advanced) =
+            projector.poll_transcript_with_progress(*live_seq + 1);
+        if let Some(evt) = maybe_evt {
+            *live_seq += 1;
+            if let Some(tx) = live_tx {
+                let _ = tx.try_send(StreamOutboundEvent::Live(evt));
+            }
+            self.idle_since = None;
+            self.reply_ready = false;
+            return None;
+        }
+        let should_refresh = if on_deadline {
+            transcript_advanced && !self.reply_ready
+        } else {
+            transcript_advanced && self.idle_since.is_some()
+        };
+        if should_refresh {
+            if projector.check_agy_reply_ready() {
+                self.reply_ready = true;
+            } else {
+                self.idle_since = Some(tokio::time::Instant::now());
+                self.reply_ready = false;
+            }
+            return None;
+        }
+        if on_deadline {
+            Some(self.idle_since.map_or(0, |since| {
+                u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+            }))
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn format_agy_idle_stall_diagnostic(idle_ms: u64, stderr_diag: Option<&str>) -> String {
     match stderr_diag.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => format!(
             "agy halted on stalled background task(s) with no response after {idle_ms}ms ({raw})"
@@ -1878,7 +2337,7 @@ fn format_agy_idle_stall_diagnostic(idle_ms: u64, stderr_diag: Option<&str>) -> 
     }
 }
 
-fn scan_stderr_for_agy_idle(mut bytes: &[u8], pending_line: &mut Vec<u8>) -> bool {
+pub(crate) fn scan_stderr_for_agy_idle(mut bytes: &[u8], pending_line: &mut Vec<u8>) -> bool {
     let mut detected = false;
     while !bytes.is_empty() {
         if let Some(newline_pos) = bytes.iter().position(|b| *b == b'\n') {
@@ -1912,7 +2371,7 @@ fn contains_agy_background_idle_marker(line_bytes: &[u8]) -> bool {
         .contains(AGY_BACKGROUND_IDLE_MARKER)
 }
 
-async fn check_leader_exited_blocking(handle: &mut SpawnedProcessHandle) -> bool {
+pub(crate) async fn check_leader_exited_blocking(handle: &mut SpawnedProcessHandle) -> bool {
     if !handle.has_pinned_child() {
         return true;
     }
@@ -1993,7 +2452,7 @@ fn flush_pending_line(
     pending_line.clear();
 }
 
-fn build_error_response(
+pub(crate) fn build_error_response(
     request: &CliRunRequest,
     workspace_bound: bool,
     execution_status: ExecutionStatus,
@@ -2010,10 +2469,12 @@ fn build_error_response(
         execution_status,
         process_reclamation: ProcessReclamationOutcome::NotStarted,
         error_code: Some(error_code),
+        rate_limit: None,
         diagnostic: diagnostic.map(|d| truncate_prefix_chars(&d, MAX_DIAGNOSTIC_CHARS)),
         exit_code: None,
         reply: None,
         reasoning_summary: None,
+        usage_receipt: None,
         events: Vec::new(),
         pid: None,
         pgid: None,
@@ -2022,6 +2483,8 @@ fn build_error_response(
         stdout_truncated: false,
         stderr_truncated: false,
         latency_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+        provider_session_id: None,
+        warm_hit: false,
     }
 }
 
@@ -2058,6 +2521,15 @@ mod tests {
             timeout_ms: Some(timeout_ms),
             env_context: None,
             image_paths: Vec::new(),
+            cancel_on_disconnect: None,
+            priority_lane: None,
+            acquire_timeout_ms: None,
+            output_json_schema: None,
+            session_key: None,
+            keep_alive_ttl_ms: None,
+            resume_provider_session_id: None,
+            mcp_profile_hash: None,
+            mcp_mount_policy: None,
         }
     }
 

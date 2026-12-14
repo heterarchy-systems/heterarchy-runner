@@ -859,6 +859,79 @@ impl Drop for TempIsolatedCwd {
     }
 }
 
+fn write_isolated_json_file(
+    prefix: &str,
+    file_name: &str,
+    payload: &serde_json::Value,
+) -> Result<(TempIsolatedCwd, PathBuf), std::io::Error> {
+    let dir = TempIsolatedCwd::new(prefix)?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let file_path = dir.path().join(file_name);
+    let encoded = serde_json::to_vec(payload)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    fs::write(&file_path, encoded)?;
+    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))?;
+    Ok((dir, file_path))
+}
+
+/// RAII temporary JSON Schema file created strictly inside a private `/tmp` directory
+/// (`0o700` dir, `0o600` file) for CLI flags such as `codex --output-schema <file>`.
+#[derive(Debug)]
+pub struct TempOutputSchemaFile {
+    dir: TempIsolatedCwd,
+    file_path: PathBuf,
+}
+
+impl TempOutputSchemaFile {
+    /// Materialize a JSON Schema object into an isolated `/tmp` file cleaned up on drop.
+    ///
+    /// # Errors
+    /// Returns an I/O error if directory/file creation, permission hardening, or write fails.
+    pub fn write_schema(schema: &serde_json::Value) -> Result<Self, std::io::Error> {
+        let (dir, file_path) =
+            write_isolated_json_file("heterarchy-runner-schema-", "output-schema.json", schema)?;
+        Ok(Self { dir, file_path })
+    }
+
+    /// Path to the materialized temporary JSON Schema file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        let _ = &self.dir;
+        &self.file_path
+    }
+}
+
+/// RAII temporary MCP configuration / settings JSON file created strictly inside a
+/// private `/tmp` directory (`0o700` dir, `0o600` file) so capability headers never
+/// appear in process `argv` and files are cleaned up on every exit/cancel/drop path.
+#[derive(Debug)]
+pub struct TempMcpConfigFile {
+    dir: TempIsolatedCwd,
+    file_path: PathBuf,
+}
+
+impl TempMcpConfigFile {
+    /// Materialize a JSON configuration object into a `0o600` temp file cleaned up on drop.
+    ///
+    /// # Errors
+    /// Returns an I/O error if directory/file creation, permission hardening, or write fails.
+    pub fn write_json(
+        file_name: &str,
+        payload: &serde_json::Value,
+    ) -> Result<Self, std::io::Error> {
+        let (dir, file_path) =
+            write_isolated_json_file("heterarchy-runner-mcp-", file_name, payload)?;
+        Ok(Self { dir, file_path })
+    }
+
+    /// Path to the materialized temporary MCP JSON configuration file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        let _ = &self.dir;
+        &self.file_path
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

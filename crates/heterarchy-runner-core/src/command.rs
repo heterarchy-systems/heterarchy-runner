@@ -12,7 +12,8 @@ use crate::path_guard::{
     is_allowed_tmpdir_with_roots, scrub_search_path_with_roots,
 };
 use crate::types::{
-    ApprovalMode, CliProvider, EXCLUDED_BUILD_ROOT_ENV, RUST_BUILD_ROOT_ENV,
+    ApprovalMode, CatalogModelPolicyEntry, CliProvider, EXCLUDED_BUILD_ROOT_ENV,
+    MCP_BRIDGE_TOKEN_ENV, ModelCatalogPolicy, MountedMcpServer, RUST_BUILD_ROOT_ENV,
     STDIN_PROMPT_THRESHOLD_BYTES, ValidatedEnvContext,
 };
 
@@ -88,6 +89,30 @@ struct AgyStreamInputMessage<'a> {
     content: &'a str,
 }
 
+#[derive(Serialize)]
+struct ClaudeStreamInputEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    message: ClaudeStreamInputMessage<'a>,
+}
+
+#[derive(Serialize)]
+struct ClaudeStreamInputMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+}
+
+/// Optional execution modifiers forwarded into CLI command synthesis.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CliLaunchOptions<'a> {
+    pub catalog_policy: Option<&'a ModelCatalogPolicy>,
+    pub output_schema_file: Option<&'a Path>,
+    pub output_json_schema: Option<&'a serde_json::Value>,
+    pub resume_provider_session_id: Option<&'a str>,
+    pub mounted_mcp_servers: &'a [MountedMcpServer],
+    pub mcp_config_file: Option<&'a Path>,
+}
+
 /// Prepared CLI launch invocation pairing closed `argv` arguments with an optional
 /// UTF-8 `stdin` payload when the formatted prompt exceeds
 /// [`STDIN_PROMPT_THRESHOLD_BYTES`].
@@ -119,8 +144,25 @@ fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'
 /// `--effort <tier>` is passed alongside `--model`.
 #[must_use]
 pub fn normalize_agy_model_id(model_id: &str) -> String {
+    normalize_agy_model_id_with_policy(model_id, None)
+}
+
+/// Canonicalize Antigravity (`agy`) model IDs honoring an optional authoritative
+/// [`ModelCatalogPolicy`] snapshot before falling back to Runner's built-in families.
+#[must_use]
+pub fn normalize_agy_model_id_with_policy(
+    model_id: &str,
+    catalog_policy: Option<&ModelCatalogPolicy>,
+) -> String {
     let trimmed = model_id.trim();
     let stripped = strip_ascii_prefix_ignore_case(trimmed, "agy/").unwrap_or(trimmed);
+    if let Some(policy) = catalog_policy
+        && let Some(entry) = policy.find_model(CliProvider::Agy, stripped)
+    {
+        let canonical = strip_ascii_prefix_ignore_case(entry.id.trim(), "agy/")
+            .unwrap_or_else(|| entry.id.trim());
+        return canonical.to_owned();
+    }
     let lowered = stripped.to_ascii_lowercase();
     for family in AGY_CANONICAL_MODEL_FAMILIES {
         if lowered == family {
@@ -149,6 +191,151 @@ pub fn normalize_claude_model_id(model_id: &str) -> String {
 /// for the target CLI/model.
 #[must_use]
 pub fn normalize_reasoning_effect(provider: CliProvider, model_id: &str, effect: &str) -> String {
+    normalize_reasoning_effect_with_policy(provider, model_id, effect, None)
+}
+
+/// Normalize and clamp reasoning effect labels honoring an optional authoritative
+/// [`ModelCatalogPolicy`] snapshot pushed from Orchestration's `models.toml`.
+///
+/// When `catalog_policy` is `Some`, per-model clamping is governed solely by that
+/// policy snapshot (disabling Runner's hardcoded `agy_model_caps_at_high` fallback).
+#[must_use]
+pub fn normalize_reasoning_effect_with_policy(
+    provider: CliProvider,
+    model_id: &str,
+    effect: &str,
+    catalog_policy: Option<&ModelCatalogPolicy>,
+) -> String {
+    let Some(policy) = catalog_policy else {
+        return normalize_reasoning_effect_fallback(provider, model_id, effect);
+    };
+
+    let mut translated = translate_provider_effect_alias(provider, effect);
+    if let Some(entry) = policy.find_model(provider, model_id) {
+        translated = clamp_effect_to_policy_entry(provider, &translated, entry);
+    }
+    translated
+}
+
+fn translate_provider_effect_alias(provider: CliProvider, effect: &str) -> String {
+    match provider {
+        CliProvider::Codex => {
+            if effect.eq_ignore_ascii_case("extra") {
+                "xhigh".to_owned()
+            } else {
+                effect.to_owned()
+            }
+        }
+        CliProvider::Agy => {
+            if effect.eq_ignore_ascii_case("extra")
+                || effect.eq_ignore_ascii_case("ultra")
+                || effect.eq_ignore_ascii_case("max")
+                || effect.eq_ignore_ascii_case("xhigh")
+            {
+                "xhigh".to_owned()
+            } else {
+                effect.to_owned()
+            }
+        }
+        CliProvider::Claude => {
+            if effect.eq_ignore_ascii_case("minimal") {
+                "low".to_owned()
+            } else if effect.eq_ignore_ascii_case("extra") {
+                "xhigh".to_owned()
+            } else if effect.eq_ignore_ascii_case("ultra") {
+                "max".to_owned()
+            } else {
+                let lowered = effect.to_ascii_lowercase();
+                if matches!(
+                    lowered.as_str(),
+                    "low" | "medium" | "high" | "xhigh" | "max"
+                ) {
+                    lowered
+                } else {
+                    effect.to_owned()
+                }
+            }
+        }
+    }
+}
+
+fn effect_rank(effect: &str) -> Option<u8> {
+    match effect.to_ascii_lowercase().as_str() {
+        "none" => Some(0),
+        "minimal" | "flash" => Some(1),
+        "low" => Some(2),
+        "medium" => Some(3),
+        "high" => Some(4),
+        "xhigh" | "extra" => Some(5),
+        "max" | "ultra" => Some(6),
+        _ => None,
+    }
+}
+
+fn clamp_effect_to_policy_entry(
+    provider: CliProvider,
+    requested: &str,
+    entry: &CatalogModelPolicyEntry,
+) -> String {
+    let mut effective = requested.to_owned();
+    if let Some(max_raw) = entry.max_effect.as_deref() {
+        let max_translated = translate_provider_effect_alias(provider, max_raw);
+        if let (Some(req_rank), Some(max_rank)) =
+            (effect_rank(&effective), effect_rank(&max_translated))
+            && req_rank > max_rank
+        {
+            effective = max_translated;
+        }
+    }
+
+    if entry.effects.is_empty() {
+        return effective;
+    }
+
+    let allowed: Vec<String> = entry
+        .effects
+        .iter()
+        .map(|raw| translate_provider_effect_alias(provider, raw))
+        .collect();
+    if let Some(exact) = allowed
+        .iter()
+        .find(|cand| cand.eq_ignore_ascii_case(&effective))
+    {
+        return exact.clone();
+    }
+
+    if let Some(req_rank) = effect_rank(&effective) {
+        if let Some((_, best_lower)) = allowed
+            .iter()
+            .filter_map(|cand| {
+                effect_rank(cand)
+                    .filter(|r| *r <= req_rank)
+                    .map(|r| (r, cand))
+            })
+            .max_by_key(|(r, _)| *r)
+        {
+            return best_lower.clone();
+        }
+        if let Some((_, lowest)) = allowed
+            .iter()
+            .filter_map(|cand| effect_rank(cand).map(|r| (r, cand)))
+            .min_by_key(|(r, _)| *r)
+        {
+            return lowest.clone();
+        }
+    }
+
+    if let Some(def_raw) = entry.default_effect.as_deref() {
+        return translate_provider_effect_alias(provider, def_raw);
+    }
+    allowed.into_iter().next().unwrap_or(effective)
+}
+
+fn normalize_reasoning_effect_fallback(
+    provider: CliProvider,
+    model_id: &str,
+    effect: &str,
+) -> String {
     match provider {
         CliProvider::Codex => {
             // Only "extra" is a legacy alias. Codex resolves native modes such as Ultra.
@@ -174,25 +361,7 @@ pub fn normalize_reasoning_effect(provider: CliProvider, model_id: &str, effect:
                 effect.to_owned()
             }
         }
-        CliProvider::Claude => {
-            if effect.eq_ignore_ascii_case("minimal") {
-                "low".to_owned()
-            } else if effect.eq_ignore_ascii_case("extra") {
-                "xhigh".to_owned()
-            } else if effect.eq_ignore_ascii_case("ultra") {
-                "max".to_owned()
-            } else {
-                let lowered = effect.to_ascii_lowercase();
-                if matches!(
-                    lowered.as_str(),
-                    "low" | "medium" | "high" | "xhigh" | "max"
-                ) {
-                    lowered
-                } else {
-                    effect.to_owned()
-                }
-            }
-        }
+        CliProvider::Claude => translate_provider_effect_alias(CliProvider::Claude, effect),
     }
 }
 
@@ -339,6 +508,7 @@ pub fn build_cli_invocation_with_images_and_excluded(
 ) -> Vec<OsString> {
     let reasoning = normalize_reasoning_effect(provider, model_id, effect);
     let existing_roots = existing_excluded_build_roots(configured_excluded_root);
+    let launch_opts = CliLaunchOptions::default();
     match provider {
         CliProvider::Codex => build_codex_argv(
             model_id,
@@ -348,6 +518,7 @@ pub fn build_cli_invocation_with_images_and_excluded(
             has_workspace_cwd,
             image_paths,
             &existing_roots,
+            &launch_opts,
             prompt,
         ),
         CliProvider::Agy => {
@@ -361,6 +532,7 @@ pub fn build_cli_invocation_with_images_and_excluded(
                 timeout_ms,
                 image_paths,
                 &existing_roots,
+                &launch_opts,
                 prompt,
             )
         }
@@ -374,6 +546,7 @@ pub fn build_cli_invocation_with_images_and_excluded(
                 has_workspace_cwd,
                 image_paths,
                 &existing_roots,
+                &launch_opts,
                 prompt,
             )
         }
@@ -402,7 +575,40 @@ pub fn build_cli_launch_command(
     configured_excluded_root: Option<&Path>,
     prompt: &str,
 ) -> PreparedCliCommand {
-    let reasoning = normalize_reasoning_effect(provider, model_id, effect);
+    build_cli_launch_command_with_options(
+        provider,
+        model_id,
+        effect,
+        approval_mode,
+        enable_web_search,
+        has_workspace_cwd,
+        timeout_ms,
+        image_paths,
+        configured_excluded_root,
+        &CliLaunchOptions::default(),
+        prompt,
+    )
+}
+
+/// Build the closed CLI execution plan honoring catalog policy clamping, optional
+/// native JSON Schema structured output flags, and optional cold-fallback `--resume`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_cli_launch_command_with_options(
+    provider: CliProvider,
+    model_id: &str,
+    effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    timeout_ms: Option<u64>,
+    image_paths: &[PathBuf],
+    configured_excluded_root: Option<&Path>,
+    options: &CliLaunchOptions<'_>,
+    prompt: &str,
+) -> PreparedCliCommand {
+    let reasoning =
+        normalize_reasoning_effect_with_policy(provider, model_id, effect, options.catalog_policy);
     let existing_roots = existing_excluded_build_roots(configured_excluded_root);
     match provider {
         CliProvider::Codex => build_codex_launch_command(
@@ -413,10 +619,12 @@ pub fn build_cli_launch_command(
             has_workspace_cwd,
             image_paths,
             &existing_roots,
+            options,
             prompt,
         ),
         CliProvider::Agy => {
-            let canonical_model = normalize_agy_model_id(model_id);
+            let canonical_model =
+                normalize_agy_model_id_with_policy(model_id, options.catalog_policy);
             build_agy_launch_command(
                 &canonical_model,
                 &reasoning,
@@ -426,6 +634,7 @@ pub fn build_cli_launch_command(
                 timeout_ms,
                 image_paths,
                 &existing_roots,
+                options,
                 prompt,
             )
         }
@@ -439,33 +648,161 @@ pub fn build_cli_launch_command(
                 has_workspace_cwd,
                 image_paths,
                 &existing_roots,
+                options,
                 prompt,
             )
         }
     }
 }
 
+/// Build the persistent multi-turn warm process `argv` for `codex app-server --listen stdio://`,
+/// `agy --input-format stream-json --output-format stream-json`, or
+/// `claude -p --input-format stream-json --output-format stream-json --verbose`.
+#[must_use]
 #[allow(clippy::too_many_arguments)]
-fn build_codex_base_args(
+pub fn build_warm_cli_argv(
+    provider: CliProvider,
     model_id: &str,
-    reasoning_effect: &str,
+    effect: &str,
     approval_mode: ApprovalMode,
     enable_web_search: bool,
     has_workspace_cwd: bool,
     image_paths: &[PathBuf],
-    existing_excluded_roots: &[PathBuf],
+    configured_excluded_root: Option<&Path>,
+    options: &CliLaunchOptions<'_>,
+) -> Vec<OsString> {
+    let reasoning =
+        normalize_reasoning_effect_with_policy(provider, model_id, effect, options.catalog_policy);
+    let existing_roots = existing_excluded_build_roots(configured_excluded_root);
+    match provider {
+        CliProvider::Codex => build_codex_warm_argv(
+            &reasoning,
+            approval_mode,
+            enable_web_search,
+            has_workspace_cwd,
+            options.mounted_mcp_servers,
+        ),
+        CliProvider::Agy => {
+            let canonical_model =
+                normalize_agy_model_id_with_policy(model_id, options.catalog_policy);
+            let mut argv = build_agy_base_args(
+                &canonical_model,
+                &reasoning,
+                approval_mode,
+                enable_web_search,
+                has_workspace_cwd,
+                None,
+                image_paths,
+                &existing_roots,
+                options,
+            );
+            argv.push(OsString::from("--input-format"));
+            argv.push(OsString::from("stream-json"));
+            argv
+        }
+        CliProvider::Claude => {
+            let canonical_model = normalize_claude_model_id(model_id);
+            let mut argv = build_claude_base_args(
+                &canonical_model,
+                &reasoning,
+                approval_mode,
+                enable_web_search,
+                has_workspace_cwd,
+                image_paths,
+                &existing_roots,
+                options,
+                true,
+            );
+            argv.push(OsString::from("--input-format"));
+            argv.push(OsString::from("stream-json"));
+            argv
+        }
+    }
+}
+
+/// Return Codex's wire `sandbox` mode string for `app-server` `thread/start`.
+#[must_use]
+pub const fn codex_sandbox_mode_str(approval_mode: ApprovalMode) -> &'static str {
+    match approval_mode {
+        ApprovalMode::ReadOnly => "read-only",
+        ApprovalMode::WorkspaceWrite => "workspace-write",
+        ApprovalMode::FullAccess => "danger-full-access",
+    }
+}
+
+/// Format one multi-turn `agy --input-format stream-json` NDJSON user line.
+#[must_use]
+pub fn format_agy_stream_json_turn(prompt: &str, image_paths: &[PathBuf]) -> Vec<u8> {
+    let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "read_file");
+    format_agy_stream_json_input_line(&formatted_prompt)
+}
+
+/// Format one multi-turn `claude -p --input-format stream-json` NDJSON user line.
+#[must_use]
+pub fn format_claude_stream_json_turn(prompt: &str, image_paths: &[PathBuf]) -> Vec<u8> {
+    let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "Read");
+    let payload = ClaudeStreamInputEvent {
+        event_type: "user",
+        message: ClaudeStreamInputMessage {
+            role: "user",
+            content: &formatted_prompt,
+        },
+    };
+    let mut line = serde_json::to_string(&payload).unwrap_or_else(|_| {
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"\"}}".to_owned()
+    });
+    line.push('\n');
+    line.into_bytes()
+}
+
+fn codex_web_search_cfg(enable_web_search: bool) -> &'static str {
+    if enable_web_search {
+        "web_search=\"live\""
+    } else {
+        "web_search=\"disabled\""
+    }
+}
+
+fn append_codex_read_only_lockdown_args(args: &mut Vec<OsString>, has_workspace_cwd: bool) {
+    if !has_workspace_cwd {
+        args.push(OsString::from("-c"));
+        args.push(OsString::from("features.shell_tool=false"));
+        args.push(OsString::from("-c"));
+        args.push(OsString::from("features.unified_exec=false"));
+    }
+    args.push(OsString::from("-c"));
+    args.push(OsString::from("agents.enabled=false"));
+    args.push(OsString::from("-c"));
+    args.push(OsString::from("features.multi_agent=false"));
+    args.push(OsString::from("-c"));
+    args.push(OsString::from("features.plugins=false"));
+}
+
+fn build_codex_warm_argv(
+    reasoning_effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    mounted_mcp_servers: &[MountedMcpServer],
 ) -> Vec<OsString> {
     let mut args = vec![
-        OsString::from("exec"),
-        OsString::from("--json"),
-        OsString::from("--skip-git-repo-check"),
-        OsString::from("--ephemeral"),
-        OsString::from("-m"),
-        OsString::from(model_id),
+        OsString::from("app-server"),
+        OsString::from("--listen"),
+        OsString::from("stdio://"),
         OsString::from("-c"),
         OsString::from(format!("model_reasoning_effort={reasoning_effect:?}")),
     ];
+    append_codex_headless_config_args(&mut args);
+    append_codex_mounted_mcp_args(&mut args, mounted_mcp_servers);
+    args.push(OsString::from("-c"));
+    args.push(OsString::from(codex_web_search_cfg(enable_web_search)));
+    if approval_mode == ApprovalMode::ReadOnly {
+        append_codex_read_only_lockdown_args(&mut args, has_workspace_cwd);
+    }
+    args
+}
 
+fn append_codex_headless_config_args(args: &mut Vec<OsString>) {
     // Bypass ambient local proxy compression (`headroom` `<<ccr:...>>` tokens that require
     // `headroom_retrieve` MCP) and suppress desktop GUI/browser/app (`cua_repl`), notify,
     // hook, and MCP side effects while keeping `code_mode_host` available for GPT-6 tools.
@@ -483,56 +820,230 @@ fn build_codex_base_args(
         args.push(OsString::from("-c"));
         args.push(OsString::from(headless_cfg));
     }
+}
 
-    let web_search_cfg = if enable_web_search {
-        "web_search=\"live\""
-    } else {
-        "web_search=\"disabled\""
+fn append_codex_mounted_mcp_args(
+    args: &mut Vec<OsString>,
+    mounted_mcp_servers: &[MountedMcpServer],
+) {
+    for server in mounted_mcp_servers {
+        args.push(OsString::from("-c"));
+        args.push(OsString::from(format!(
+            "mcp_servers.{}.url={:?}",
+            server.server_id, server.url
+        )));
+        if server.uses_bridge_auth {
+            args.push(OsString::from("-c"));
+            args.push(OsString::from(format!(
+                "mcp_servers.{}.bearer_token_env_var={MCP_BRIDGE_TOKEN_ENV:?}",
+                server.server_id
+            )));
+        }
+    }
+}
+
+/// Build the Claude Code `--mcp-config` JSON payload for approved Streamable HTTP
+/// MCP servers. Bridge authentication tokens are included only when serialized
+/// into an owner-only `0o600` temporary config file (never placed on `argv`).
+#[must_use]
+pub fn build_claude_mcp_config_json(
+    mounted_mcp_servers: &[MountedMcpServer],
+    bridge_token: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "mcpServers": build_http_mcp_servers_map(mounted_mcp_servers, bridge_token)
+    })
+}
+
+/// Build the AGY `--settings` JSON payload combining approval-mode permissions,
+/// explicit `mcp(<id>:*)` allow entries ahead of `deny: ["mcp(*)"]`, and
+/// `mcpServers` descriptors for approved Streamable HTTP MCP servers.
+#[must_use]
+pub fn build_agy_settings_json(
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    image_paths: &[PathBuf],
+    mounted_mcp_servers: &[MountedMcpServer],
+    bridge_token: Option<&str>,
+) -> serde_json::Value {
+    let mut allow: Vec<String> = Vec::new();
+    let deny: &[&str] = match approval_mode {
+        ApprovalMode::FullAccess => &AGY_PLAN_DENY_RULES,
+        ApprovalMode::WorkspaceWrite => {
+            allow.extend(
+                AGY_WORKSPACE_WRITE_ALLOW_RULES
+                    .iter()
+                    .map(|rule| (*rule).to_owned()),
+            );
+            &AGY_WORKSPACE_WRITE_DENY_RULES
+        }
+        ApprovalMode::ReadOnly => {
+            if has_workspace_cwd {
+                allow.extend(
+                    AGY_READ_ONLY_WORKSPACE_ALLOW_RULES
+                        .iter()
+                        .map(|rule| (*rule).to_owned()),
+                );
+            }
+            if enable_web_search {
+                allow.push("read_url(*)".to_owned());
+            }
+            if !has_workspace_cwd
+                && !enable_web_search
+                && image_paths.is_empty()
+                && mounted_mcp_servers.is_empty()
+            {
+                &AGY_PLAN_DENY_RULES
+            } else {
+                &AGY_READ_ONLY_DENY_RULES
+            }
+        }
     };
+    for server in mounted_mcp_servers {
+        allow.push(format!("mcp({}:*)", server.server_id));
+    }
+
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "permissions".to_owned(),
+        serde_json::json!({
+            "allow": allow,
+            "deny": deny,
+        }),
+    );
+    if !mounted_mcp_servers.is_empty() {
+        root.insert(
+            "mcpServers".to_owned(),
+            serde_json::Value::Object(build_http_mcp_servers_map(
+                mounted_mcp_servers,
+                bridge_token,
+            )),
+        );
+    }
+    serde_json::Value::Object(root)
+}
+
+fn build_http_mcp_servers_map(
+    mounted_mcp_servers: &[MountedMcpServer],
+    bridge_token: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for server in mounted_mcp_servers {
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "type".to_owned(),
+            serde_json::Value::String("http".to_owned()),
+        );
+        entry.insert(
+            "url".to_owned(),
+            serde_json::Value::String(server.url.clone()),
+        );
+        if server.uses_bridge_auth
+            && let Some(token) = bridge_token
+        {
+            entry.insert(
+                "headers".to_owned(),
+                serde_json::json!({
+                    "Authorization": format!("Bearer {token}")
+                }),
+            );
+        }
+        map.insert(server.server_id.clone(), serde_json::Value::Object(entry));
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_codex_base_args(
+    model_id: &str,
+    reasoning_effect: &str,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    image_paths: &[PathBuf],
+    existing_excluded_roots: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
+) -> Vec<OsString> {
+    let mut args = vec![OsString::from("exec")];
+    if options.resume_provider_session_id.is_some() {
+        args.push(OsString::from("resume"));
+    }
+    args.push(OsString::from("--json"));
+    args.push(OsString::from("--skip-git-repo-check"));
+    if options.resume_provider_session_id.is_none() {
+        args.push(OsString::from("--ephemeral"));
+    }
+    args.push(OsString::from("-m"));
+    args.push(OsString::from(model_id));
+    args.push(OsString::from("-c"));
+    args.push(OsString::from(format!(
+        "model_reasoning_effort={reasoning_effect:?}"
+    )));
+
+    append_codex_headless_config_args(&mut args);
+    append_codex_mounted_mcp_args(&mut args, options.mounted_mcp_servers);
+
+    let web_search_cfg = codex_web_search_cfg(enable_web_search);
 
     match approval_mode {
         ApprovalMode::FullAccess => {
             args.push(OsString::from("--dangerously-bypass-approvals-and-sandbox"));
-            args.push(OsString::from("-s"));
-            args.push(OsString::from("danger-full-access"));
+            if options.resume_provider_session_id.is_none() {
+                args.push(OsString::from("-s"));
+                args.push(OsString::from("danger-full-access"));
+            } else {
+                args.push(OsString::from("-c"));
+                args.push(OsString::from("sandbox_mode=\"danger-full-access\""));
+            }
             args.push(OsString::from("-c"));
             args.push(OsString::from(web_search_cfg));
         }
         ApprovalMode::WorkspaceWrite => {
             // `--approve-for-me` implies the `workspace-write` sandbox internally
             // and conflicts with an explicit `-s` / `--sandbox` flag in codex-cli.
-            args.push(OsString::from("--approve-for-me"));
-            args.extend(excluded_build_root_add_dir_args(
-                approval_mode,
-                has_workspace_cwd,
-                existing_excluded_roots,
-            ));
+            if options.resume_provider_session_id.is_none() {
+                args.push(OsString::from("--approve-for-me"));
+                args.extend(excluded_build_root_add_dir_args(
+                    approval_mode,
+                    has_workspace_cwd,
+                    existing_excluded_roots,
+                ));
+            } else {
+                args.push(OsString::from("-c"));
+                args.push(OsString::from("sandbox_mode=\"workspace-write\""));
+                args.push(OsString::from("-c"));
+                args.push(OsString::from("approval_policy=\"never\""));
+            }
             args.push(OsString::from("-c"));
             args.push(OsString::from(web_search_cfg));
         }
         ApprovalMode::ReadOnly => {
-            if !has_workspace_cwd {
-                args.push(OsString::from("-c"));
-                args.push(OsString::from("features.shell_tool=false"));
-                args.push(OsString::from("-c"));
-                args.push(OsString::from("features.unified_exec=false"));
-            }
-            args.push(OsString::from("-c"));
-            args.push(OsString::from("agents.enabled=false"));
-            args.push(OsString::from("-c"));
-            args.push(OsString::from("features.multi_agent=false"));
-            args.push(OsString::from("-c"));
-            args.push(OsString::from("features.plugins=false"));
+            append_codex_read_only_lockdown_args(&mut args, has_workspace_cwd);
             args.push(OsString::from("-c"));
             args.push(OsString::from(web_search_cfg));
-            args.push(OsString::from("-s"));
-            args.push(OsString::from("read-only"));
+            if options.resume_provider_session_id.is_none() {
+                args.push(OsString::from("-s"));
+                args.push(OsString::from("read-only"));
+            } else {
+                args.push(OsString::from("-c"));
+                args.push(OsString::from("sandbox_mode=\"read-only\""));
+            }
         }
+    }
+
+    if let Some(schema_file) = options.output_schema_file {
+        args.push(OsString::from("--output-schema"));
+        args.push(schema_file.as_os_str().to_os_string());
     }
 
     for image_path in image_paths {
         args.push(OsString::from("-i"));
         args.push(image_path.as_os_str().to_os_string());
+    }
+
+    if let Some(resume_id) = options.resume_provider_session_id {
+        args.push(OsString::from(resume_id));
     }
 
     args
@@ -547,6 +1058,7 @@ fn build_codex_argv(
     has_workspace_cwd: bool,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
     prompt: &str,
 ) -> Vec<OsString> {
     let mut args = build_codex_base_args(
@@ -557,6 +1069,7 @@ fn build_codex_argv(
         has_workspace_cwd,
         image_paths,
         existing_excluded_roots,
+        options,
     );
     // Place `--` before prompt so leading `-` in prompt cannot be parsed as a flag.
     args.push(OsString::from("--"));
@@ -573,6 +1086,7 @@ fn build_codex_launch_command(
     has_workspace_cwd: bool,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
     prompt: &str,
 ) -> PreparedCliCommand {
     let mut argv = build_codex_base_args(
@@ -583,6 +1097,7 @@ fn build_codex_launch_command(
         has_workspace_cwd,
         image_paths,
         existing_excluded_roots,
+        options,
     );
     let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "Read");
     if formatted_prompt.len() > STDIN_PROMPT_THRESHOLD_BYTES {
@@ -623,6 +1138,7 @@ fn build_agy_base_args(
     timeout_ms: Option<u64>,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--output-format"),
@@ -640,9 +1156,32 @@ fn build_agy_base_args(
         )));
     }
 
+    if let Some(resume_id) = options.resume_provider_session_id {
+        args.push(OsString::from("--resume"));
+        args.push(OsString::from(resume_id));
+    }
+
+    if let Some(schema) = options.output_json_schema
+        && let Ok(encoded) = serde_json::to_string(schema)
+    {
+        args.push(OsString::from("--json-schema"));
+        args.push(OsString::from(encoded));
+    }
+
+    let has_mounted_mcp = !options.mounted_mcp_servers.is_empty();
     match approval_mode {
         ApprovalMode::FullAccess => {
             args.push(OsString::from("--dangerously-skip-permissions"));
+            if has_mounted_mcp {
+                append_agy_mounted_settings_args(
+                    &mut args,
+                    approval_mode,
+                    enable_web_search,
+                    has_workspace_cwd,
+                    image_paths,
+                    options,
+                );
+            }
         }
         ApprovalMode::WorkspaceWrite => {
             args.push(OsString::from("--mode"));
@@ -653,13 +1192,34 @@ fn build_agy_base_args(
                 has_workspace_cwd,
                 existing_excluded_roots,
             ));
-            args.extend(agy_settings_args(
-                AGY_WORKSPACE_WRITE_ALLOW_RULES.to_vec(),
-                &AGY_WORKSPACE_WRITE_DENY_RULES,
-            ));
+            if has_mounted_mcp {
+                append_agy_mounted_settings_args(
+                    &mut args,
+                    approval_mode,
+                    enable_web_search,
+                    has_workspace_cwd,
+                    image_paths,
+                    options,
+                );
+            } else {
+                args.extend(agy_settings_args(
+                    AGY_WORKSPACE_WRITE_ALLOW_RULES.to_vec(),
+                    &AGY_WORKSPACE_WRITE_DENY_RULES,
+                ));
+            }
         }
         ApprovalMode::ReadOnly => {
-            if !has_workspace_cwd && !enable_web_search && image_paths.is_empty() {
+            if has_mounted_mcp {
+                args.push(OsString::from("--sandbox"));
+                append_agy_mounted_settings_args(
+                    &mut args,
+                    approval_mode,
+                    enable_web_search,
+                    has_workspace_cwd,
+                    image_paths,
+                    options,
+                );
+            } else if !has_workspace_cwd && !enable_web_search && image_paths.is_empty() {
                 args.push(OsString::from("--mode"));
                 args.push(OsString::from("plan"));
                 args.push(OsString::from("--sandbox"));
@@ -691,6 +1251,33 @@ fn agy_settings_args(allow: Vec<&'static str>, deny: &[&'static str]) -> [OsStri
     [OsString::from("--settings"), OsString::from(settings_json)]
 }
 
+fn append_agy_mounted_settings_args(
+    args: &mut Vec<OsString>,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    image_paths: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
+) {
+    args.push(OsString::from("--settings"));
+    if let Some(path) = options.mcp_config_file {
+        args.push(path.as_os_str().to_os_string());
+    } else {
+        let payload = build_agy_settings_json(
+            approval_mode,
+            enable_web_search,
+            has_workspace_cwd,
+            image_paths,
+            options.mounted_mcp_servers,
+            None,
+        );
+        let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| {
+            "{\"permissions\":{\"allow\":[],\"deny\":[\"mcp(*)\"]}}".to_owned()
+        });
+        args.push(OsString::from(serialized));
+    }
+}
+
 fn format_agy_stream_json_input_line(content: &str) -> Vec<u8> {
     let payload = AgyStreamInputEvent {
         event: "user",
@@ -712,6 +1299,7 @@ fn build_agy_argv(
     timeout_ms: Option<u64>,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
     prompt: &str,
 ) -> Vec<OsString> {
     let mut args = build_agy_base_args(
@@ -723,6 +1311,7 @@ fn build_agy_argv(
         timeout_ms,
         image_paths,
         existing_excluded_roots,
+        options,
     );
     let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "read_file");
     args.push(OsString::from(format!("--print={formatted_prompt}")));
@@ -739,6 +1328,7 @@ fn build_agy_launch_command(
     timeout_ms: Option<u64>,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
     prompt: &str,
 ) -> PreparedCliCommand {
     let mut argv = build_agy_base_args(
@@ -750,6 +1340,7 @@ fn build_agy_launch_command(
         timeout_ms,
         image_paths,
         existing_excluded_roots,
+        options,
     );
     let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "read_file");
     if formatted_prompt.len() > STDIN_PROMPT_THRESHOLD_BYTES {
@@ -777,20 +1368,73 @@ fn build_claude_base_args(
     has_workspace_cwd: bool,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
+    persist_session: bool,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("-p"),
         OsString::from("--output-format"),
         OsString::from("stream-json"),
         OsString::from("--verbose"),
-        OsString::from("--safe-mode"),
-        OsString::from("--no-session-persistence"),
-        OsString::from("--model"),
-        OsString::from(model_id),
-        OsString::from("--effort"),
-        OsString::from(reasoning_effect),
     ];
+    append_claude_mcp_args(&mut args, options);
+    if !persist_session && options.resume_provider_session_id.is_none() {
+        args.push(OsString::from("--no-session-persistence"));
+    }
+    if let Some(resume_id) = options.resume_provider_session_id {
+        args.push(OsString::from("--resume"));
+        args.push(OsString::from(resume_id));
+    }
+    args.push(OsString::from("--model"));
+    args.push(OsString::from(model_id));
+    args.push(OsString::from("--effort"));
+    args.push(OsString::from(reasoning_effect));
+    if let Some(schema) = options.output_json_schema
+        && let Ok(encoded) = serde_json::to_string(schema)
+    {
+        args.push(OsString::from("--json-schema"));
+        args.push(OsString::from(encoded));
+    }
 
+    append_claude_approval_args(
+        &mut args,
+        approval_mode,
+        enable_web_search,
+        has_workspace_cwd,
+        image_paths,
+        existing_excluded_roots,
+        options.mounted_mcp_servers,
+    );
+    append_deduped_image_add_dirs(&mut args, image_paths);
+    args
+}
+
+fn append_claude_mcp_args(args: &mut Vec<OsString>, options: &CliLaunchOptions<'_>) {
+    if options.mounted_mcp_servers.is_empty() {
+        args.push(OsString::from("--safe-mode"));
+        return;
+    }
+    args.push(OsString::from("--strict-mcp-config"));
+    args.push(OsString::from("--mcp-config"));
+    if let Some(path) = options.mcp_config_file {
+        args.push(path.as_os_str().to_os_string());
+    } else {
+        let payload = build_claude_mcp_config_json(options.mounted_mcp_servers, None);
+        let serialized =
+            serde_json::to_string(&payload).unwrap_or_else(|_| "{\"mcpServers\":{}}".to_owned());
+        args.push(OsString::from(serialized));
+    }
+}
+
+fn append_claude_approval_args(
+    args: &mut Vec<OsString>,
+    approval_mode: ApprovalMode,
+    enable_web_search: bool,
+    has_workspace_cwd: bool,
+    image_paths: &[PathBuf],
+    existing_excluded_roots: &[PathBuf],
+    mounted_mcp_servers: &[MountedMcpServer],
+) {
     match approval_mode {
         ApprovalMode::FullAccess => {
             args.push(OsString::from("--permission-mode"));
@@ -807,13 +1451,37 @@ fn build_claude_base_args(
             args.push(OsString::from("acceptEdits"));
             args.push(OsString::from("--permission-prompts"));
             args.push(OsString::from("none"));
-            let allowed = if enable_web_search {
-                "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash,WebSearch,WebFetch"
+            let mut allowed_tools: Vec<String> = if enable_web_search {
+                vec![
+                    "Read",
+                    "Glob",
+                    "Grep",
+                    "Edit",
+                    "Write",
+                    "NotebookEdit",
+                    "Bash",
+                    "WebSearch",
+                    "WebFetch",
+                ]
             } else {
-                "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"
-            };
+                vec![
+                    "Read",
+                    "Glob",
+                    "Grep",
+                    "Edit",
+                    "Write",
+                    "NotebookEdit",
+                    "Bash",
+                ]
+            }
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            for server in mounted_mcp_servers {
+                allowed_tools.push(format!("mcp__{}__*", server.server_id));
+            }
             args.push(OsString::from("--allowedTools"));
-            args.push(OsString::from(allowed));
+            args.push(OsString::from(allowed_tools.join(",")));
             if !enable_web_search {
                 args.push(OsString::from("--disallowedTools"));
                 args.push(OsString::from("WebSearch,WebFetch"));
@@ -841,9 +1509,13 @@ fn build_claude_base_args(
             let tools_csv = tools.join(",");
             args.push(OsString::from("--tools"));
             args.push(OsString::from(&tools_csv));
-            if !tools_csv.is_empty() {
+            let mut allowed_tools: Vec<String> = tools.into_iter().map(str::to_owned).collect();
+            for server in mounted_mcp_servers {
+                allowed_tools.push(format!("mcp__{}__*", server.server_id));
+            }
+            if !allowed_tools.is_empty() {
                 args.push(OsString::from("--allowedTools"));
-                args.push(OsString::from(&tools_csv));
+                args.push(OsString::from(allowed_tools.join(",")));
             }
             if !enable_web_search {
                 args.push(OsString::from("--disallowedTools"));
@@ -851,9 +1523,6 @@ fn build_claude_base_args(
             }
         }
     }
-
-    append_deduped_image_add_dirs(&mut args, image_paths);
-    args
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -865,6 +1534,7 @@ fn build_claude_argv(
     has_workspace_cwd: bool,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
     prompt: &str,
 ) -> Vec<OsString> {
     let mut args = build_claude_base_args(
@@ -875,6 +1545,8 @@ fn build_claude_argv(
         has_workspace_cwd,
         image_paths,
         existing_excluded_roots,
+        options,
+        false,
     );
     let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "Read");
     args.push(OsString::from("--"));
@@ -891,6 +1563,7 @@ fn build_claude_launch_command(
     has_workspace_cwd: bool,
     image_paths: &[PathBuf],
     existing_excluded_roots: &[PathBuf],
+    options: &CliLaunchOptions<'_>,
     prompt: &str,
 ) -> PreparedCliCommand {
     let mut argv = build_claude_base_args(
@@ -901,6 +1574,8 @@ fn build_claude_launch_command(
         has_workspace_cwd,
         image_paths,
         existing_excluded_roots,
+        options,
+        false,
     );
     let formatted_prompt = format_prompt_with_attached_images(prompt, image_paths, "Read");
     if formatted_prompt.len() > STDIN_PROMPT_THRESHOLD_BYTES {
@@ -2150,5 +2825,407 @@ mod tests {
         assert!(decoded_content.contains("with read_file before answering:"));
         assert!(decoded_content.ends_with(sentinel));
         Ok(())
+    }
+
+    #[test]
+    fn r5_catalog_policy_ssot_governs_effect_clamping_and_overrides_builtin_agy_cap() {
+        let policy = ModelCatalogPolicy {
+            catalog_version: Some("2026.12.5".to_owned()),
+            retired_model_ids: Vec::new(),
+            models: vec![
+                CatalogModelPolicyEntry {
+                    id: "gemini-4-carbon".to_owned(),
+                    provider: Some(CliProvider::Agy),
+                    effects: vec![
+                        "low".to_owned(),
+                        "medium".to_owned(),
+                        "high".to_owned(),
+                        "xhigh".to_owned(),
+                    ],
+                    max_effect: None,
+                    default_effect: Some("high".to_owned()),
+                },
+                CatalogModelPolicyEntry {
+                    id: "gemini-5-nova".to_owned(),
+                    provider: Some(CliProvider::Agy),
+                    effects: vec!["low".to_owned(), "medium".to_owned()],
+                    max_effect: Some("medium".to_owned()),
+                    default_effect: Some("medium".to_owned()),
+                },
+            ],
+        };
+        // With SSOT policy pushed, built-in agy high-cap no longer overrides policy-allowed xhigh.
+        assert_eq!(
+            normalize_reasoning_effect_with_policy(
+                CliProvider::Agy,
+                "gemini-4-carbon",
+                "xhigh",
+                Some(&policy)
+            ),
+            "xhigh"
+        );
+        // Custom future model family strips baked suffix and clamps high -> medium per SSOT.
+        assert_eq!(
+            normalize_agy_model_id_with_policy("agy/gemini-5-nova-high", Some(&policy)),
+            "gemini-5-nova"
+        );
+        assert_eq!(
+            normalize_reasoning_effect_with_policy(
+                CliProvider::Agy,
+                "agy/gemini-5-nova",
+                "xhigh",
+                Some(&policy)
+            ),
+            "medium"
+        );
+        // Without policy snapshot, built-in fallback still caps gemini-4-carbon at high.
+        assert_eq!(
+            normalize_reasoning_effect_with_policy(
+                CliProvider::Agy,
+                "gemini-4-carbon",
+                "xhigh",
+                None
+            ),
+            "high"
+        );
+    }
+
+    #[test]
+    fn r5_output_json_schema_and_r1_warm_argv_bind_native_cli_protocols() {
+        let schema = serde_json::json!({"type": "object", "required": ["ok"]});
+        let schema_path = Path::new("/tmp/test-schema.json");
+        let opts = CliLaunchOptions {
+            catalog_policy: None,
+            output_schema_file: Some(schema_path),
+            output_json_schema: Some(&schema),
+            resume_provider_session_id: Some("sess-42"),
+            ..CliLaunchOptions::default()
+        };
+
+        // Cold one-shot schema flags across all 3 CLIs.
+        let codex = build_cli_launch_command_with_options(
+            CliProvider::Codex,
+            "gpt-6.2-astra",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            None,
+            &[],
+            None,
+            &CliLaunchOptions {
+                output_schema_file: Some(schema_path),
+                ..CliLaunchOptions::default()
+            },
+            "emit json",
+        );
+        let codex_args = args_to_strings(&codex.argv);
+        assert!(
+            codex_args
+                .windows(2)
+                .any(|w| w == ["--output-schema", "/tmp/test-schema.json"])
+        );
+
+        let claude = build_cli_launch_command_with_options(
+            CliProvider::Claude,
+            "claude-sonnet-5-5",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            None,
+            &[],
+            None,
+            &opts,
+            "emit json",
+        );
+        let claude_args = args_to_strings(&claude.argv);
+        assert!(claude_args.iter().any(|a| a == "--json-schema"));
+        assert!(claude_args.windows(2).any(|w| w == ["--resume", "sess-42"]));
+        assert!(!claude_args.iter().any(|a| a == "--no-session-persistence"));
+
+        // Warm persistent argv for all 3 CLIs.
+        let codex_warm = args_to_strings(&build_warm_cli_argv(
+            CliProvider::Codex,
+            "gpt-6.2-astra",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            &[],
+            None,
+            &CliLaunchOptions::default(),
+        ));
+        assert_eq!(&codex_warm[..3], &["app-server", "--listen", "stdio://"]);
+
+        let agy_warm = args_to_strings(&build_warm_cli_argv(
+            CliProvider::Agy,
+            "gemini-4-hydrogen",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            &[],
+            None,
+            &opts,
+        ));
+        assert!(
+            agy_warm
+                .windows(2)
+                .any(|w| w == ["--input-format", "stream-json"])
+        );
+        assert!(agy_warm.windows(2).any(|w| w == ["--resume", "sess-42"]));
+        assert!(!agy_warm.iter().any(|a| a.starts_with("--print-timeout")));
+
+        let claude_warm = args_to_strings(&build_warm_cli_argv(
+            CliProvider::Claude,
+            "claude-sonnet-5-5",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            &[],
+            None,
+            &opts,
+        ));
+        assert!(
+            claude_warm
+                .windows(2)
+                .any(|w| w == ["--input-format", "stream-json"])
+        );
+        assert!(!claude_warm.iter().any(|a| a == "--no-session-persistence"));
+    }
+
+    #[test]
+    fn codex_resume_pins_explicit_sandbox_mode_confinement() {
+        let codex_resume_ro = build_cli_launch_command_with_options(
+            CliProvider::Codex,
+            "gpt-6.2-astra",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            None,
+            &[],
+            None,
+            &CliLaunchOptions {
+                resume_provider_session_id: Some("thread-resume-1"),
+                ..CliLaunchOptions::default()
+            },
+            "continue",
+        );
+        let ro_args = args_to_strings(&codex_resume_ro.argv);
+        assert_eq!(&ro_args[..2], &["exec", "resume"]);
+        assert!(
+            ro_args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"read-only\""])
+        );
+
+        let codex_resume_ww = build_cli_launch_command_with_options(
+            CliProvider::Codex,
+            "gpt-6.2-astra",
+            "high",
+            ApprovalMode::WorkspaceWrite,
+            false,
+            true,
+            None,
+            &[],
+            None,
+            &CliLaunchOptions {
+                resume_provider_session_id: Some("thread-resume-2"),
+                ..CliLaunchOptions::default()
+            },
+            "continue",
+        );
+        let ww_args = args_to_strings(&codex_resume_ww.argv);
+        assert!(
+            ww_args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""])
+        );
+        assert!(
+            ww_args
+                .windows(2)
+                .any(|w| w == ["-c", "approval_policy=\"never\""])
+        );
+    }
+
+    fn sample_r2_mounted_servers() -> Vec<MountedMcpServer> {
+        vec![
+            MountedMcpServer {
+                server_id: "alexandria".to_owned(),
+                url: "http://127.0.0.1:8800/v1/mcp/bridge/alexandria".to_owned(),
+                access_class: crate::types::McpAccessClass::ReadOnly,
+                uses_bridge_auth: true,
+                config_fingerprint: "fp-alex".to_owned(),
+            },
+            MountedMcpServer {
+                server_id: "docs_http".to_owned(),
+                url: "https://mcp.example.com/rpc".to_owned(),
+                access_class: crate::types::McpAccessClass::ReadOnly,
+                uses_bridge_auth: false,
+                config_fingerprint: "fp-docs".to_owned(),
+            },
+        ]
+    }
+
+    fn assert_r2_codex_mcp_flags(opts: &CliLaunchOptions<'_>) {
+        let codex_args = args_to_strings(
+            &build_cli_launch_command_with_options(
+                CliProvider::Codex,
+                "gpt-6.2-astra",
+                "high",
+                ApprovalMode::ReadOnly,
+                false,
+                false,
+                None,
+                &[],
+                None,
+                opts,
+                "search",
+            )
+            .argv,
+        );
+        assert!(codex_args.windows(2).any(|w| w == ["-c", "mcp_servers={}"]));
+        assert!(codex_args.windows(2).any(|w| {
+            w == [
+                "-c",
+                "mcp_servers.alexandria.url=\"http://127.0.0.1:8800/v1/mcp/bridge/alexandria\"",
+            ]
+        }));
+        assert!(codex_args.windows(2).any(|w| {
+            w == [
+                "-c",
+                "mcp_servers.alexandria.bearer_token_env_var=\"HETERARCHY_MCP_BRIDGE_TOKEN\"",
+            ]
+        }));
+        assert!(codex_args.windows(2).any(|w| {
+            w == [
+                "-c",
+                "mcp_servers.docs_http.url=\"https://mcp.example.com/rpc\"",
+            ]
+        }));
+        assert!(
+            !codex_args
+                .iter()
+                .any(|a| a.contains("docs_http.bearer_token_env_var"))
+        );
+        let codex_warm = args_to_strings(&build_warm_cli_argv(
+            CliProvider::Codex,
+            "gpt-6.2-astra",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            &[],
+            None,
+            opts,
+        ));
+        assert!(codex_warm.windows(2).any(|w| {
+            w == [
+                "-c",
+                "mcp_servers.alexandria.bearer_token_env_var=\"HETERARCHY_MCP_BRIDGE_TOKEN\"",
+            ]
+        }));
+    }
+
+    #[test]
+    fn r2_headless_mcp_flags_isolate_codex_claude_and_agy_without_leaking_tokens() {
+        let mounted = sample_r2_mounted_servers();
+        let cfg_file = Path::new("/tmp/runner-mcp-test.json");
+        let opts = CliLaunchOptions {
+            mounted_mcp_servers: &mounted,
+            mcp_config_file: Some(cfg_file),
+            ..CliLaunchOptions::default()
+        };
+        assert_r2_codex_mcp_flags(&opts);
+
+        // Claude: omits --safe-mode when mounted, enforces --strict-mcp-config + mcp__<id>__*.
+        let claude_args = args_to_strings(
+            &build_cli_launch_command_with_options(
+                CliProvider::Claude,
+                "claude-sonnet-4-6",
+                "high",
+                ApprovalMode::ReadOnly,
+                false,
+                false,
+                None,
+                &[],
+                None,
+                &opts,
+                "search",
+            )
+            .argv,
+        );
+        assert!(!claude_args.iter().any(|a| a == "--safe-mode"));
+        assert!(claude_args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(
+            claude_args
+                .windows(2)
+                .any(|w| w == ["--mcp-config", "/tmp/runner-mcp-test.json"])
+        );
+        assert!(claude_args.windows(2).any(|w| {
+            w[0] == "--allowedTools"
+                && w[1].contains("mcp__alexandria__*")
+                && w[1].contains("mcp__docs_http__*")
+        }));
+        let claude_json = build_claude_mcp_config_json(&mounted, Some("cap-tok-123"));
+        assert_eq!(
+            claude_json["mcpServers"]["alexandria"]["headers"]["Authorization"],
+            "Bearer cap-tok-123"
+        );
+        assert!(
+            claude_json["mcpServers"]["docs_http"]
+                .get("headers")
+                .is_none()
+        );
+
+        // AGY: uses --settings <file>, avoids --mode plan in ReadOnly, places allow before deny.
+        let agy_args = args_to_strings(
+            &build_cli_launch_command_with_options(
+                CliProvider::Agy,
+                "gemini-4-hydrogen",
+                "high",
+                ApprovalMode::ReadOnly,
+                false,
+                false,
+                None,
+                &[],
+                None,
+                &opts,
+                "search",
+            )
+            .argv,
+        );
+        assert!(!agy_args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(
+            agy_args
+                .windows(2)
+                .any(|w| w == ["--settings", "/tmp/runner-mcp-test.json"])
+        );
+        let agy_json = build_agy_settings_json(
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            &[],
+            &mounted,
+            Some("cap-tok-123"),
+        );
+        let allow: Vec<&str> = agy_json["permissions"]["allow"]
+            .as_array()
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let deny: Vec<&str> = agy_json["permissions"]["deny"]
+            .as_array()
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(allow.contains(&"mcp(alexandria:*)") && allow.contains(&"mcp(docs_http:*)"));
+        assert!(deny.contains(&"mcp(*)") && deny.contains(&"write_file(*)"));
+        assert_eq!(
+            agy_json["mcpServers"]["alexandria"]["headers"]["Authorization"],
+            "Bearer cap-tok-123"
+        );
+        assert!(agy_json["mcpServers"]["docs_http"].get("headers").is_none());
     }
 }

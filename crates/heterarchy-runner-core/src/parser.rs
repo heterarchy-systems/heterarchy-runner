@@ -1,6 +1,13 @@
 //! Output parsers, live SSE event projection (`LiveCliStreamProjector`),
 //! `agy` `transcript.jsonl` thinking tailing, and failure diagnostics.
 
+mod telemetry;
+
+pub use telemetry::{
+    ObservedRateLimitKind, extract_rate_limit_detail_from_text, is_quota_exhausted_diagnostic,
+    is_rate_limited_diagnostic, merge_rate_limit_details,
+};
+
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -9,11 +16,16 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+pub(crate) use self::telemetry::resolve_cli_failure;
+use self::telemetry::{
+    ObservedRateLimitSignal, UsageReceiptAccumulator, classify_failure_detailed,
+    observe_rate_limit_json,
+};
 use crate::types::{
-    CliActionKind, CliErrorCode, CliEventMetadata, CliLiveEvent, CliProvider, ExecutionStatus,
-    MAX_CLI_EVENTS, MAX_CLI_REPLY_CHARS, MAX_CLI_STDOUT_BYTES, MAX_CLI_SUMMARY_CHARS,
-    MAX_STREAM_DETAIL_CHARS, MAX_STREAM_TEXT_PREVIEW_CHARS, truncate_prefix_chars,
-    truncate_suffix_chars,
+    CliActionKind, CliErrorCode, CliEventMetadata, CliExecutionUsageReceipt, CliLiveEvent,
+    CliProvider, CliRateLimitDetail, ExecutionStatus, MAX_CLI_EVENTS, MAX_CLI_REPLY_CHARS,
+    MAX_CLI_STDOUT_BYTES, MAX_CLI_SUMMARY_CHARS, MAX_STREAM_DETAIL_CHARS,
+    MAX_STREAM_TEXT_PREVIEW_CHARS, truncate_prefix_chars, truncate_suffix_chars,
 };
 
 const EXACT_ACTION_MAP: [(&str, CliActionKind, &str); 38] = [
@@ -108,7 +120,7 @@ const TIMEOUT_MARKERS: [&str; 3] = ["print timeout", "timed out", "timeout excee
 pub struct ReplyLimitExceeded;
 
 /// Parsed final summary extracted from captured CLI stdout and `agy` transcript.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CliParsedOutput {
     pub reply: Option<String>,
     pub reasoning_summary: Option<String>,
@@ -116,9 +128,14 @@ pub struct CliParsedOutput {
     pub diagnostic: Option<String>,
     pub has_error_event: bool,
     pub terminal_success: bool,
+    pub rate_limit: Option<CliRateLimitDetail>,
+    pub rate_limit_kind: Option<ObservedRateLimitKind>,
+    pub usage_receipt: Option<CliExecutionUsageReceipt>,
+    pub provider_session_id: Option<String>,
 }
 
-/// Extract non-empty `codex` final reply, reasoning summary, and event metadata.
+/// Extract non-empty `codex` final reply, reasoning summary, usage receipt,
+/// rate-limit detail, and event metadata.
 ///
 /// # Errors
 /// Returns [`ReplyLimitExceeded`] if the assembled assistant reply exceeds
@@ -131,17 +148,26 @@ pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitEx
     let mut events = Vec::new();
     let mut has_error_event = false;
     let mut terminal_success = false;
+    let mut rate_limit_signal = ObservedRateLimitSignal::default();
+    let mut usage = UsageReceiptAccumulator::default();
+    let mut provider_session_id: Option<String> = None;
 
     for event in json_objects(stdout) {
         let Some(event_type) = event.get("type").and_then(Value::as_str) else {
             continue;
         };
+        if event_type == "thread.started" || provider_session_id.is_none() {
+            provider_session_id =
+                string_field(&event, &["thread_id", "session_id"]).or(provider_session_id);
+        }
         let empty = Map::new();
         let item = event
             .get("item")
             .and_then(Value::as_object)
             .unwrap_or(&empty);
         let item_type = item.get("type").and_then(Value::as_str);
+
+        usage.fold_codex_event(&event, event_type);
 
         if events.len() < MAX_CLI_EVENTS {
             let status = event
@@ -159,6 +185,7 @@ pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitEx
         if matches!(event_type, "error" | "turn.failed") {
             has_error_event = true;
             diagnostic = extract_diagnostic_str(&event).or(diagnostic);
+            rate_limit_signal.merge(observe_rate_limit_json(&event));
         }
         if event_type == "turn.completed" {
             let terminal_status = string_field(&event, &["status"]);
@@ -168,6 +195,7 @@ pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitEx
             ) {
                 has_error_event = true;
                 diagnostic = extract_diagnostic_str(&event).or(diagnostic);
+                rate_limit_signal.merge(observe_rate_limit_json(&event));
             } else {
                 terminal_success = true;
             }
@@ -211,6 +239,10 @@ pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitEx
         diagnostic,
         has_error_event,
         terminal_success,
+        rate_limit: rate_limit_signal.detail,
+        rate_limit_kind: rate_limit_signal.kind,
+        usage_receipt: usage.finish(),
+        provider_session_id,
     })
 }
 
@@ -225,6 +257,8 @@ struct AgyParseState {
     events: Vec<CliEventMetadata>,
     has_error_event: bool,
     terminal_success: bool,
+    rate_limit_signal: ObservedRateLimitSignal,
+    usage: UsageReceiptAccumulator,
 }
 
 impl AgyParseState {
@@ -240,6 +274,9 @@ impl AgyParseState {
             .get("result")
             .and_then(Value::as_object)
             .unwrap_or(event);
+
+        self.usage
+            .fold_agy_event(event, &event_type, step_update, result_obj);
 
         self.conversation_id = string_field(event, &["conversation_id"])
             .or_else(|| string_field(step_update, &["conversation_id"]))
@@ -267,6 +304,7 @@ impl AgyParseState {
         if matches!(event_type.as_str(), "error" | "turn.failed") {
             self.has_error_event = true;
             self.diagnostic = extract_diagnostic_str(event).or_else(|| self.diagnostic.take());
+            self.rate_limit_signal.merge(observe_rate_limit_json(event));
         }
         if event_type == "step_update" && step_type == Some("thinking") {
             append_unique_thought(
@@ -282,11 +320,11 @@ impl AgyParseState {
             }
         }
         if event_type == "result" {
-            self.fold_result_event(result_obj);
+            self.fold_result_event(event, result_obj);
         }
     }
 
-    fn fold_result_event(&mut self, result_obj: &Map<String, Value>) {
+    fn fold_result_event(&mut self, event: &Map<String, Value>, result_obj: &Map<String, Value>) {
         self.reply = string_field(result_obj, &["response"]).or_else(|| self.reply.take());
         append_unique_thought(
             &mut self.summary_parts,
@@ -305,6 +343,7 @@ impl AgyParseState {
         {
             self.has_error_event = true;
             self.diagnostic = error_text.or_else(|| self.diagnostic.take());
+            self.rate_limit_signal.merge(observe_rate_limit_json(event));
         } else if self.reply.is_some()
             || (result_status == "success"
                 && (self.step_reply.is_some() || !self.delta_chunks.is_empty()))
@@ -389,6 +428,10 @@ fn parse_agy_output_inner(
         diagnostic: state.diagnostic,
         has_error_event: state.has_error_event,
         terminal_success: state.terminal_success,
+        rate_limit: state.rate_limit_signal.detail,
+        rate_limit_kind: state.rate_limit_signal.kind,
+        usage_receipt: state.usage.finish(),
+        provider_session_id: state.conversation_id,
     })
 }
 
@@ -401,6 +444,9 @@ struct ClaudeParseState {
     events: Vec<CliEventMetadata>,
     has_error_event: bool,
     terminal_success: bool,
+    rate_limit_signal: ObservedRateLimitSignal,
+    usage: UsageReceiptAccumulator,
+    session_id: Option<String>,
 }
 
 impl ClaudeParseState {
@@ -409,6 +455,9 @@ impl ClaudeParseState {
             return;
         };
         let subtype = event.get("subtype").and_then(Value::as_str);
+
+        self.usage.fold_claude_event(event, event_type);
+        self.session_id = string_field(event, &["session_id"]).or_else(|| self.session_id.take());
 
         if self.events.len() < MAX_CLI_EVENTS {
             let item_type = subtype.map(str::to_owned).or_else(|| {
@@ -427,6 +476,10 @@ impl ClaudeParseState {
             "error" => {
                 self.has_error_event = true;
                 self.diagnostic = extract_diagnostic_str(event).or_else(|| self.diagnostic.take());
+                self.rate_limit_signal.merge(observe_rate_limit_json(event));
+            }
+            "rate_limit_event" => {
+                self.rate_limit_signal.merge(observe_rate_limit_json(event));
             }
             "assistant" => self.fold_assistant_event(event),
             "result" => self.fold_result_event(event, subtype),
@@ -464,7 +517,12 @@ impl ClaudeParseState {
             .get("is_error")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let result_text = string_field(event, &["result"]);
+        let result_text = string_field(event, &["result"]).or_else(|| {
+            event
+                .get("structured_output")
+                .filter(|val| !val.is_null())
+                .and_then(|val| serde_json::to_string(val).ok())
+        });
         let errors_diag = extract_claude_errors_array(event);
         let subtype_is_error =
             subtype.is_some_and(|s| s.starts_with("error") || matches!(s, "failed" | "cancelled"));
@@ -474,6 +532,7 @@ impl ClaudeParseState {
                 .or_else(|| extract_diagnostic_str(event))
                 .or(result_text)
                 .or_else(|| self.diagnostic.take());
+            self.rate_limit_signal.merge(observe_rate_limit_json(event));
         } else if let Some(text) = result_text {
             self.final_result = Some(text);
             self.terminal_success = true;
@@ -510,13 +569,21 @@ pub fn parse_claude_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitE
         return Err(ReplyLimitExceeded);
     }
 
+    let rejected_without_success =
+        !state.terminal_success && state.rate_limit_signal.kind.is_some();
+    let has_error_event = state.has_error_event || rejected_without_success;
+
     Ok(CliParsedOutput {
         reply,
         reasoning_summary: join_bounded_summaries(&state.summary_parts),
         events: state.events,
         diagnostic: state.diagnostic,
-        has_error_event: state.has_error_event,
+        has_error_event,
         terminal_success: state.terminal_success,
+        rate_limit: state.rate_limit_signal.detail,
+        rate_limit_kind: state.rate_limit_signal.kind,
+        usage_receipt: state.usage.finish(),
+        provider_session_id: state.session_id,
     })
 }
 
@@ -1251,16 +1318,7 @@ pub fn is_timeout_diagnostic(diagnostic: Option<&str>) -> bool {
 /// Map raw CLI failure diagnostics to `(ExecutionStatus, CliErrorCode)`.
 #[must_use]
 pub fn classify_cli_failure(diagnostic: Option<&str>) -> (ExecutionStatus, CliErrorCode) {
-    if is_auth_diagnostic(diagnostic) {
-        return (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired);
-    }
-    if is_route_diagnostic(diagnostic) {
-        return (ExecutionStatus::Failed, CliErrorCode::CliRouteUnavailable);
-    }
-    if is_timeout_diagnostic(diagnostic) {
-        return (ExecutionStatus::Failed, CliErrorCode::CliTimeout);
-    }
-    (ExecutionStatus::Failed, CliErrorCode::CliFailed)
+    classify_failure_detailed(diagnostic, None)
 }
 
 fn json_objects(stdout: &[u8]) -> impl Iterator<Item = Map<String, Value>> + '_ {
@@ -1880,6 +1938,258 @@ mod tests {
             parse_claude_output(oversized.as_bytes()),
             Err(ReplyLimitExceeded)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn r4_rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() -> TestResult {
+        // Codex structured usage_limit_reached + resets_at + resets_in_seconds.
+        let codex_quota = concat!(
+            r#"{"type":"error","error":{"type":"usage_limit_reached","message":"You have hit your 5-hour usage limit.","resets_at":1795305600,"resets_in_seconds":3600,"window_kind":"five_hour"}}"#,
+            "\n"
+        );
+        let parsed_codex = parse_codex_output(codex_quota.as_bytes()).map_err(|_| "reply limit")?;
+        assert_eq!(
+            parsed_codex.rate_limit,
+            Some(CliRateLimitDetail {
+                retry_after_sec: Some(3_600),
+                resets_at_sec: Some(1_795_305_600),
+                window_kind: Some("five_hour".to_owned()),
+            })
+        );
+        assert_eq!(
+            classify_failure_detailed(
+                parsed_codex.diagnostic.as_deref(),
+                parsed_codex.rate_limit_kind
+            ),
+            (
+                ExecutionStatus::Unavailable,
+                CliErrorCode::CliQuotaExhausted
+            )
+        );
+
+        // Textual 429 rate-limit boundary vs false-positive numeric substrings ("14290").
+        assert_eq!(
+            classify_cli_failure(Some(
+                "HTTP 429 Too Many Requests; Retry-After: 45s (requests per minute)"
+            )),
+            (ExecutionStatus::Unavailable, CliErrorCode::CliRateLimited)
+        );
+        assert_eq!(
+            extract_rate_limit_detail_from_text(Some(
+                "HTTP 429 Too Many Requests; try again in 2m 30s (requests per minute)"
+            )),
+            Some(CliRateLimitDetail {
+                retry_after_sec: Some(150),
+                resets_at_sec: None,
+                window_kind: Some("requests_per_minute".to_owned()),
+            })
+        );
+        assert_eq!(
+            classify_cli_failure(Some("compilation error at line 14290")),
+            (ExecutionStatus::Failed, CliErrorCode::CliFailed)
+        );
+
+        assert_claude_and_agy_rate_limit_fixtures()
+    }
+
+    fn assert_claude_and_agy_rate_limit_fixtures() -> TestResult {
+        // Claude rejected rate_limit_event upgrades generic error result to CliQuotaExhausted.
+        let claude_rejected = concat!(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795309200,"rateLimitType":"five_hour"}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Request blocked"}"#,
+            "\n"
+        );
+        let parsed_claude =
+            parse_claude_output(claude_rejected.as_bytes()).map_err(|_| "reply limit")?;
+        assert!(parsed_claude.has_error_event);
+        assert_eq!(
+            parsed_claude.rate_limit,
+            Some(CliRateLimitDetail {
+                retry_after_sec: None,
+                resets_at_sec: Some(1_795_309_200),
+                window_kind: Some("five_hour".to_owned()),
+            })
+        );
+        assert_eq!(
+            classify_failure_detailed(
+                parsed_claude.diagnostic.as_deref(),
+                parsed_claude.rate_limit_kind
+            ),
+            (
+                ExecutionStatus::Unavailable,
+                CliErrorCode::CliQuotaExhausted
+            )
+        );
+
+        // Claude allowed rate_limit_event must NOT taint unrelated failures.
+        let claude_allowed_fail = concat!(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1795309200,"rateLimitType":"five_hour"}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"syntax error"}"#,
+            "\n"
+        );
+        let parsed_allowed =
+            parse_claude_output(claude_allowed_fail.as_bytes()).map_err(|_| "reply limit")?;
+        assert_eq!(parsed_allowed.rate_limit, None);
+        assert_eq!(parsed_allowed.rate_limit_kind, None);
+
+        // AGY RESOURCE_EXHAUSTED with RFC3339 reset_time and quota_bucket.
+        let agy_exhausted = concat!(
+            r#"{"event":"result","result":{"status":"ERROR","error_code":"RESOURCE_EXHAUSTED","error":"Model quota exhausted; resets at 2026-11-22T00:00:00Z","retry_after_seconds":90,"quota_bucket":"gemini-5h"}}"#,
+            "\n"
+        );
+        let parsed_agy =
+            parse_agy_output(agy_exhausted.as_bytes(), None).map_err(|_| "reply limit")?;
+        let merged_agy = merge_rate_limit_details(
+            parsed_agy.rate_limit.clone(),
+            extract_rate_limit_detail_from_text(parsed_agy.diagnostic.as_deref()),
+        );
+        assert_eq!(
+            merged_agy,
+            Some(CliRateLimitDetail {
+                retry_after_sec: Some(90),
+                resets_at_sec: Some(1_795_305_600),
+                window_kind: Some("gemini-5h".to_owned()),
+            })
+        );
+        assert_eq!(
+            classify_failure_detailed(parsed_agy.diagnostic.as_deref(), parsed_agy.rate_limit_kind),
+            (
+                ExecutionStatus::Unavailable,
+                CliErrorCode::CliQuotaExhausted
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r4_usage_receipt_parsers_extract_model_tokens_cache_tools_and_cost_for_all_providers()
+    -> TestResult {
+        // Codex: accumulates multi-turn usage and counts only non-message/non-reasoning completed items.
+        let codex_stream = concat!(
+            r#"{"type":"thread.started","thread_id":"t-1","model":"gpt-6.2-astra"}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"i-1","type":"command_execution","command":"ls"}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"i-2","type":"reasoning","text":"checking"}}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":600,"output_tokens":200,"reasoning_tokens":80}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"i-3","type":"file_change","path":"src/lib.rs"}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"i-4","type":"agent_message","text":"All done"}}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":500,"input_tokens_details":{"cached_tokens":400},"output_tokens":150,"output_tokens_details":{"reasoning_tokens":40}}}"#,
+            "\n"
+        );
+        let codex = parse_codex_output(codex_stream.as_bytes()).map_err(|_| "reply limit")?;
+        assert_eq!(
+            codex.usage_receipt,
+            Some(CliExecutionUsageReceipt {
+                observed_model_id: Some("gpt-6.2-astra".to_owned()),
+                input_tokens: Some(1_500),
+                cached_input_tokens: Some(1_000),
+                output_tokens: Some(350),
+                reasoning_tokens: Some(120),
+                tool_call_count: 2,
+                total_cost_usd: None,
+            })
+        );
+
+        // Claude: assistant message overrides init model, deduplicates tool_use IDs, and uses authoritative result.usage.
+        let claude_stream = concat!(
+            r#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5"}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"msg-1","model":"claude-opus-5-5","usage":{"input_tokens":400,"cache_read_input_tokens":1000,"output_tokens":50},"content":[{"type":"tool_use","id":"tu-1","name":"Read"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"msg-1","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"tu-1","name":"Read"},{"type":"tool_use","id":"tu-2","name":"Bash"}]}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Done","total_cost_usd":0.0425,"usage":{"input_tokens":900,"cache_read_input_tokens":3200,"output_tokens":410}}"#,
+            "\n"
+        );
+        let claude = parse_claude_output(claude_stream.as_bytes()).map_err(|_| "reply limit")?;
+        assert_eq!(
+            claude.usage_receipt,
+            Some(CliExecutionUsageReceipt {
+                observed_model_id: Some("claude-opus-5-5".to_owned()),
+                input_tokens: Some(900),
+                cached_input_tokens: Some(3_200),
+                output_tokens: Some(410),
+                reasoning_tokens: None,
+                tool_call_count: 2,
+                total_cost_usd: Some(0.0425),
+            })
+        );
+
+        // AGY: deduplicates ACTIVE + DONE tool step_index and extracts result usage & cost.
+        let agy_stream = concat!(
+            r#"{"event":"init","conversation_id":"11111111-2222-4333-8444-555555555555","init":{"model":"gemini-4-carbon"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"status":"ACTIVE","tool_name":"read_file"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"status":"DONE","tool_name":"read_file"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","model":"gemini-4-hydrogen","response":"Shipped","total_cost_usd":0.015,"usage":{"promptTokenCount":2000,"cachedContentTokenCount":1500,"candidatesTokenCount":300,"thoughtsTokenCount":110}}}"#,
+            "\n"
+        );
+        let agy = parse_agy_output(agy_stream.as_bytes(), None).map_err(|_| "reply limit")?;
+        assert_eq!(
+            agy.usage_receipt,
+            Some(CliExecutionUsageReceipt {
+                observed_model_id: Some("gemini-4-hydrogen".to_owned()),
+                input_tokens: Some(2_000),
+                cached_input_tokens: Some(1_500),
+                output_tokens: Some(300),
+                reasoning_tokens: Some(110),
+                tool_call_count: 1,
+                total_cost_usd: Some(0.015),
+            })
+        );
+        assert_eq!(
+            agy.provider_session_id.as_deref(),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parsers_extract_provider_session_ids_and_claude_structured_output() -> TestResult {
+        let codex = parse_codex_output(
+            concat!(
+                r#"{"type":"thread.started","thread_id":"codex-thread-77"}"#,
+                "\n",
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#,
+                "\n"
+            )
+            .as_bytes(),
+        )
+        .map_err(|_| "reply limit")?;
+        assert_eq!(
+            codex.provider_session_id.as_deref(),
+            Some("codex-thread-77")
+        );
+
+        let claude = parse_claude_output(
+            concat!(
+                r#"{"type":"system","subtype":"init","session_id":"claude-sess-99"}"#,
+                "\n",
+                r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"verdict":"PASS","score":10}}"#,
+                "\n"
+            )
+            .as_bytes(),
+        )
+        .map_err(|_| "reply limit")?;
+        assert_eq!(
+            claude.provider_session_id.as_deref(),
+            Some("claude-sess-99")
+        );
+        assert!(claude.terminal_success);
+        let parsed_json: serde_json::Value =
+            serde_json::from_str(claude.reply.as_deref().ok_or("missing structured reply")?)?;
+        assert_eq!(parsed_json["verdict"], "PASS");
+        assert_eq!(parsed_json["score"], 10);
         Ok(())
     }
 }
