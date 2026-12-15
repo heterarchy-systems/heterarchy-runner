@@ -365,7 +365,15 @@ pub fn parse_agy_output(
     stdout: &[u8],
     agy_home_dir: Option<&Path>,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
-    parse_agy_output_inner(stdout, agy_home_dir, false)
+    parse_agy_output_inner(stdout, agy_home_dir, None, false)
+}
+
+pub(crate) fn parse_agy_output_with_gemini_dir(
+    stdout: &[u8],
+    agy_home_dir: Option<&Path>,
+    agy_gemini_dir: Option<&Path>,
+) -> Result<CliParsedOutput, ReplyLimitExceeded> {
+    parse_agy_output_inner(stdout, agy_home_dir, agy_gemini_dir, false)
 }
 
 /// Extract `agy` output after timeout or background-idle interruption, recovering any
@@ -379,12 +387,21 @@ pub fn parse_agy_recovery_output(
     stdout: &[u8],
     agy_home_dir: Option<&Path>,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
-    parse_agy_output_inner(stdout, agy_home_dir, true)
+    parse_agy_output_inner(stdout, agy_home_dir, None, true)
+}
+
+pub(crate) fn parse_agy_recovery_output_with_gemini_dir(
+    stdout: &[u8],
+    agy_home_dir: Option<&Path>,
+    agy_gemini_dir: Option<&Path>,
+) -> Result<CliParsedOutput, ReplyLimitExceeded> {
+    parse_agy_output_inner(stdout, agy_home_dir, agy_gemini_dir, true)
 }
 
 fn parse_agy_output_inner(
     stdout: &[u8],
     agy_home_dir: Option<&Path>,
+    agy_gemini_dir: Option<&Path>,
     recover_transcript_reply: bool,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
     let mut state = AgyParseState::default();
@@ -393,8 +410,12 @@ fn parse_agy_output_inner(
     }
 
     if state.summary_parts.is_empty() {
-        let (transcript_thoughts, _) =
-            read_agy_conversation_thinking(state.conversation_id.as_deref(), 0, agy_home_dir);
+        let (transcript_thoughts, _) = read_agy_conversation_thinking_with_gemini_dir(
+            state.conversation_id.as_deref(),
+            0,
+            agy_home_dir,
+            agy_gemini_dir,
+        );
         for thought in transcript_thoughts {
             append_unique_thought(&mut state.summary_parts, Some(thought));
         }
@@ -410,8 +431,11 @@ fn parse_agy_output_inner(
     };
     let mut final_reply = state.reply.or(state.step_reply).or(delta_reply);
     if recover_transcript_reply && final_reply.is_none() {
-        final_reply =
-            read_agy_terminal_planner_reply(state.conversation_id.as_deref(), agy_home_dir);
+        final_reply = read_agy_terminal_planner_reply_with_gemini_dir(
+            state.conversation_id.as_deref(),
+            agy_home_dir,
+            agy_gemini_dir,
+        );
     }
 
     if final_reply
@@ -656,6 +680,7 @@ fn extract_claude_errors_array(event: &Map<String, Value>) -> Option<String> {
 pub struct LiveCliStreamProjector {
     provider: CliProvider,
     agy_home_dir: Option<PathBuf>,
+    agy_gemini_dir: Option<PathBuf>,
     agy_conversation_id: Option<String>,
     agy_transcript_offset: u64,
     agy_task_log_bytes: u64,
@@ -673,6 +698,7 @@ impl LiveCliStreamProjector {
         Self {
             provider,
             agy_home_dir,
+            agy_gemini_dir: None,
             agy_conversation_id: None,
             agy_transcript_offset: 0,
             agy_task_log_bytes: 0,
@@ -682,6 +708,14 @@ impl LiveCliStreamProjector {
             agy_has_stdout_reply: false,
             agy_has_terminal_transcript_reply: false,
         }
+    }
+
+    /// Attach an isolated AGY `--gemini_dir` root checked ahead of `agy_home_dir/.gemini`
+    /// when tailing `transcript.jsonl` and task logs.
+    #[must_use]
+    pub fn with_agy_gemini_dir(mut self, agy_gemini_dir: Option<PathBuf>) -> Self {
+        self.agy_gemini_dir = agy_gemini_dir;
+        self
     }
 
     /// Decode and project one raw stdout JSONL line using accumulated stream state.
@@ -745,9 +779,10 @@ impl LiveCliStreamProjector {
         {
             return true;
         }
-        if read_agy_terminal_planner_reply(
+        if read_agy_terminal_planner_reply_with_gemini_dir(
             self.agy_conversation_id.as_deref(),
             self.agy_home_dir.as_deref(),
+            self.agy_gemini_dir.as_deref(),
         )
         .is_some()
         {
@@ -773,14 +808,18 @@ impl LiveCliStreamProjector {
             .or_else(|| self.agy_conversation_id.clone());
         self.agy_conversation_id.clone_from(&cid);
         let prev_offset = self.agy_transcript_offset;
-        let (new_thoughts, next_offset) = read_agy_conversation_thinking(
+        let (new_thoughts, next_offset) = read_agy_conversation_thinking_with_gemini_dir(
             cid.as_deref(),
             self.agy_transcript_offset,
             self.agy_home_dir.as_deref(),
+            self.agy_gemini_dir.as_deref(),
         );
         self.agy_transcript_offset = next_offset;
-        let next_task_bytes =
-            measure_agy_task_log_bytes(cid.as_deref(), self.agy_home_dir.as_deref());
+        let next_task_bytes = measure_agy_task_log_bytes_with_gemini_dir(
+            cid.as_deref(),
+            self.agy_home_dir.as_deref(),
+            self.agy_gemini_dir.as_deref(),
+        );
         let task_bytes_advanced = next_task_bytes > self.agy_task_log_bytes;
         self.agy_task_log_bytes = self.agy_task_log_bytes.max(next_task_bytes);
         let offset_advanced = (next_offset > prev_offset) || task_bytes_advanced;
@@ -1073,10 +1112,21 @@ pub fn read_agy_conversation_thinking(
     byte_offset: u64,
     home_dir: Option<&Path>,
 ) -> (Vec<String>, u64) {
+    read_agy_conversation_thinking_with_gemini_dir(conversation_id, byte_offset, home_dir, None)
+}
+
+fn read_agy_conversation_thinking_with_gemini_dir(
+    conversation_id: Option<&str>,
+    byte_offset: u64,
+    home_dir: Option<&Path>,
+    gemini_dir: Option<&Path>,
+) -> (Vec<String>, u64) {
     let Some(raw_cid) = conversation_id else {
         return (Vec::new(), byte_offset);
     };
-    let Some(transcript_path) = resolve_agy_transcript_path(raw_cid, home_dir) else {
+    let Some(transcript_path) =
+        resolve_agy_transcript_path_with_gemini_dir(raw_cid, home_dir, gemini_dir)
+    else {
         return (Vec::new(), byte_offset);
     };
     let Ok(mut file) = File::open(transcript_path) else {
@@ -1099,38 +1149,55 @@ pub fn read_agy_conversation_thinking(
     (thoughts, next_offset)
 }
 
-fn resolve_agy_transcript_path(conversation_id: &str, home_dir: Option<&Path>) -> Option<PathBuf> {
+fn resolve_agy_transcript_path_with_gemini_dir(
+    conversation_id: &str,
+    home_dir: Option<&Path>,
+    gemini_dir: Option<&Path>,
+) -> Option<PathBuf> {
     let parsed = Uuid::parse_str(conversation_id.trim()).ok()?;
     let canonical_id = parsed.hyphenated().to_string();
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(gdir) = gemini_dir {
+        for sub in ["antigravity-cli", "antigravity"] {
+            candidates.push(
+                gdir.join(sub)
+                    .join("brain")
+                    .join(&canonical_id)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+            );
+        }
+    }
     let env_home;
     let base_home = if let Some(dir) = home_dir {
-        dir
+        Some(dir)
     } else {
         env_home = std::env::var_os("HOME").map(PathBuf::from);
-        env_home.as_deref()?
+        env_home.as_deref()
     };
-    let candidates = [
-        base_home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("brain")
-            .join(&canonical_id)
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl"),
-        base_home
-            .join(".gemini")
-            .join("antigravity")
-            .join("brain")
-            .join(&canonical_id)
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl"),
-    ];
+    if let Some(base_home) = base_home {
+        for sub in ["antigravity-cli", "antigravity"] {
+            candidates.push(
+                base_home
+                    .join(".gemini")
+                    .join(sub)
+                    .join("brain")
+                    .join(&canonical_id)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+            );
+        }
+    }
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
-fn measure_agy_task_log_bytes(conversation_id: Option<&str>, home_dir: Option<&Path>) -> u64 {
+fn measure_agy_task_log_bytes_with_gemini_dir(
+    conversation_id: Option<&str>,
+    home_dir: Option<&Path>,
+    gemini_dir: Option<&Path>,
+) -> u64 {
     const MAX_SCANNED_TASK_LOGS: usize = 64;
     let Some(raw_cid) = conversation_id else {
         return 0;
@@ -1139,32 +1206,38 @@ fn measure_agy_task_log_bytes(conversation_id: Option<&str>, home_dir: Option<&P
         return 0;
     };
     let canonical_id = parsed.hyphenated().to_string();
+    let mut task_dirs = Vec::with_capacity(4);
+    if let Some(gdir) = gemini_dir {
+        for sub in ["antigravity-cli", "antigravity"] {
+            task_dirs.push(
+                gdir.join(sub)
+                    .join("brain")
+                    .join(&canonical_id)
+                    .join(".system_generated")
+                    .join("tasks"),
+            );
+        }
+    }
     let env_home;
     let base_home = if let Some(dir) = home_dir {
-        dir
+        Some(dir)
     } else {
         env_home = std::env::var_os("HOME").map(PathBuf::from);
-        let Some(dir) = env_home.as_deref() else {
-            return 0;
-        };
-        dir
+        env_home.as_deref()
     };
-    let task_dirs = [
-        base_home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("brain")
-            .join(&canonical_id)
-            .join(".system_generated")
-            .join("tasks"),
-        base_home
-            .join(".gemini")
-            .join("antigravity")
-            .join("brain")
-            .join(&canonical_id)
-            .join(".system_generated")
-            .join("tasks"),
-    ];
+    if let Some(base_home) = base_home {
+        for sub in ["antigravity-cli", "antigravity"] {
+            task_dirs.push(
+                base_home
+                    .join(".gemini")
+                    .join(sub)
+                    .join("brain")
+                    .join(&canonical_id)
+                    .join(".system_generated")
+                    .join("tasks"),
+            );
+        }
+    }
     let mut total: u64 = 0;
     for dir in task_dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1196,8 +1269,17 @@ pub fn read_agy_terminal_planner_reply(
     conversation_id: Option<&str>,
     home_dir: Option<&Path>,
 ) -> Option<String> {
+    read_agy_terminal_planner_reply_with_gemini_dir(conversation_id, home_dir, None)
+}
+
+fn read_agy_terminal_planner_reply_with_gemini_dir(
+    conversation_id: Option<&str>,
+    home_dir: Option<&Path>,
+    gemini_dir: Option<&Path>,
+) -> Option<String> {
     let raw_cid = conversation_id?;
-    let transcript_path = resolve_agy_transcript_path(raw_cid, home_dir)?;
+    let transcript_path =
+        resolve_agy_transcript_path_with_gemini_dir(raw_cid, home_dir, gemini_dir)?;
     let mut file = File::open(transcript_path).ok()?;
     let cap = u64::try_from(MAX_CLI_STDOUT_BYTES).unwrap_or(u64::MAX);
     let len = file.metadata().map_or(0, |meta| meta.len());

@@ -26,10 +26,12 @@ use crate::command::{
     normalize_reasoning_effect_with_policy,
 };
 use crate::parser::{
-    LiveCliStreamProjector, is_timeout_diagnostic, parse_agy_output, parse_claude_output,
-    resolve_cli_failure,
+    LiveCliStreamProjector, is_timeout_diagnostic, parse_agy_output_with_gemini_dir,
+    parse_claude_output, resolve_cli_failure,
 };
-use crate::path_guard::{TempIsolatedCwd, TempMcpConfigFile, validate_image_paths_with_excluded};
+use crate::path_guard::{
+    TempAgyGeminiDir, TempIsolatedCwd, TempMcpConfigFile, validate_image_paths_with_excluded,
+};
 use crate::process::{
     AGY_TRANSCRIPT_POLL_INTERVAL, AgyIdleWatchdog, ChildProcessMeta, ChildTimingConfig,
     DEFAULT_AGY_IDLE_AFTER_RESPONSE_MS, DEFAULT_AGY_IDLE_STALL_MS, DEFAULT_TERMINATION_GRACE_MS,
@@ -37,9 +39,10 @@ use crate::process::{
     ProcessOwnershipIdentity, READ_CHUNK_BYTES, SpawnedProcessHandle, StreamOutboundEvent,
     TerminationReason, build_bounded_stderr_diagnostic, build_child_response, build_error_response,
     check_leader_exited_blocking, current_system_boot_id, exit_code_from_status,
-    format_agy_idle_stall_diagnostic, inject_mcp_bridge_env_if_needed, materialize_temp_mcp_config,
-    resolve_binary_for_run, resolve_effective_cwd, spawn_group_isolated_with_stdio,
-    supervise_cli_run, terminate_owned_group, try_recover_agy_completed_response,
+    format_agy_idle_stall_diagnostic, inject_mcp_bridge_env_if_needed,
+    materialize_temp_agy_gemini_dir, materialize_temp_mcp_config, resolve_binary_for_run,
+    resolve_effective_cwd, spawn_group_isolated_with_stdio, supervise_cli_run,
+    terminate_owned_group, try_recover_agy_completed_response,
 };
 use crate::types::{
     ApprovalMode, CliErrorCode, CliEventMetadata, CliProvider, CliRunRequest, CliRunResponse,
@@ -166,6 +169,7 @@ pub(super) struct LiveWarmProcess {
     pub(super) effective_cwd: PathBuf,
     pub(super) temp_cwd_guard: Option<TempIsolatedCwd>,
     pub(super) temp_mcp_config_guard: Option<TempMcpConfigFile>,
+    pub(super) temp_agy_gemini_dir_guard: Option<TempAgyGeminiDir>,
     pub(super) agy_home_dir: Option<PathBuf>,
     pub(super) codex_thread_id: Option<String>,
     pub(super) next_rpc_id: u64,
@@ -173,6 +177,12 @@ pub(super) struct LiveWarmProcess {
 }
 
 impl LiveWarmProcess {
+    pub(super) fn agy_gemini_dir(&self) -> Option<&Path> {
+        self.temp_agy_gemini_dir_guard
+            .as_ref()
+            .map(TempAgyGeminiDir::path)
+    }
+
     pub(super) async fn write_bytes(&mut self, payload: &[u8]) -> std::io::Result<()> {
         self.stdin_tx.write_all(payload).await?;
         self.stdin_tx.flush().await
@@ -204,6 +214,7 @@ impl LiveWarmProcess {
             stderr_rx,
             temp_cwd_guard,
             temp_mcp_config_guard,
+            temp_agy_gemini_dir_guard,
             ..
         } = self;
         drop(stdin_tx);
@@ -229,6 +240,7 @@ impl LiveWarmProcess {
             };
             let confirmed = termination.is_ok() && status.is_some();
             drop(handle);
+            drop(temp_agy_gemini_dir_guard);
             drop(temp_mcp_config_guard);
             drop(temp_cwd_guard);
             (confirmed, status)
@@ -1307,7 +1319,8 @@ async fn run_stream_json_turn(
     let mut stderr_buf = Vec::new();
     let mut err_chunk = vec![0_u8; READ_CHUNK_BYTES];
     let mut stderr_eof = false;
-    let mut projector = LiveCliStreamProjector::new(request.provider, proc.agy_home_dir.clone());
+    let mut projector = LiveCliStreamProjector::new(request.provider, proc.agy_home_dir.clone())
+        .with_agy_gemini_dir(proc.agy_gemini_dir().map(Path::to_path_buf));
     let mut live_seq: u64 = 0;
 
     let mut timeout_sleep = request
@@ -1514,7 +1527,11 @@ fn finalize_stream_json_warm_response(
 ) -> CliRunResponse {
     let meta = warm_retained_meta(proc, spec.workspace_bound, started_at);
     let parsed = match request.provider {
-        CliProvider::Agy => parse_agy_output(turn_stdout, proc.agy_home_dir.as_deref()),
+        CliProvider::Agy => parse_agy_output_with_gemini_dir(
+            turn_stdout,
+            proc.agy_home_dir.as_deref(),
+            proc.agy_gemini_dir(),
+        ),
         CliProvider::Claude => parse_claude_output(turn_stdout),
         CliProvider::Codex => {
             return build_child_response(
@@ -1652,6 +1669,7 @@ fn finalize_stream_json_error(
             request,
             turn_stdout,
             proc.agy_home_dir.as_deref(),
+            proc.agy_gemini_dir(),
             reasoning_summary.clone(),
             "agy root turn completed prior to timeout".to_owned(),
             meta,
@@ -1698,6 +1716,7 @@ fn recover_warm_agy_if_ready(
         request,
         turn_stdout,
         proc.agy_home_dir.as_deref(),
+        proc.agy_gemini_dir(),
         projector_reasoning,
         diag_note,
         &meta,
@@ -1893,18 +1912,15 @@ async fn init_codex_warm_process(
     }
 }
 
-fn prepare_warm_spawn_env_and_argv(
+fn prepare_warm_spawn_env(
     request: &CliRunRequest,
     spec: &PreparedWarmSpec,
     effective_cwd: &Path,
     validated_env_ctx: &ValidatedEnvContext,
     options: &CliRunSupervisionOptions,
-    mcp_config_file: Option<&Path>,
-    resume_hint: Option<&str>,
 ) -> (
     std::collections::BTreeMap<String, std::ffi::OsString>,
     Option<PathBuf>,
-    Vec<std::ffi::OsString>,
 ) {
     let excluded_root = options.configured_excluded_build_root.as_deref();
     let bound_workspace = spec
@@ -1919,6 +1935,18 @@ fn prepare_warm_spawn_env_and_argv(
     );
     inject_mcp_bridge_env_if_needed(&mut child_env, request.provider, options);
     let agy_home_dir = child_env.get("HOME").map(PathBuf::from);
+    (child_env, agy_home_dir)
+}
+
+fn prepare_warm_spawn_argv(
+    request: &CliRunRequest,
+    spec: &PreparedWarmSpec,
+    options: &CliRunSupervisionOptions,
+    mcp_config_file: Option<&Path>,
+    agy_gemini_dir: Option<&Path>,
+    resume_hint: Option<&str>,
+) -> Vec<std::ffi::OsString> {
+    let excluded_root = options.configured_excluded_build_root.as_deref();
     let launch_opts = CliLaunchOptions {
         catalog_policy: options.catalog_policy.as_ref(),
         output_schema_file: None,
@@ -1928,8 +1956,9 @@ fn prepare_warm_spawn_env_and_argv(
             .flatten(),
         mounted_mcp_servers: &options.mounted_mcp_servers,
         mcp_config_file,
+        agy_gemini_dir,
     };
-    let argv = build_warm_cli_argv(
+    build_warm_cli_argv(
         request.provider,
         &request.model_id,
         &request.effect,
@@ -1939,8 +1968,7 @@ fn prepare_warm_spawn_env_and_argv(
         &spec.validated_image_paths,
         excluded_root,
         &launch_opts,
-    );
-    (child_env, agy_home_dir, argv)
+    )
 }
 
 async fn prepare_warm_temp_resources(
@@ -1988,6 +2016,73 @@ async fn prepare_warm_temp_resources(
     }
 }
 
+struct WarmSpawnResources {
+    effective_cwd: PathBuf,
+    temp_cwd_guard: Option<TempIsolatedCwd>,
+    temp_mcp_config_guard: Option<TempMcpConfigFile>,
+    temp_agy_gemini_dir_guard: Option<TempAgyGeminiDir>,
+    env_owned: std::collections::BTreeMap<String, std::ffi::OsString>,
+    agy_home_dir: Option<PathBuf>,
+    argv: Vec<std::ffi::OsString>,
+}
+
+async fn prepare_warm_spawn_resources(
+    request: &CliRunRequest,
+    spec: &PreparedWarmSpec,
+    validated_env_ctx: &ValidatedEnvContext,
+    options: &CliRunSupervisionOptions,
+    resume_hint: Option<&str>,
+    started_at: Instant,
+) -> Result<WarmSpawnResources, Box<CliRunResponse>> {
+    let (effective_cwd, temp_cwd_guard, temp_mcp_config_guard) =
+        prepare_warm_temp_resources(request, spec, options, started_at).await?;
+    let (env_owned, agy_home_dir) =
+        prepare_warm_spawn_env(request, spec, &effective_cwd, validated_env_ctx, options);
+    let temp_agy_gemini_dir_guard = match materialize_temp_agy_gemini_dir(
+        request.provider,
+        agy_home_dir.clone(),
+        options,
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err((status, code, diag)) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(temp_mcp_config_guard);
+                drop(temp_cwd_guard);
+            })
+            .await;
+            return Err(Box::new(build_error_response(
+                request,
+                spec.workspace_bound,
+                status,
+                code,
+                Some(diag),
+                started_at,
+            )));
+        }
+    };
+    let argv = prepare_warm_spawn_argv(
+        request,
+        spec,
+        options,
+        temp_mcp_config_guard.as_ref().map(TempMcpConfigFile::path),
+        temp_agy_gemini_dir_guard
+            .as_ref()
+            .map(TempAgyGeminiDir::path),
+        resume_hint,
+    );
+    Ok(WarmSpawnResources {
+        effective_cwd,
+        temp_cwd_guard,
+        temp_mcp_config_guard,
+        temp_agy_gemini_dir_guard,
+        env_owned,
+        agy_home_dir,
+        argv,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn spawn_warm_process(
     request: &CliRunRequest,
@@ -1999,18 +2094,23 @@ async fn spawn_warm_process(
     ledger_tx: Option<&mpsc::Sender<WarmLedgerEvent>>,
     started_at: Instant,
 ) -> Result<LiveWarmProcess, Box<CliRunResponse>> {
-    let (effective_cwd, temp_cwd_guard, temp_mcp_config_guard) =
-        prepare_warm_temp_resources(request, spec, options, started_at).await?;
-
-    let (env_owned, agy_home_dir, argv) = prepare_warm_spawn_env_and_argv(
+    let WarmSpawnResources {
+        effective_cwd,
+        temp_cwd_guard,
+        temp_mcp_config_guard,
+        temp_agy_gemini_dir_guard,
+        env_owned,
+        agy_home_dir,
+        argv,
+    } = prepare_warm_spawn_resources(
         request,
         spec,
-        &effective_cwd,
         validated_env_ctx,
         options,
-        temp_mcp_config_guard.as_ref().map(TempMcpConfigFile::path),
         resume_hint,
-    );
+        started_at,
+    )
+    .await?;
     let pipes = allocate_warm_child_pipes(request, spec.workspace_bound, started_at)?;
     let boot_id = current_system_boot_id().map_err(|err| {
         Box::new(build_error_response(
@@ -2042,6 +2142,7 @@ async fn spawn_warm_process(
         Ok(h) => h,
         Err(resp) => {
             let _ = tokio::task::spawn_blocking(move || {
+                drop(temp_agy_gemini_dir_guard);
                 drop(temp_mcp_config_guard);
                 drop(temp_cwd_guard);
             })
@@ -2070,6 +2171,7 @@ async fn spawn_warm_process(
         effective_cwd,
         temp_cwd_guard,
         temp_mcp_config_guard,
+        temp_agy_gemini_dir_guard,
         agy_home_dir,
         codex_thread_id: None,
         next_rpc_id: 1,

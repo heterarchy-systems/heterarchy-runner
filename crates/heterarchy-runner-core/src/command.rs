@@ -112,6 +112,7 @@ pub struct CliLaunchOptions<'a> {
     pub resume_provider_session_id: Option<&'a str>,
     pub mounted_mcp_servers: &'a [MountedMcpServer],
     pub mcp_config_file: Option<&'a Path>,
+    pub agy_gemini_dir: Option<&'a Path>,
 }
 
 /// Prepared CLI launch invocation pairing closed `argv` arguments with an optional
@@ -852,7 +853,23 @@ pub fn build_claude_mcp_config_json(
     bridge_token: Option<&str>,
 ) -> serde_json::Value {
     serde_json::json!({
-        "mcpServers": build_http_mcp_servers_map(mounted_mcp_servers, bridge_token)
+        "mcpServers": build_http_mcp_servers_map(mounted_mcp_servers, bridge_token, true)
+    })
+}
+
+/// Build the AGY `config/mcp_config.json` payload for approved Streamable HTTP
+/// MCP servers inside an isolated `--gemini_dir` directory.
+///
+/// Bridge authentication tokens are serialized only into the owner-only `0o600`
+/// `config/mcp_config.json` file (never placed on `argv`). Returns
+/// `{"mcpServers":{}}` when `mounted_mcp_servers` is empty.
+#[must_use]
+pub fn build_agy_mcp_config_json(
+    mounted_mcp_servers: &[MountedMcpServer],
+    bridge_token: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "mcpServers": build_http_mcp_servers_map(mounted_mcp_servers, bridge_token, false)
     })
 }
 
@@ -925,14 +942,17 @@ pub fn build_agy_settings_json(
 fn build_http_mcp_servers_map(
     mounted_mcp_servers: &[MountedMcpServer],
     bridge_token: Option<&str>,
+    include_http_type: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     for server in mounted_mcp_servers {
         let mut entry = serde_json::Map::new();
-        entry.insert(
-            "type".to_owned(),
-            serde_json::Value::String("http".to_owned()),
-        );
+        if include_http_type {
+            entry.insert(
+                "type".to_owned(),
+                serde_json::Value::String("http".to_owned()),
+            );
+        }
         entry.insert(
             "url".to_owned(),
             serde_json::Value::String(server.url.clone()),
@@ -1138,7 +1158,12 @@ fn build_agy_base_args(
     existing_excluded_roots: &[PathBuf],
     options: &CliLaunchOptions<'_>,
 ) -> Vec<OsString> {
-    let mut args = vec![
+    let mut args = Vec::new();
+    if let Some(gemini_dir) = options.agy_gemini_dir {
+        args.push(OsString::from("--gemini_dir"));
+        args.push(gemini_dir.as_os_str().to_os_string());
+    }
+    args.extend([
         OsString::from("--output-format"),
         OsString::from("stream-json"),
         OsString::from("--disable-slash-commands"),
@@ -1146,7 +1171,7 @@ fn build_agy_base_args(
         OsString::from(model_id),
         OsString::from("--effort"),
         OsString::from(reasoning_effect),
-    ];
+    ]);
 
     if let Some(agy_timeout_ms) = compute_agy_print_timeout_ms(timeout_ms) {
         args.push(OsString::from(format!(
@@ -3127,13 +3152,117 @@ mod tests {
         }));
     }
 
+    fn assert_r2_agy_mcp_flags(opts: &CliLaunchOptions<'_>, mounted: &[MountedMcpServer]) {
+        // AGY: prepends --gemini_dir <isolated_dir> at argv[0..2], uses --settings <file>,
+        // avoids --mode plan in ReadOnly, emits mcp(<id>/*), omits mcp(*) from deny when
+        // mounted servers are present, and serializes MCP URLs/headers only in mcp_config.json.
+        let agy_args = args_to_strings(
+            &build_cli_launch_command_with_options(
+                CliProvider::Agy,
+                "gemini-4-hydrogen",
+                "high",
+                ApprovalMode::ReadOnly,
+                false,
+                false,
+                None,
+                &[],
+                None,
+                opts,
+                "search",
+            )
+            .argv,
+        );
+        assert_eq!(
+            &agy_args[..2],
+            ["--gemini_dir", "/tmp/runner-agy-gemini-test"]
+        );
+        assert!(!agy_args.iter().any(|a| a.contains("cap-tok-123")));
+        assert!(!agy_args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(
+            agy_args
+                .windows(2)
+                .any(|w| w == ["--settings", "/tmp/runner-mcp-test.json"])
+        );
+        let agy_warm_args = args_to_strings(&build_warm_cli_argv(
+            CliProvider::Agy,
+            "gemini-4-hydrogen",
+            "high",
+            ApprovalMode::ReadOnly,
+            false,
+            false,
+            &[],
+            None,
+            opts,
+        ));
+        assert_eq!(
+            &agy_warm_args[..2],
+            ["--gemini_dir", "/tmp/runner-agy-gemini-test"]
+        );
+        let agy_mcp_json = build_agy_mcp_config_json(mounted, Some("cap-tok-123"));
+        assert_eq!(
+            agy_mcp_json["mcpServers"]["alexandria"]["url"],
+            "http://127.0.0.1:8800/v1/mcp/bridge/alexandria"
+        );
+        assert_eq!(
+            agy_mcp_json["mcpServers"]["alexandria"]["headers"]["Authorization"],
+            "Bearer cap-tok-123"
+        );
+        assert!(
+            agy_mcp_json["mcpServers"]["alexandria"]
+                .get("type")
+                .is_none()
+        );
+        assert_eq!(
+            agy_mcp_json["mcpServers"]["docs_http"]["url"],
+            "https://mcp.example.com/rpc"
+        );
+        assert!(
+            agy_mcp_json["mcpServers"]["docs_http"]
+                .get("headers")
+                .is_none()
+        );
+        assert_eq!(
+            build_agy_mcp_config_json(&[], Some("cap-tok-123")),
+            serde_json::json!({"mcpServers": {}})
+        );
+        let agy_json = build_agy_settings_json(ApprovalMode::ReadOnly, false, false, &[], mounted);
+        let allow: Vec<&str> = agy_json["permissions"]["allow"]
+            .as_array()
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let deny: Vec<&str> = agy_json["permissions"]["deny"]
+            .as_array()
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(allow.contains(&"mcp(alexandria/*)") && allow.contains(&"mcp(docs_http/*)"));
+        assert!(!deny.contains(&"mcp(*)") && deny.contains(&"write_file(*)"));
+        assert!(agy_json.get("mcpServers").is_none());
+
+        // When no MCP servers are mounted, AGY keeps explicit mcp(*) deny across approval modes.
+        for mode in [
+            ApprovalMode::ReadOnly,
+            ApprovalMode::WorkspaceWrite,
+            ApprovalMode::FullAccess,
+        ] {
+            let unmounted = build_agy_settings_json(mode, false, false, &[], &[]);
+            let unmounted_deny: Vec<&str> = unmounted["permissions"]["deny"]
+                .as_array()
+                .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            assert!(unmounted_deny.contains(&"mcp(*)"));
+            assert!(unmounted.get("mcpServers").is_none());
+        }
+    }
+
     #[test]
     fn r2_headless_mcp_flags_isolate_codex_claude_and_agy_without_leaking_tokens() {
         let mounted = sample_r2_mounted_servers();
         let cfg_file = Path::new("/tmp/runner-mcp-test.json");
+        let agy_gemini_dir = Path::new("/tmp/runner-agy-gemini-test");
         let opts = CliLaunchOptions {
             mounted_mcp_servers: &mounted,
             mcp_config_file: Some(cfg_file),
+            agy_gemini_dir: Some(agy_gemini_dir),
             ..CliLaunchOptions::default()
         };
         assert_r2_codex_mcp_flags(&opts);
@@ -3178,56 +3307,6 @@ mod tests {
                 .is_none()
         );
 
-        // AGY: uses --settings <file>, avoids --mode plan in ReadOnly, emits mcp(<id>/*),
-        // omits mcp(*) from deny when mounted servers are present, and never emits unknown mcpServers key.
-        let agy_args = args_to_strings(
-            &build_cli_launch_command_with_options(
-                CliProvider::Agy,
-                "gemini-4-hydrogen",
-                "high",
-                ApprovalMode::ReadOnly,
-                false,
-                false,
-                None,
-                &[],
-                None,
-                &opts,
-                "search",
-            )
-            .argv,
-        );
-        assert!(!agy_args.windows(2).any(|w| w == ["--mode", "plan"]));
-        assert!(
-            agy_args
-                .windows(2)
-                .any(|w| w == ["--settings", "/tmp/runner-mcp-test.json"])
-        );
-        let agy_json = build_agy_settings_json(ApprovalMode::ReadOnly, false, false, &[], &mounted);
-        let allow: Vec<&str> = agy_json["permissions"]["allow"]
-            .as_array()
-            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
-            .unwrap_or_default();
-        let deny: Vec<&str> = agy_json["permissions"]["deny"]
-            .as_array()
-            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
-            .unwrap_or_default();
-        assert!(allow.contains(&"mcp(alexandria/*)") && allow.contains(&"mcp(docs_http/*)"));
-        assert!(!deny.contains(&"mcp(*)") && deny.contains(&"write_file(*)"));
-        assert!(agy_json.get("mcpServers").is_none());
-
-        // When no MCP servers are mounted, AGY keeps explicit mcp(*) deny across approval modes.
-        for mode in [
-            ApprovalMode::ReadOnly,
-            ApprovalMode::WorkspaceWrite,
-            ApprovalMode::FullAccess,
-        ] {
-            let unmounted = build_agy_settings_json(mode, false, false, &[], &[]);
-            let unmounted_deny: Vec<&str> = unmounted["permissions"]["deny"]
-                .as_array()
-                .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
-                .unwrap_or_default();
-            assert!(unmounted_deny.contains(&"mcp(*)"));
-            assert!(unmounted.get("mcpServers").is_none());
-        }
+        assert_r2_agy_mcp_flags(&opts, &mounted);
     }
 }

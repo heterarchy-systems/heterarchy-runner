@@ -3,8 +3,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
 use uuid::Uuid;
@@ -16,6 +16,14 @@ use crate::types::{
 
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_BEARER_FILE_BYTES: u64 = 4_096;
+const MAX_AGY_SEED_FILE_BYTES: u64 = 64 * 1024;
+const AGY_SEED_AUTH_FILES: [(&str, &str); 5] = [
+    ("antigravity-cli", "jetski_state.pbtxt"),
+    ("antigravity-cli", "installation_id"),
+    ("antigravity", "antigravity_state.pbtxt"),
+    ("antigravity", "onboarding.json"),
+    ("antigravity", "installation_id"),
+];
 const CODEX_CODE_MODE_HOST_BINARY: &str = "codex-code-mode-host";
 pub(crate) const DEFAULT_SAFE_SEARCH_PATH: &str = "/usr/bin:/bin";
 
@@ -932,6 +940,126 @@ impl TempMcpConfigFile {
     }
 }
 
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() || opened_meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let read_limit = max_bytes.saturating_add(1);
+    file.take(read_limit).read_to_end(&mut buf).ok()?;
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    if buf.len() > max_usize {
+        return None;
+    }
+    Some(buf)
+}
+
+fn seed_agy_host_auth_files(agy_home_dir: &Path, dst_root: &Path) -> Result<(), std::io::Error> {
+    let host_gemini = agy_home_dir.join(".gemini");
+    for (subdir, file_name) in AGY_SEED_AUTH_FILES {
+        let src_dir = host_gemini.join(subdir);
+        let Ok(src_dir_meta) = fs::symlink_metadata(&src_dir) else {
+            continue;
+        };
+        if !src_dir_meta.file_type().is_dir() {
+            continue;
+        }
+        let src_path = src_dir.join(file_name);
+        let Some(bytes) = read_bounded_regular_file(&src_path, MAX_AGY_SEED_FILE_BYTES) else {
+            continue;
+        };
+        let dst_path = dst_root.join(subdir).join(file_name);
+        write_private_file(&dst_path, &bytes)?;
+    }
+    Ok(())
+}
+
+/// RAII temporary isolated AGY `--gemini_dir` directory created strictly inside a
+/// private `/tmp` directory (`0o700` dir/subdirs, `0o600` config/auth files) so
+/// `agy` mounts only Runner-approved `config/mcp_config.json` servers with bounded
+/// host auth state and cleans up automatically on drop.
+#[derive(Debug)]
+pub struct TempAgyGeminiDir {
+    dir: TempIsolatedCwd,
+}
+
+impl TempAgyGeminiDir {
+    /// Materialize an isolated AGY `--gemini_dir` directory containing
+    /// `config/mcp_config.json` (`0o600`), bootstrap marker files, and bounded
+    /// (`<= 64 KiB`) non-symlink regular auth files seeded from `agy_home_dir/.gemini`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if directory/file creation, JSON encoding, permission
+    /// hardening, or writing fails.
+    pub fn create(
+        agy_home_dir: Option<&Path>,
+        mcp_config: &serde_json::Value,
+    ) -> Result<Self, std::io::Error> {
+        let dir = TempIsolatedCwd::new("heterarchy-runner-agy-gemini-")?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+
+        for subdir in ["config", "antigravity-cli", "antigravity"] {
+            let sub_path = dir.path().join(subdir);
+            fs::create_dir(&sub_path)?;
+            fs::set_permissions(&sub_path, fs::Permissions::from_mode(0o700))?;
+        }
+
+        write_private_file(&dir.path().join("config").join(".migrated"), b"")?;
+        write_private_file(
+            &dir.path().join("antigravity-cli").join("settings.json"),
+            b"{}\n",
+        )?;
+        write_private_file(
+            &dir.path()
+                .join("antigravity-cli")
+                .join("last_check.timestamp"),
+            b"",
+        )?;
+
+        let encoded_mcp = serde_json::to_vec(mcp_config)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        write_private_file(
+            &dir.path().join("config").join("mcp_config.json"),
+            &encoded_mcp,
+        )?;
+
+        if let Some(home_dir) = agy_home_dir {
+            seed_agy_host_auth_files(home_dir, dir.path())?;
+        }
+
+        Ok(Self { dir })
+    }
+
+    /// Root path to pass to `agy --gemini_dir <path>`.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Path to the materialized `config/mcp_config.json` inside the isolated dir.
+    #[must_use]
+    pub fn mcp_config_path(&self) -> PathBuf {
+        self.dir.path().join("config").join("mcp_config.json")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1235,6 +1363,144 @@ mod tests {
             .is_err()
         );
         assert!(validate_image_paths_with_excluded(&[to_str(&png)?], Some(dir.path())).is_err());
+        Ok(())
+    }
+
+    fn populate_test_agy_host_home(host_root: &Path) -> TestResult {
+        let host_gemini = host_root.join(".gemini");
+        fs::create_dir_all(host_gemini.join("config"))?;
+        fs::create_dir_all(host_gemini.join("antigravity-cli"))?;
+        fs::create_dir_all(host_gemini.join("antigravity"))?;
+
+        // Ambient host MCP config must never leak into the isolated dir.
+        fs::write(
+            host_gemini.join("config").join("mcp_config.json"),
+            r#"{"mcpServers":{"ambient_host":{"url":"http://127.0.0.1:9999/leak"}}}"#,
+        )?;
+        fs::write(
+            host_gemini
+                .join("antigravity-cli")
+                .join("jetski_state.pbtxt"),
+            "auth_token: \"seeded-cli-state\"\n",
+        )?;
+        fs::write(
+            host_gemini.join("antigravity-cli").join("installation_id"),
+            "install-cli-123\n",
+        )?;
+        fs::write(
+            host_gemini.join("antigravity").join("installation_id"),
+            "install-ag-456\n",
+        )?;
+        let outside_secret = host_root.join("outside-secret.json");
+        fs::write(&outside_secret, r#"{"secret":"must-not-follow-symlink"}"#)?;
+        std::os::unix::fs::symlink(
+            &outside_secret,
+            host_gemini.join("antigravity").join("onboarding.json"),
+        )?;
+        fs::write(
+            host_gemini
+                .join("antigravity")
+                .join("antigravity_state.pbtxt"),
+            vec![b'x'; 65 * 1024],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn temp_agy_gemini_dir_writes_private_mcp_config_seeds_bounded_regular_auth_and_drops()
+    -> TestResult {
+        let host = TempIsolatedCwd::new("heterarchy-agy-host-home-")?;
+        populate_test_agy_host_home(host.path())?;
+
+        let mounted = vec![
+            crate::types::MountedMcpServer {
+                server_id: "alexandria".to_owned(),
+                url: "http://127.0.0.1:8800/v1/mcp/bridge/alexandria".to_owned(),
+                access_class: crate::types::McpAccessClass::ReadOnly,
+                uses_bridge_auth: true,
+                config_fingerprint: "fp-alex".to_owned(),
+            },
+            crate::types::MountedMcpServer {
+                server_id: "docs_http".to_owned(),
+                url: "https://mcp.example.com/rpc".to_owned(),
+                access_class: crate::types::McpAccessClass::ReadOnly,
+                uses_bridge_auth: false,
+                config_fingerprint: "fp-docs".to_owned(),
+            },
+        ];
+        let mcp_json = crate::command::build_agy_mcp_config_json(&mounted, Some("bridge-tok-xyz"));
+        let isolated = TempAgyGeminiDir::create(Some(host.path()), &mcp_json)?;
+        let root_path = isolated.path().to_path_buf();
+
+        assert_eq!(
+            fs::metadata(&root_path)?.permissions().mode() & 0o777,
+            0o700
+        );
+        for sub in ["config", "antigravity-cli", "antigravity"] {
+            assert_eq!(
+                fs::metadata(root_path.join(sub))?.permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(fs::read_to_string(root_path.join("config/.migrated"))?, "");
+        assert_eq!(
+            fs::read_to_string(root_path.join("antigravity-cli/settings.json"))?,
+            "{}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root_path.join("antigravity-cli/last_check.timestamp"))?,
+            ""
+        );
+
+        let mcp_path = isolated.mcp_config_path();
+        assert_eq!(fs::metadata(&mcp_path)?.permissions().mode() & 0o777, 0o600);
+        let parsed_mcp: serde_json::Value = serde_json::from_str(&fs::read_to_string(&mcp_path)?)?;
+        assert!(parsed_mcp["mcpServers"].get("ambient_host").is_none());
+        assert_eq!(
+            parsed_mcp["mcpServers"]["alexandria"]["url"],
+            "http://127.0.0.1:8800/v1/mcp/bridge/alexandria"
+        );
+        assert_eq!(
+            parsed_mcp["mcpServers"]["alexandria"]["headers"]["Authorization"],
+            "Bearer bridge-tok-xyz"
+        );
+        assert!(parsed_mcp["mcpServers"]["alexandria"].get("type").is_none());
+        assert_eq!(
+            parsed_mcp["mcpServers"]["docs_http"]["url"],
+            "https://mcp.example.com/rpc"
+        );
+        assert!(
+            parsed_mcp["mcpServers"]["docs_http"]
+                .get("headers")
+                .is_none()
+        );
+
+        let seeded_cli = root_path.join("antigravity-cli/jetski_state.pbtxt");
+        assert_eq!(
+            fs::metadata(&seeded_cli)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_to_string(&seeded_cli)?,
+            "auth_token: \"seeded-cli-state\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root_path.join("antigravity-cli/installation_id"))?,
+            "install-cli-123\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root_path.join("antigravity/installation_id"))?,
+            "install-ag-456\n"
+        );
+        assert!(!root_path.join("antigravity/onboarding.json").exists());
+        assert!(
+            !root_path
+                .join("antigravity/antigravity_state.pbtxt")
+                .exists()
+        );
+
+        drop(isolated);
+        assert!(!root_path.exists());
         Ok(())
     }
 }

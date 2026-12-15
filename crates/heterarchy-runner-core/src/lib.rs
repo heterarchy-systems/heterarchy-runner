@@ -11,9 +11,9 @@ pub mod types;
 pub mod warm_session;
 
 pub use command::{
-    ALLOWLISTED_HOST_ENV_KEYS, CliLaunchOptions, PreparedCliCommand, build_agy_settings_json,
-    build_claude_mcp_config_json, build_cli_invocation, build_cli_invocation_with_images,
-    build_cli_invocation_with_timeout, build_cli_launch_command,
+    ALLOWLISTED_HOST_ENV_KEYS, CliLaunchOptions, PreparedCliCommand, build_agy_mcp_config_json,
+    build_agy_settings_json, build_claude_mcp_config_json, build_cli_invocation,
+    build_cli_invocation_with_images, build_cli_invocation_with_timeout, build_cli_launch_command,
     build_cli_launch_command_with_options, build_scrubbed_env, build_warm_cli_argv,
     codex_sandbox_mode_str, format_agy_stream_json_turn, format_claude_stream_json_turn,
     normalize_agy_model_id, normalize_agy_model_id_with_policy, normalize_claude_model_id,
@@ -32,12 +32,12 @@ pub use parser::{
     parse_codex_output, read_agy_conversation_thinking, read_agy_terminal_planner_reply,
 };
 pub use path_guard::{
-    TempIsolatedCwd, TempMcpConfigFile, TempOutputSchemaFile, active_excluded_build_roots,
-    has_codex_runtime_companions, is_allowed_tmpdir, is_excluded_build_path,
-    is_valid_cli_executable, parse_excluded_build_root, validate_cli_executable_path,
-    validate_cli_executable_path_with_excluded, validate_codex_executable_path,
-    validate_codex_executable_path_with_excluded, validate_image_paths,
-    validate_image_paths_with_excluded, validate_workspace_dir,
+    TempAgyGeminiDir, TempIsolatedCwd, TempMcpConfigFile, TempOutputSchemaFile,
+    active_excluded_build_roots, has_codex_runtime_companions, is_allowed_tmpdir,
+    is_excluded_build_path, is_valid_cli_executable, parse_excluded_build_root,
+    validate_cli_executable_path, validate_cli_executable_path_with_excluded,
+    validate_codex_executable_path, validate_codex_executable_path_with_excluded,
+    validate_image_paths, validate_image_paths_with_excluded, validate_workspace_dir,
     validate_workspace_dir_with_excluded,
 };
 pub use process::{

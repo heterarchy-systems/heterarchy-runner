@@ -339,9 +339,10 @@ impl RunnerMcpHub {
         McpServersListResponse { servers }
     }
 
-    /// Forward one MCP JSON-RPC message to a pre-warmed stdio server, multiplexing
-    /// `initialize`, swallowing duplicate `notifications/initialized`, and remapping
-    /// caller JSON-RPC `id`s cleanly.
+    /// Forward one MCP JSON-RPC message to a pre-warmed stdio server, returning
+    /// `-32601` for non-standard `server/discover`, multiplexing `initialize`,
+    /// swallowing `notifications/initialized` and `notifications/roots/list_changed`,
+    /// and remapping caller JSON-RPC `id`s cleanly.
     ///
     /// # Errors
     /// Returns [`McpHubError`] if the hub is shutting down, payload is malformed,
@@ -381,6 +382,23 @@ impl RunnerMcpHub {
             return Err(McpHubError::ServerDisabled {
                 server_id: registration.server_id.clone(),
             });
+        }
+
+        if method == Some("server/discover")
+            && let Some(id) = caller_id
+        {
+            return Ok(McpBridgeReply::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": "Method not found",
+                }
+            })));
+        }
+
+        if method == Some("notifications/roots/list_changed") && caller_id.is_none() {
+            return Ok(McpBridgeReply::Accepted);
         }
 
         self.ensure_live_child(&mut guard, &slot, registration, runtime, ledger_tx)
@@ -1197,4 +1215,152 @@ pub fn find_mcp_registration<'a>(
     server_id: &str,
 ) -> Option<&'a McpServerRegistration> {
     registrations.iter().find(|reg| reg.server_id == server_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use heterarchy_runner_core::{McpAccessClass, McpScope};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn write_strict_agy_mcp_fixture(
+        dir: &std::path::Path,
+    ) -> Result<(PathBuf, McpServerRegistration), Box<dyn std::error::Error>> {
+        let stdin_log = dir.join("child_stdin.log");
+        let script = dir.join("strict-stdio-mcp");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+LOG="{}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  case "$line" in
+    *'"method":"server/discover"'*|*'"method":"notifications/roots/list_changed"'*)
+      printf 'unexpected non-standard agy method on stdio pipe\n' >&2
+      exit 9
+      ;;
+  esac
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-03-26","capabilities":{{}}}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"search_notes"}}]}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                stdin_log.display()
+            ),
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        let registration = McpServerRegistration {
+            server_id: "alexandria".to_owned(),
+            transport: McpTransportConfig::Stdio {
+                command: script.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            access_class: McpAccessClass::ReadOnly,
+            scope: McpScope::Global,
+            workspace_ids: Vec::new(),
+            enabled: true,
+        };
+        Ok((stdin_log, registration))
+    }
+
+    #[tokio::test]
+    async fn forward_json_rpc_short_circuits_agy_discover_and_roots_list_changed() -> TestResult {
+        let dir = TempIsolatedCwd::new("heterarchy-mcp-hub-agy-")?;
+        let (stdin_log, registration) = write_strict_agy_mcp_fixture(dir.path())?;
+        let hub = RunnerMcpHub::new();
+        let runtime = McpHubRuntimeContext {
+            excluded_build_root: None,
+            home_override: None,
+            termination_grace: Duration::from_secs(2),
+        };
+
+        // 1. Pre-initialize `server/discover` returns JSON-RPC -32601 without spawning or touching child stdin.
+        let discover = hub
+            .forward_json_rpc(
+                &registration,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}}),
+                &runtime,
+                None,
+            )
+            .await?;
+        let McpBridgeReply::Json(discover_body) = discover else {
+            return Err("expected JSON-RPC -32601 reply for server/discover".into());
+        };
+        assert_eq!(discover_body["jsonrpc"], "2.0");
+        assert_eq!(discover_body["id"], 1);
+        assert_eq!(discover_body["error"]["code"], -32601);
+        assert_eq!(discover_body["error"]["message"], "Method not found");
+        assert!(!stdin_log.exists());
+
+        // 2. Normal AGY sequence: initialize -> tools/list -> notifications/roots/list_changed -> tools/list.
+        let init = hub
+            .forward_json_rpc(
+                &registration,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}),
+                &runtime,
+                None,
+            )
+            .await?;
+        assert!(
+            matches!(init, McpBridgeReply::Json(ref v) if v["id"] == 2 && v.get("result").is_some())
+        );
+
+        let tools_before = hub
+            .forward_json_rpc(
+                &registration,
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+                &runtime,
+                None,
+            )
+            .await?;
+        assert!(matches!(
+            tools_before,
+            McpBridgeReply::Json(ref v) if v["id"] == 3 && v["result"]["tools"][0]["name"] == "search_notes"
+        ));
+
+        let roots_changed = hub
+            .forward_json_rpc(
+                &registration,
+                json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}),
+                &runtime,
+                None,
+            )
+            .await?;
+        assert!(matches!(roots_changed, McpBridgeReply::Accepted));
+
+        let tools_after = hub
+            .forward_json_rpc(
+                &registration,
+                json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}),
+                &runtime,
+                None,
+            )
+            .await?;
+        assert!(matches!(
+            tools_after,
+            McpBridgeReply::Json(ref v) if v["id"] == 4 && v["result"]["tools"][0]["name"] == "search_notes"
+        ));
+
+        hub.shutdown(Duration::from_secs(2)).await;
+
+        let child_log = fs::read_to_string(&stdin_log)?;
+        assert!(!child_log.contains("server/discover"));
+        assert!(!child_log.contains("notifications/roots/list_changed"));
+        assert!(child_log.contains("tools/list"));
+        Ok(())
+    }
 }

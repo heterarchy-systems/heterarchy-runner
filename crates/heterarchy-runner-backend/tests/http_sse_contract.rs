@@ -3595,14 +3595,19 @@ printf '{{"type":"result","subtype":"success","is_error":false,"result":"mode=%s
         "fake-r2-agy",
         &format!(
             r#"#!/bin/sh
+first_flag="$1"
 cfg=""
+gdir=""
 prev=""
 for a in "$@"; do
   if [ "$prev" = "--settings" ]; then cfg="$a"; fi
+  if [ "$prev" = "--gemini_dir" ]; then gdir="$a"; fi
   prev="$a"
 done
-printf '%s' "$cfg" > '{}'
+printf '%s\n%s' "$cfg" "$gdir" > '{}'
 mode=$(stat -f '%Lp' "$cfg" 2>/dev/null || stat -c '%a' "$cfg")
+mcp_cfg="$gdir/config/mcp_config.json"
+mcp_mode=$(stat -f '%Lp' "$mcp_cfg" 2>/dev/null || stat -c '%a' "$mcp_cfg")
 has_allow=0
 grep -Fq 'mcp(ro_stdio/*)' "$cfg" && has_allow=1
 has_mcp_deny=0
@@ -3611,8 +3616,12 @@ has_write_deny=0
 grep -Fq 'write_file(*)' "$cfg" && has_write_deny=1
 has_mcp_servers=0
 grep -Fq 'mcpServers' "$cfg" && has_mcp_servers=1
+has_mcp_auth=0
+grep -Fq 'Bearer ' "$mcp_cfg" && grep -Fq '/v1/mcp/bridge/ro_stdio' "$mcp_cfg" && has_mcp_auth=1
+has_markers=0
+[ -f "$gdir/config/.migrated" ] && [ -f "$gdir/antigravity-cli/settings.json" ] && [ -f "$gdir/antigravity-cli/last_check.timestamp" ] && has_markers=1
 argv_safe=$(printf '%s' "$*" | tr '"' "'")
-printf '{{"event":"result","result":{{"status":"SUCCESS","response":"mode=%s allow=%s mcp_deny=%s write_deny=%s mcp_servers=%s argv=%s"}}}}\n' "$mode" "$has_allow" "$has_mcp_deny" "$has_write_deny" "$has_mcp_servers" "$argv_safe"
+printf '{{"event":"result","result":{{"status":"SUCCESS","response":"first=%s mode=%s mcp_mode=%s allow=%s mcp_deny=%s write_deny=%s mcp_servers=%s mcp_auth=%s markers=%s argv=%s"}}}}\n' "$first_flag" "$mode" "$mcp_mode" "$has_allow" "$has_mcp_deny" "$has_write_deny" "$has_mcp_servers" "$has_mcp_auth" "$has_markers" "$argv_safe"
 "#,
             agy_path_log.display()
         ),
@@ -3689,8 +3698,17 @@ async fn assert_r2_three_cli_mounts(
     )
     .await?;
     let agy_reply = agy_resp.reply.as_deref().unwrap_or("");
-    assert!(agy_reply.contains("mode=600 allow=1 mcp_deny=0 write_deny=1 mcp_servers=0"));
-    assert!(!PathBuf::from(fs::read_to_string(agy_path_log)?).exists());
+    assert!(agy_reply.contains(
+        "first=--gemini_dir mode=600 mcp_mode=600 allow=1 mcp_deny=0 write_deny=1 mcp_servers=0 mcp_auth=1 markers=1"
+    ));
+    let agy_argv_part = agy_reply.split_once(" argv=").map_or("", |(_, a)| a);
+    assert!(!agy_argv_part.contains(bridge_token));
+    let logged_agy_paths = fs::read_to_string(agy_path_log)?;
+    let mut agy_lines = logged_agy_paths.lines();
+    let agy_settings_path = PathBuf::from(agy_lines.next().unwrap_or(""));
+    let agy_gemini_path = PathBuf::from(agy_lines.next().unwrap_or(""));
+    assert!(!agy_settings_path.as_os_str().is_empty() && !agy_settings_path.exists());
+    assert!(!agy_gemini_path.as_os_str().is_empty() && !agy_gemini_path.exists());
     Ok(())
 }
 
@@ -3865,6 +3883,65 @@ async fn run_parallel_bridge_multiplex_check(
     Ok(())
 }
 
+async fn assert_r2_warm_agy_isolation_and_gemini_dirs(
+    addr: SocketAddr,
+    dir: &Path,
+) -> Result<(u32, PathBuf), TestError> {
+    let warm_gdir_log = dir.join("warm_agy_gdir.txt");
+    let fake_agy_warm = write_executable_script(
+        dir,
+        "fake-r2-agy-warm",
+        &format!(
+            r#"#!/bin/sh
+gdir=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--gemini_dir" ]; then gdir="$a"; fi
+  prev="$a"
+done
+printf '%s\n' "$gdir" >> '{}'
+while IFS= read -r line; do
+  has_mcp=0
+  [ -f "$gdir/config/mcp_config.json" ] && grep -Fq '/v1/mcp/bridge/alexandria' "$gdir/config/mcp_config.json" && has_mcp=1
+  printf '{{"event":"result","result":{{"status":"SUCCESS","response":"pid=%d mcp=%s"}}}}\n' "$$" "$has_mcp"
+done
+"#,
+            warm_gdir_log.display()
+        ),
+    )?;
+    let agy_str = fake_agy_warm.to_string_lossy().into_owned();
+    let (_, w1) = post_run_json(
+        addr,
+        serde_json::json!({"run_id": "w-mcp-1", "provider": "agy", "binary_override": &agy_str, "model_id": "gemini-4-hydrogen", "effect": "high", "prompt": "t1", "session_key": "mcp-warm-room"}),
+    )
+    .await?;
+    let (_, w2) = post_run_json(
+        addr,
+        serde_json::json!({"run_id": "w-mcp-2", "provider": "agy", "binary_override": &agy_str, "model_id": "gemini-4-hydrogen", "effect": "high", "prompt": "t2", "session_key": "mcp-warm-room", "mcp_mount_policy": {"server_ids": ["alexandria"]}}),
+    )
+    .await?;
+    let (_, w3) = post_run_json(
+        addr,
+        serde_json::json!({"run_id": "w-mcp-3", "provider": "agy", "binary_override": &agy_str, "model_id": "gemini-4-hydrogen", "effect": "high", "prompt": "t3", "session_key": "mcp-warm-room", "mcp_mount_policy": {"server_ids": ["alexandria"]}}),
+    )
+    .await?;
+    let w1_pid = w1.pid.ok_or("missing w1 pid")?;
+    let w2_pid = w2.pid.ok_or("missing w2 pid")?;
+    assert!(!w2.warm_hit && w2_pid != w1_pid && wait_for_pid_death(w1_pid).await);
+    assert!(w3.warm_hit && w3.pid == Some(w2_pid));
+    assert!(w1.reply.as_deref().is_some_and(|r| r.contains("mcp=0")));
+    assert!(w2.reply.as_deref().is_some_and(|r| r.contains("mcp=1")));
+    assert!(w3.reply.as_deref().is_some_and(|r| r.contains("mcp=1")));
+    let warm_gdirs: Vec<PathBuf> = fs::read_to_string(&warm_gdir_log)?
+        .lines()
+        .map(PathBuf::from)
+        .collect();
+    assert_eq!(warm_gdirs.len(), 2);
+    assert!(!warm_gdirs[0].exists());
+    assert!(warm_gdirs[1].exists());
+    Ok((w2_pid, warm_gdirs[1].clone()))
+}
+
 #[tokio::test]
 async fn r2_mcp_hub_prewarms_single_stdio_daemon_multiplexes_bridge_auth_probes_and_isolates_warm_sessions()
 -> TestResult {
@@ -3872,11 +3949,6 @@ async fn r2_mcp_hub_prewarms_single_stdio_daemon_multiplexes_bridge_auth_probes_
     let state_dir = dir.path().join("state");
     let init_log = dir.path().join("init_count.log");
     let fake_mcp = write_mock_stdio_mcp_script(dir.path(), "mock-alexandria-mcp")?;
-    let fake_agy_warm = write_executable_script(
-        dir.path(),
-        "fake-r2-agy-warm",
-        "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"pid=%d\"}}\\n' \"$$\"\ndone\n",
-    )?;
     let server = TestServer::start_with_state_dir(4, state_dir.clone()).await?;
 
     let catalog_body = serde_json::json!({
@@ -3922,24 +3994,9 @@ async fn r2_mcp_hub_prewarms_single_stdio_daemon_multiplexes_bridge_auth_probes_
     let bridge_token = server.state().mcp_hub().bridge_token().to_owned();
     run_parallel_bridge_multiplex_check(server.addr, &bridge_token, daemon_pid, &init_log).await?;
 
-    // 3. WarmSessionPool isolates & respawns warm processes when mcp_mount_policy changes.
-    let agy_str = fake_agy_warm.to_string_lossy().into_owned();
-    let (_, w1) = post_run_json(
-        server.addr,
-        serde_json::json!({"run_id": "w-mcp-1", "provider": "agy", "binary_override": &agy_str, "model_id": "gemini-4-hydrogen", "effect": "high", "prompt": "t1", "session_key": "mcp-warm-room"}),
-    ).await?;
-    let (_, w2) = post_run_json(
-        server.addr,
-        serde_json::json!({"run_id": "w-mcp-2", "provider": "agy", "binary_override": &agy_str, "model_id": "gemini-4-hydrogen", "effect": "high", "prompt": "t2", "session_key": "mcp-warm-room", "mcp_mount_policy": {"server_ids": ["alexandria"]}}),
-    ).await?;
-    let (_, w3) = post_run_json(
-        server.addr,
-        serde_json::json!({"run_id": "w-mcp-3", "provider": "agy", "binary_override": &agy_str, "model_id": "gemini-4-hydrogen", "effect": "high", "prompt": "t3", "session_key": "mcp-warm-room", "mcp_mount_policy": {"server_ids": ["alexandria"]}}),
-    ).await?;
-    let w1_pid = w1.pid.ok_or("missing w1 pid")?;
-    let w2_pid = w2.pid.ok_or("missing w2 pid")?;
-    assert!(!w2.warm_hit && w2_pid != w1_pid && wait_for_pid_death(w1_pid).await);
-    assert!(w3.warm_hit && w3.pid == Some(w2_pid));
+    // 3. WarmSessionPool isolates & respawns warm processes + TempAgyGeminiDir when mcp_mount_policy changes.
+    let (w2_pid, active_warm_gdir) =
+        assert_r2_warm_agy_isolation_and_gemini_dirs(server.addr, dir.path()).await?;
 
     // 4. Removing server drains daemon; re-probing and stopping server cleans all -pgid & ledger.
     let (remove_status, _) = http_json(
@@ -3973,6 +4030,7 @@ async fn r2_mcp_hub_prewarms_single_stdio_daemon_multiplexes_bridge_auth_probes_
 
     server.stop().await;
     assert!(wait_for_pid_death(daemon_pid_2).await && wait_for_pid_death(w2_pid).await);
+    assert!(!active_warm_gdir.exists());
     let final_ledger: Vec<ActiveProcessLedgerEntry> =
         serde_json::from_slice(&fs::read(state_dir.join("active_processes.json"))?)?;
     assert!(final_ledger.is_empty());

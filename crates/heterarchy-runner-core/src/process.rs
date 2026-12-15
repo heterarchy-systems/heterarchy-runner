@@ -19,18 +19,21 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::command::{
-    CliLaunchOptions, build_agy_settings_json, build_claude_mcp_config_json,
-    build_cli_launch_command_with_options, build_scrubbed_env_from_with_excluded,
+    CliLaunchOptions, build_agy_mcp_config_json, build_agy_settings_json,
+    build_claude_mcp_config_json, build_cli_launch_command_with_options,
+    build_scrubbed_env_from_with_excluded,
 };
 use crate::discovery::resolve_effective_cli_binary_with_excluded;
 use crate::parser::{
-    LiveCliStreamProjector, is_timeout_diagnostic, parse_agy_output, parse_agy_recovery_output,
-    parse_claude_output, parse_codex_output, resolve_cli_failure,
+    LiveCliStreamProjector, is_timeout_diagnostic, parse_agy_output_with_gemini_dir,
+    parse_agy_recovery_output_with_gemini_dir, parse_claude_output, parse_codex_output,
+    resolve_cli_failure,
 };
 use crate::path_guard::{
-    TempIsolatedCwd, TempMcpConfigFile, TempOutputSchemaFile, is_excluded_build_path,
-    validate_cli_executable_path_with_excluded, validate_codex_executable_path_with_excluded,
-    validate_image_paths_with_excluded, validate_workspace_dir_with_excluded,
+    TempAgyGeminiDir, TempIsolatedCwd, TempMcpConfigFile, TempOutputSchemaFile,
+    is_excluded_build_path, validate_cli_executable_path_with_excluded,
+    validate_codex_executable_path_with_excluded, validate_image_paths_with_excluded,
+    validate_workspace_dir_with_excluded,
 };
 use crate::types::{
     CliErrorCode, CliExecutionUsageReceipt, CliLiveEvent, CliProvider, CliRateLimitDetail,
@@ -1042,6 +1045,7 @@ struct PreparedLaunchPlan {
     temp_cwd_guard: Option<TempIsolatedCwd>,
     temp_schema_guard: Option<TempOutputSchemaFile>,
     temp_mcp_config_guard: Option<TempMcpConfigFile>,
+    temp_agy_gemini_dir_guard: Option<TempAgyGeminiDir>,
     binary_path: PathBuf,
     child_env: BTreeMap<String, OsString>,
     agy_home_dir: Option<PathBuf>,
@@ -1097,6 +1101,37 @@ pub(crate) async fn materialize_temp_mcp_config(
         })
 }
 
+pub(crate) async fn materialize_temp_agy_gemini_dir(
+    provider: CliProvider,
+    agy_home_dir: Option<PathBuf>,
+    options: &CliRunSupervisionOptions,
+) -> Result<Option<TempAgyGeminiDir>, (ExecutionStatus, CliErrorCode, String)> {
+    if provider != CliProvider::Agy {
+        return Ok(None);
+    }
+    let payload = build_agy_mcp_config_json(
+        &options.mounted_mcp_servers,
+        options.mcp_bridge_token.as_deref(),
+    );
+    tokio::task::spawn_blocking(move || TempAgyGeminiDir::create(agy_home_dir.as_deref(), &payload))
+        .await
+        .map_err(|err| {
+            (
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                format!("temporary AGY gemini dir join failure: {err}"),
+            )
+        })?
+        .map(Some)
+        .map_err(|err| {
+            (
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                format!("failed to create temporary AGY gemini dir: {err}"),
+            )
+        })
+}
+
 pub(crate) fn inject_mcp_bridge_env_if_needed(
     child_env: &mut BTreeMap<String, OsString>,
     provider: CliProvider,
@@ -1141,6 +1176,32 @@ async fn materialize_temp_output_schema(
         })
 }
 
+struct PreparedTempGuards {
+    schema: Option<TempOutputSchemaFile>,
+    mcp_config: Option<TempMcpConfigFile>,
+    agy_gemini_dir: Option<TempAgyGeminiDir>,
+}
+
+async fn materialize_launch_temp_guards(
+    request: &CliRunRequest,
+    options: &CliRunSupervisionOptions,
+    workspace_bound: bool,
+    validated_image_paths: &[PathBuf],
+    agy_home_dir: Option<PathBuf>,
+) -> Result<PreparedTempGuards, (ExecutionStatus, CliErrorCode, String)> {
+    let schema = materialize_temp_output_schema(request).await?;
+    let mcp_config =
+        materialize_temp_mcp_config(request, options, workspace_bound, validated_image_paths)
+            .await?;
+    let agy_gemini_dir =
+        materialize_temp_agy_gemini_dir(request.provider, agy_home_dir, options).await?;
+    Ok(PreparedTempGuards {
+        schema,
+        mcp_config,
+        agy_gemini_dir,
+    })
+}
+
 async fn prepare_launch_plan(
     request: &CliRunRequest,
     validated_env_ctx: &ValidatedEnvContext,
@@ -1160,20 +1221,13 @@ async fn prepare_launch_plan(
         CliProvider::Agy => options.configured_agy.as_deref(),
         CliProvider::Claude => options.configured_claude.as_deref(),
     };
-    let binary_path = match resolve_binary_for_run(
+    let binary_path = resolve_binary_for_run(
         request.provider,
         request.binary_override.as_deref(),
         configured_path,
         excluded_root,
     )
-    .await
-    {
-        Ok(path) => path,
-        Err(err) => {
-            drop(temp_cwd_guard);
-            return Err(err);
-        }
-    };
+    .await?;
 
     let bound_workspace =
         workspace_bound.then_some((effective_cwd.as_path(), effective_cwd.as_path()));
@@ -1186,35 +1240,22 @@ async fn prepare_launch_plan(
     );
     inject_mcp_bridge_env_if_needed(&mut child_env, request.provider, options);
     let agy_home_dir = child_env.get("HOME").map(PathBuf::from);
-    let temp_schema_guard = match materialize_temp_output_schema(request).await {
-        Ok(guard) => guard,
-        Err(err) => {
-            drop(temp_cwd_guard);
-            return Err(err);
-        }
-    };
-    let temp_mcp_config_guard = match materialize_temp_mcp_config(
+    let guards = materialize_launch_temp_guards(
         request,
         options,
         workspace_bound,
         &validated_image_paths,
+        agy_home_dir.clone(),
     )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(err) => {
-            drop(temp_schema_guard);
-            drop(temp_cwd_guard);
-            return Err(err);
-        }
-    };
+    .await?;
     let launch_options = CliLaunchOptions {
         catalog_policy: options.catalog_policy.as_ref(),
-        output_schema_file: temp_schema_guard.as_ref().map(TempOutputSchemaFile::path),
+        output_schema_file: guards.schema.as_ref().map(TempOutputSchemaFile::path),
         output_json_schema: request.output_json_schema.as_ref(),
         resume_provider_session_id: request.resume_provider_session_id.as_deref(),
         mounted_mcp_servers: &options.mounted_mcp_servers,
-        mcp_config_file: temp_mcp_config_guard.as_ref().map(TempMcpConfigFile::path),
+        mcp_config_file: guards.mcp_config.as_ref().map(TempMcpConfigFile::path),
+        agy_gemini_dir: guards.agy_gemini_dir.as_ref().map(TempAgyGeminiDir::path),
     };
     let launch_cmd = build_cli_launch_command_with_options(
         request.provider,
@@ -1232,8 +1273,9 @@ async fn prepare_launch_plan(
     Ok(PreparedLaunchPlan {
         effective_cwd,
         temp_cwd_guard,
-        temp_schema_guard,
-        temp_mcp_config_guard,
+        temp_schema_guard: guards.schema,
+        temp_mcp_config_guard: guards.mcp_config,
+        temp_agy_gemini_dir_guard: guards.agy_gemini_dir,
         binary_path,
         child_env,
         agy_home_dir,
@@ -1283,6 +1325,7 @@ pub async fn supervise_cli_run(
         };
 
     if cancel_token.is_cancelled() {
+        drop(plan.temp_agy_gemini_dir_guard);
         drop(plan.temp_mcp_config_guard);
         drop(plan.temp_schema_guard);
         drop(plan.temp_cwd_guard);
@@ -1313,6 +1356,10 @@ pub async fn supervise_cli_run(
                 .unwrap_or(DEFAULT_AGY_IDLE_STALL_MS),
         ),
     };
+    let agy_gemini_dir = plan
+        .temp_agy_gemini_dir_guard
+        .as_ref()
+        .map(|guard| guard.path().to_path_buf());
     let response = Box::pin(run_spawned_child(
         &request,
         workspace_bound,
@@ -1322,6 +1369,7 @@ pub async fn supervise_cli_run(
         &plan.effective_cwd,
         &plan.child_env,
         plan.agy_home_dir,
+        agy_gemini_dir,
         timing,
         &cancel_token,
         live_tx.as_ref(),
@@ -1331,6 +1379,7 @@ pub async fn supervise_cli_run(
     ))
     .await;
 
+    drop(plan.temp_agy_gemini_dir_guard);
     drop(plan.temp_mcp_config_guard);
     drop(plan.temp_schema_guard);
     drop(plan.temp_cwd_guard);
@@ -1466,6 +1515,7 @@ async fn run_spawned_child(
     cwd: &Path,
     child_env: &BTreeMap<String, OsString>,
     agy_home_dir: Option<PathBuf>,
+    agy_gemini_dir: Option<PathBuf>,
     timing: ChildTimingConfig,
     cancel_token: &CancellationToken,
     live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
@@ -1645,7 +1695,8 @@ async fn run_spawned_child(
     let mut termination_reason: Option<TerminationReason> = None;
     let mut agy_watchdog = AgyIdleWatchdog::new(request.provider);
 
-    let mut projector = LiveCliStreamProjector::new(request.provider, agy_home_dir.clone());
+    let mut projector = LiveCliStreamProjector::new(request.provider, agy_home_dir.clone())
+        .with_agy_gemini_dir(agy_gemini_dir.clone());
     let mut live_seq: u64 = 0;
 
     let timeout_sleep = request
@@ -1940,6 +1991,7 @@ async fn run_spawned_child(
             request,
             &stdout_buf,
             agy_home_dir.as_deref(),
+            agy_gemini_dir.as_deref(),
             projector.current_reasoning_summary(),
             diag_note,
             &proc_meta,
@@ -1992,7 +2044,11 @@ async fn run_spawned_child(
 
     let parsed = match request.provider {
         CliProvider::Codex => parse_codex_output(&stdout_buf),
-        CliProvider::Agy => parse_agy_output(&stdout_buf, agy_home_dir.as_deref()),
+        CliProvider::Agy => parse_agy_output_with_gemini_dir(
+            &stdout_buf,
+            agy_home_dir.as_deref(),
+            agy_gemini_dir.as_deref(),
+        ),
         CliProvider::Claude => parse_claude_output(&stdout_buf),
     };
     let Ok(parsed) = parsed else {
@@ -2026,6 +2082,7 @@ async fn run_spawned_child(
                 request,
                 &stdout_buf,
                 agy_home_dir.as_deref(),
+                agy_gemini_dir.as_deref(),
                 reasoning_summary.clone(),
                 "agy root turn completed prior to --print-timeout".to_owned(),
                 &proc_meta,
@@ -2149,6 +2206,7 @@ pub(crate) fn try_recover_agy_completed_response(
     request: &CliRunRequest,
     stdout_buf: &[u8],
     agy_home_dir: Option<&Path>,
+    agy_gemini_dir: Option<&Path>,
     projector_reasoning: Option<String>,
     diagnostic_note: String,
     meta: &ChildProcessMeta,
@@ -2156,7 +2214,9 @@ pub(crate) fn try_recover_agy_completed_response(
     if request.provider != CliProvider::Agy {
         return None;
     }
-    let Ok(parsed) = parse_agy_recovery_output(stdout_buf, agy_home_dir) else {
+    let Ok(parsed) =
+        parse_agy_recovery_output_with_gemini_dir(stdout_buf, agy_home_dir, agy_gemini_dir)
+    else {
         let mut overflow_meta = ChildProcessMeta {
             workspace_bound: meta.workspace_bound,
             exit_code: meta.exit_code,
