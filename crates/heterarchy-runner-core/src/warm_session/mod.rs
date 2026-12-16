@@ -30,7 +30,8 @@ use crate::parser::{
     parse_claude_output, resolve_cli_failure,
 };
 use crate::path_guard::{
-    TempAgyGeminiDir, TempIsolatedCwd, TempMcpConfigFile, validate_image_paths_with_excluded,
+    TempAgyGeminiDir, TempCodexHomeDir, TempIsolatedCwd, TempMcpConfigFile,
+    validate_image_paths_with_excluded,
 };
 use crate::process::{
     AGY_TRANSCRIPT_POLL_INTERVAL, AgyIdleWatchdog, ChildProcessMeta, ChildTimingConfig,
@@ -40,9 +41,10 @@ use crate::process::{
     TerminationReason, build_bounded_stderr_diagnostic, build_child_response, build_error_response,
     check_leader_exited_blocking, current_system_boot_id, exit_code_from_status,
     format_agy_idle_stall_diagnostic, inject_mcp_bridge_env_if_needed,
-    materialize_temp_agy_gemini_dir, materialize_temp_mcp_config, resolve_binary_for_run,
-    resolve_effective_cwd, spawn_group_isolated_with_stdio, supervise_cli_run,
-    terminate_owned_group, try_recover_agy_completed_response,
+    materialize_temp_agy_gemini_dir, materialize_temp_codex_home_dir, materialize_temp_mcp_config,
+    resolve_binary_for_run, resolve_effective_cwd, resolve_host_codex_dir,
+    spawn_group_isolated_with_stdio, supervise_cli_run, terminate_owned_group,
+    try_recover_agy_completed_response,
 };
 use crate::types::{
     ApprovalMode, CliErrorCode, CliEventMetadata, CliProvider, CliRunRequest, CliRunResponse,
@@ -170,6 +172,7 @@ pub(super) struct LiveWarmProcess {
     pub(super) temp_cwd_guard: Option<TempIsolatedCwd>,
     pub(super) temp_mcp_config_guard: Option<TempMcpConfigFile>,
     pub(super) temp_agy_gemini_dir_guard: Option<TempAgyGeminiDir>,
+    pub(super) temp_codex_home_dir_guard: Option<TempCodexHomeDir>,
     pub(super) agy_home_dir: Option<PathBuf>,
     pub(super) codex_thread_id: Option<String>,
     pub(super) next_rpc_id: u64,
@@ -215,6 +218,7 @@ impl LiveWarmProcess {
             temp_cwd_guard,
             temp_mcp_config_guard,
             temp_agy_gemini_dir_guard,
+            temp_codex_home_dir_guard,
             ..
         } = self;
         drop(stdin_tx);
@@ -240,6 +244,7 @@ impl LiveWarmProcess {
             };
             let confirmed = termination.is_ok() && status.is_some();
             drop(handle);
+            drop(temp_codex_home_dir_guard);
             drop(temp_agy_gemini_dir_guard);
             drop(temp_mcp_config_guard);
             drop(temp_cwd_guard);
@@ -2021,6 +2026,7 @@ struct WarmSpawnResources {
     temp_cwd_guard: Option<TempIsolatedCwd>,
     temp_mcp_config_guard: Option<TempMcpConfigFile>,
     temp_agy_gemini_dir_guard: Option<TempAgyGeminiDir>,
+    temp_codex_home_dir_guard: Option<TempCodexHomeDir>,
     env_owned: std::collections::BTreeMap<String, std::ffi::OsString>,
     agy_home_dir: Option<PathBuf>,
     argv: Vec<std::ffi::OsString>,
@@ -2036,7 +2042,7 @@ async fn prepare_warm_spawn_resources(
 ) -> Result<WarmSpawnResources, Box<CliRunResponse>> {
     let (effective_cwd, temp_cwd_guard, temp_mcp_config_guard) =
         prepare_warm_temp_resources(request, spec, options, started_at).await?;
-    let (env_owned, agy_home_dir) =
+    let (mut env_owned, agy_home_dir) =
         prepare_warm_spawn_env(request, spec, &effective_cwd, validated_env_ctx, options);
     let temp_agy_gemini_dir_guard = match materialize_temp_agy_gemini_dir(
         request.provider,
@@ -2062,6 +2068,33 @@ async fn prepare_warm_spawn_resources(
             )));
         }
     };
+    let host_codex_dir = resolve_host_codex_dir(&env_owned);
+    let temp_codex_home_dir_guard =
+        match materialize_temp_codex_home_dir(request.provider, host_codex_dir).await {
+            Ok(guard) => guard,
+            Err((status, code, diag)) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(temp_agy_gemini_dir_guard);
+                    drop(temp_mcp_config_guard);
+                    drop(temp_cwd_guard);
+                })
+                .await;
+                return Err(Box::new(build_error_response(
+                    request,
+                    spec.workspace_bound,
+                    status,
+                    code,
+                    Some(diag),
+                    started_at,
+                )));
+            }
+        };
+    if let Some(codex_dir) = temp_codex_home_dir_guard.as_ref() {
+        env_owned.insert(
+            "CODEX_HOME".to_owned(),
+            codex_dir.path().as_os_str().to_os_string(),
+        );
+    }
     let argv = prepare_warm_spawn_argv(
         request,
         spec,
@@ -2077,6 +2110,7 @@ async fn prepare_warm_spawn_resources(
         temp_cwd_guard,
         temp_mcp_config_guard,
         temp_agy_gemini_dir_guard,
+        temp_codex_home_dir_guard,
         env_owned,
         agy_home_dir,
         argv,
@@ -2099,6 +2133,7 @@ async fn spawn_warm_process(
         temp_cwd_guard,
         temp_mcp_config_guard,
         temp_agy_gemini_dir_guard,
+        temp_codex_home_dir_guard,
         env_owned,
         agy_home_dir,
         argv,
@@ -2142,6 +2177,7 @@ async fn spawn_warm_process(
         Ok(h) => h,
         Err(resp) => {
             let _ = tokio::task::spawn_blocking(move || {
+                drop(temp_codex_home_dir_guard);
                 drop(temp_agy_gemini_dir_guard);
                 drop(temp_mcp_config_guard);
                 drop(temp_cwd_guard);
@@ -2172,6 +2208,7 @@ async fn spawn_warm_process(
         temp_cwd_guard,
         temp_mcp_config_guard,
         temp_agy_gemini_dir_guard,
+        temp_codex_home_dir_guard,
         agy_home_dir,
         codex_thread_id: None,
         next_rpc_id: 1,

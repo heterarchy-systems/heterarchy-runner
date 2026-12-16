@@ -24,6 +24,11 @@ const AGY_SEED_AUTH_FILES: [(&str, &str); 5] = [
     ("antigravity", "onboarding.json"),
     ("antigravity", "installation_id"),
 ];
+const CODEX_SEED_AUTH_FILES: [(&str, u64); 3] = [
+    ("auth.json", 256 * 1024),
+    ("version.json", 64 * 1024),
+    ("installation_id", 64 * 1024),
+];
 const CODEX_CODE_MODE_HOST_BINARY: &str = "codex-code-mode-host";
 pub(crate) const DEFAULT_SAFE_SEARCH_PATH: &str = "/usr/bin:/bin";
 
@@ -1060,6 +1065,64 @@ impl TempAgyGeminiDir {
     }
 }
 
+fn seed_codex_host_auth_files(
+    host_codex_dir: &Path,
+    dst_root: &Path,
+) -> Result<(), std::io::Error> {
+    let Ok(src_dir_meta) = fs::symlink_metadata(host_codex_dir) else {
+        return Ok(());
+    };
+    if !src_dir_meta.file_type().is_dir() {
+        return Ok(());
+    }
+    for (file_name, max_bytes) in CODEX_SEED_AUTH_FILES {
+        let src_path = host_codex_dir.join(file_name);
+        let Some(bytes) = read_bounded_regular_file(&src_path, max_bytes) else {
+            continue;
+        };
+        write_private_file(&dst_root.join(file_name), &bytes)?;
+    }
+    Ok(())
+}
+
+/// RAII temporary isolated Codex `CODEX_HOME` directory created strictly inside a
+/// private `/tmp` directory (`0o700` dir, `0o600` empty `config.toml` and bounded
+/// auth files) so `codex` never deep-merges ambient `$HOME/.codex/config.toml`
+/// tables while preserving login auth state and cleaning up automatically on drop.
+#[derive(Debug)]
+pub struct TempCodexHomeDir {
+    dir: TempIsolatedCwd,
+}
+
+impl TempCodexHomeDir {
+    /// Materialize an isolated `CODEX_HOME` directory containing an empty
+    /// `config.toml` (`0o600`) and bounded non-symlink regular auth files
+    /// (`auth.json` <= 256 KiB, `version.json` <= 64 KiB, `installation_id` <= 64 KiB)
+    /// seeded from `host_codex_dir` when present.
+    ///
+    /// # Errors
+    /// Returns an I/O error if directory/file creation, permission hardening, or
+    /// writing fails.
+    pub fn create(host_codex_dir: Option<&Path>) -> Result<Self, std::io::Error> {
+        let dir = TempIsolatedCwd::new("heterarchy-runner-codex-home-")?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+
+        write_private_file(&dir.path().join("config.toml"), b"")?;
+
+        if let Some(src_codex) = host_codex_dir {
+            seed_codex_host_auth_files(src_codex, dir.path())?;
+        }
+
+        Ok(Self { dir })
+    }
+
+    /// Root path to assign to `CODEX_HOME` in the child environment.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1501,6 +1564,84 @@ mod tests {
 
         drop(isolated);
         assert!(!root_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn temp_codex_home_dir_writes_empty_config_seeds_bounded_regular_auth_skips_symlinks_and_drops()
+    -> TestResult {
+        let host = TempIsolatedCwd::new("heterarchy-codex-host-home-")?;
+        let host_codex = host.path().join(".codex");
+        fs::create_dir_all(&host_codex)?;
+
+        // Poisoned ambient host config.toml must never leak into CODEX_HOME.
+        fs::write(
+            host_codex.join("config.toml"),
+            "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n",
+        )?;
+        fs::write(host_codex.join("auth.json"), r#"{"token":"codex-auth"}"#)?;
+        fs::write(
+            host_codex.join("version.json"),
+            r#"{"latest_version":"1.0.0"}"#,
+        )?;
+        fs::write(host_codex.join("installation_id"), "codex-install-123\n")?;
+
+        let isolated = TempCodexHomeDir::create(Some(&host_codex))?;
+        let root_path = isolated.path().to_path_buf();
+        assert_eq!(
+            fs::metadata(&root_path)?.permissions().mode() & 0o777,
+            0o700
+        );
+
+        let config_path = root_path.join("config.toml");
+        assert_eq!(
+            fs::metadata(&config_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&config_path)?, "");
+
+        let auth_path = root_path.join("auth.json");
+        assert_eq!(
+            fs::metadata(&auth_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&auth_path)?, r#"{"token":"codex-auth"}"#);
+        assert_eq!(
+            fs::read_to_string(root_path.join("version.json"))?,
+            r#"{"latest_version":"1.0.0"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(root_path.join("installation_id"))?,
+            "codex-install-123\n"
+        );
+
+        drop(isolated);
+        assert!(!root_path.exists());
+
+        // Symlinked auth.json, oversized files, and symlinked host_codex_dir must be skipped.
+        let outside_secret = host.path().join("outside-auth.json");
+        fs::write(&outside_secret, r#"{"secret":"must-not-follow-symlink"}"#)?;
+        let host_sym = host.path().join("codex-with-symlink");
+        fs::create_dir_all(&host_sym)?;
+        std::os::unix::fs::symlink(&outside_secret, host_sym.join("auth.json"))?;
+        fs::write(host_sym.join("version.json"), vec![b'x'; 65 * 1024])?;
+
+        let isolated_sym = TempCodexHomeDir::create(Some(&host_sym))?;
+        assert!(!isolated_sym.path().join("auth.json").exists());
+        assert!(!isolated_sym.path().join("version.json").exists());
+        assert_eq!(
+            fs::read_to_string(isolated_sym.path().join("config.toml"))?,
+            ""
+        );
+
+        let symlink_codex_dir = host.path().join("symlink-codex-dir");
+        std::os::unix::fs::symlink(&host_codex, &symlink_codex_dir)?;
+        let isolated_sym_dir = TempCodexHomeDir::create(Some(&symlink_codex_dir))?;
+        assert!(!isolated_sym_dir.path().join("auth.json").exists());
+        assert_eq!(
+            fs::read_to_string(isolated_sym_dir.path().join("config.toml"))?,
+            ""
+        );
         Ok(())
     }
 }

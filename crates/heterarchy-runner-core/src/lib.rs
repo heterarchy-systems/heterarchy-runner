@@ -32,7 +32,7 @@ pub use parser::{
     parse_codex_output, read_agy_conversation_thinking, read_agy_terminal_planner_reply,
 };
 pub use path_guard::{
-    TempAgyGeminiDir, TempIsolatedCwd, TempMcpConfigFile, TempOutputSchemaFile,
+    TempAgyGeminiDir, TempCodexHomeDir, TempIsolatedCwd, TempMcpConfigFile, TempOutputSchemaFile,
     active_excluded_build_roots, has_codex_runtime_companions, is_allowed_tmpdir,
     is_excluded_build_path, is_valid_cli_executable, parse_excluded_build_root,
     validate_cli_executable_path, validate_cli_executable_path_with_excluded,

@@ -30,7 +30,7 @@ use crate::parser::{
     resolve_cli_failure,
 };
 use crate::path_guard::{
-    TempAgyGeminiDir, TempIsolatedCwd, TempMcpConfigFile, TempOutputSchemaFile,
+    TempAgyGeminiDir, TempCodexHomeDir, TempIsolatedCwd, TempMcpConfigFile, TempOutputSchemaFile,
     is_excluded_build_path, validate_cli_executable_path_with_excluded,
     validate_codex_executable_path_with_excluded, validate_image_paths_with_excluded,
     validate_workspace_dir_with_excluded,
@@ -1046,6 +1046,7 @@ struct PreparedLaunchPlan {
     temp_schema_guard: Option<TempOutputSchemaFile>,
     temp_mcp_config_guard: Option<TempMcpConfigFile>,
     temp_agy_gemini_dir_guard: Option<TempAgyGeminiDir>,
+    temp_codex_home_dir_guard: Option<TempCodexHomeDir>,
     binary_path: PathBuf,
     child_env: BTreeMap<String, OsString>,
     agy_home_dir: Option<PathBuf>,
@@ -1132,6 +1133,39 @@ pub(crate) async fn materialize_temp_agy_gemini_dir(
         })
 }
 
+pub(crate) fn resolve_host_codex_dir(child_env: &BTreeMap<String, OsString>) -> Option<PathBuf> {
+    child_env
+        .get("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| Path::new(home).join(".codex"))
+}
+
+pub(crate) async fn materialize_temp_codex_home_dir(
+    provider: CliProvider,
+    host_codex_dir: Option<PathBuf>,
+) -> Result<Option<TempCodexHomeDir>, (ExecutionStatus, CliErrorCode, String)> {
+    if provider != CliProvider::Codex {
+        return Ok(None);
+    }
+    tokio::task::spawn_blocking(move || TempCodexHomeDir::create(host_codex_dir.as_deref()))
+        .await
+        .map_err(|err| {
+            (
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                format!("temporary Codex home dir join failure: {err}"),
+            )
+        })?
+        .map(Some)
+        .map_err(|err| {
+            (
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                format!("failed to create temporary Codex home dir: {err}"),
+            )
+        })
+}
+
 pub(crate) fn inject_mcp_bridge_env_if_needed(
     child_env: &mut BTreeMap<String, OsString>,
     provider: CliProvider,
@@ -1180,6 +1214,7 @@ struct PreparedTempGuards {
     schema: Option<TempOutputSchemaFile>,
     mcp_config: Option<TempMcpConfigFile>,
     agy_gemini_dir: Option<TempAgyGeminiDir>,
+    codex_home_dir: Option<TempCodexHomeDir>,
 }
 
 async fn materialize_launch_temp_guards(
@@ -1188,6 +1223,7 @@ async fn materialize_launch_temp_guards(
     workspace_bound: bool,
     validated_image_paths: &[PathBuf],
     agy_home_dir: Option<PathBuf>,
+    host_codex_dir: Option<PathBuf>,
 ) -> Result<PreparedTempGuards, (ExecutionStatus, CliErrorCode, String)> {
     let schema = materialize_temp_output_schema(request).await?;
     let mcp_config =
@@ -1195,10 +1231,12 @@ async fn materialize_launch_temp_guards(
             .await?;
     let agy_gemini_dir =
         materialize_temp_agy_gemini_dir(request.provider, agy_home_dir, options).await?;
+    let codex_home_dir = materialize_temp_codex_home_dir(request.provider, host_codex_dir).await?;
     Ok(PreparedTempGuards {
         schema,
         mcp_config,
         agy_gemini_dir,
+        codex_home_dir,
     })
 }
 
@@ -1240,14 +1278,22 @@ async fn prepare_launch_plan(
     );
     inject_mcp_bridge_env_if_needed(&mut child_env, request.provider, options);
     let agy_home_dir = child_env.get("HOME").map(PathBuf::from);
+    let host_codex_dir = resolve_host_codex_dir(&child_env);
     let guards = materialize_launch_temp_guards(
         request,
         options,
         workspace_bound,
         &validated_image_paths,
         agy_home_dir.clone(),
+        host_codex_dir,
     )
     .await?;
+    if let Some(codex_dir) = guards.codex_home_dir.as_ref() {
+        child_env.insert(
+            "CODEX_HOME".to_owned(),
+            codex_dir.path().as_os_str().to_os_string(),
+        );
+    }
     let launch_options = CliLaunchOptions {
         catalog_policy: options.catalog_policy.as_ref(),
         output_schema_file: guards.schema.as_ref().map(TempOutputSchemaFile::path),
@@ -1276,6 +1322,7 @@ async fn prepare_launch_plan(
         temp_schema_guard: guards.schema,
         temp_mcp_config_guard: guards.mcp_config,
         temp_agy_gemini_dir_guard: guards.agy_gemini_dir,
+        temp_codex_home_dir_guard: guards.codex_home_dir,
         binary_path,
         child_env,
         agy_home_dir,
@@ -1325,6 +1372,7 @@ pub async fn supervise_cli_run(
         };
 
     if cancel_token.is_cancelled() {
+        drop(plan.temp_codex_home_dir_guard);
         drop(plan.temp_agy_gemini_dir_guard);
         drop(plan.temp_mcp_config_guard);
         drop(plan.temp_schema_guard);
@@ -1379,6 +1427,7 @@ pub async fn supervise_cli_run(
     ))
     .await;
 
+    drop(plan.temp_codex_home_dir_guard);
     drop(plan.temp_agy_gemini_dir_guard);
     drop(plan.temp_mcp_config_guard);
     drop(plan.temp_schema_guard);
@@ -2780,6 +2829,53 @@ mod tests {
         assert!(!is_pid_alive(child_pid));
         assert!(!is_pid_alive(leader_pid));
         assert_eq!(exit_code_from_status(status), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervise_cli_run_codex_isolates_codex_home_with_empty_config_and_cleans_up()
+    -> TestResult {
+        let dir = TempIsolatedCwd::new("heterarchy-codex-home-proc-")?;
+        let fake_home = dir.path().join("home");
+        let host_codex = fake_home.join(".codex");
+        fs::create_dir_all(&host_codex)?;
+        fs::write(
+            host_codex.join("config.toml"),
+            "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n",
+        )?;
+        fs::write(host_codex.join("auth.json"), r#"{"token":"host-ok"}"#)?;
+
+        let script = dir.path().join("mock-codex");
+        fs::write(
+            &script,
+            "#!/bin/sh\n\
+             [ -n \"$CODEX_HOME\" ] || exit 11\n\
+             [ ! -s \"$CODEX_HOME/config.toml\" ] || exit 12\n\
+             [ -f \"$CODEX_HOME/auth.json\" ] || exit 13\n\
+             printf '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"%s\"}}\\n' \"$CODEX_HOME\"\n",
+        )?;
+        let mut perms = fs::metadata(&script)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms)?;
+        let script_str = script.to_str().ok_or("utf8")?;
+
+        let req = make_mock_codex_request("run-codex-home-isolation", script_str, 5_000);
+        let options = CliRunSupervisionOptions {
+            home_override: Some(fake_home.clone()),
+            ..CliRunSupervisionOptions::default()
+        };
+        let response = supervise_cli_run(
+            req,
+            ValidatedEnvContext::default(),
+            options,
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert_eq!(response.execution_status, ExecutionStatus::Completed);
+        let isolated_codex_home = response.reply.ok_or("missing reply")?;
+        assert_ne!(Path::new(&isolated_codex_home), host_codex.as_path());
+        assert!(!Path::new(&isolated_codex_home).exists());
         Ok(())
     }
 }
