@@ -8,14 +8,15 @@ use std::fs;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::unix::pipe;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::command::{
@@ -988,11 +989,15 @@ pub struct CliRunSupervisionOptions {
     pub catalog_policy: Option<ModelCatalogPolicy>,
     pub mounted_mcp_servers: Vec<MountedMcpServer>,
     pub mcp_bridge_token: Option<String>,
+    pub mcp_session_handle_id: Option<String>,
+    pub mcp_turn_authorization: Option<McpTurnAuthorizationContext>,
+    pub mcp_turn_authorization_tx: Option<mpsc::UnboundedSender<McpTurnAuthorizationEvent>>,
     pub home_override: Option<PathBuf>,
     pub runner_instance_id: Option<String>,
     pub termination_grace_ms: Option<u64>,
     pub agy_idle_after_response_ms: Option<u64>,
     pub agy_idle_stall_ms: Option<u64>,
+    pub first_event_timeout_ms: Option<u64>,
     pub process_spawned_tx: Option<mpsc::Sender<ProcessOwnershipIdentity>>,
 }
 
@@ -1013,6 +1018,18 @@ impl std::fmt::Debug for CliRunSupervisionOptions {
                 "mcp_bridge_token",
                 &self.mcp_bridge_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field(
+                "mcp_session_handle_id",
+                &self.mcp_session_handle_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "mcp_turn_authorization",
+                &self.mcp_turn_authorization.as_ref().map(|_| "[BOUND]"),
+            )
+            .field(
+                "mcp_turn_authorization_tx",
+                &self.mcp_turn_authorization_tx.as_ref().map(|_| "[SET]"),
+            )
             .field("home_override", &self.home_override)
             .field("runner_instance_id", &self.runner_instance_id)
             .field("termination_grace_ms", &self.termination_grace_ms)
@@ -1021,8 +1038,157 @@ impl std::fmt::Debug for CliRunSupervisionOptions {
                 &self.agy_idle_after_response_ms,
             )
             .field("agy_idle_stall_ms", &self.agy_idle_stall_ms)
+            .field("first_event_timeout_ms", &self.first_event_timeout_ms)
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct McpTurnAuthorizationContext {
+    pub run_id: String,
+    pub dag_run_id: Option<String>,
+    pub member_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub role: String,
+    pub read_only_tools: bool,
+    pub driver_epoch: i64,
+    pub server_ids: Vec<String>,
+    pub tool_acl_digest: String,
+    pub server_config_fingerprints: Vec<(String, String)>,
+    pub expires_at_epoch_sec: u64,
+    pub nonce: String,
+}
+
+pub enum McpTurnAuthorizationEvent {
+    Begin {
+        session_handle_id: String,
+        context: Box<McpTurnAuthorizationContext>,
+        activation: Arc<McpTurnActivationState>,
+        ack: oneshot::Sender<bool>,
+    },
+    End {
+        session_handle_id: String,
+        generation: u64,
+    },
+}
+
+static NEXT_MCP_TURN_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub struct McpTurnActivationState {
+    generation: u64,
+    state: AtomicU8,
+}
+
+const MCP_TURN_PENDING: u8 = 0;
+const MCP_TURN_ACTIVE: u8 = 1;
+const MCP_TURN_CLOSED: u8 = 2;
+
+impl McpTurnActivationState {
+    #[must_use]
+    pub fn new() -> Self {
+        let generation = NEXT_MCP_TURN_GENERATION.fetch_add(1, Ordering::Relaxed);
+        Self {
+            generation: generation.max(1),
+            state: AtomicU8::new(MCP_TURN_PENDING),
+        }
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.state.load(Ordering::Acquire) == MCP_TURN_ACTIVE
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == MCP_TURN_CLOSED
+    }
+
+    pub fn activate(&self) -> bool {
+        self.state
+            .compare_exchange(
+                MCP_TURN_PENDING,
+                MCP_TURN_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub fn close(&self) {
+        self.state.store(MCP_TURN_CLOSED, Ordering::Release);
+    }
+}
+
+impl Default for McpTurnActivationState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) struct McpTurnActivationGuard {
+    activation: Arc<McpTurnActivationState>,
+    session_handle_id: String,
+    sender: mpsc::UnboundedSender<McpTurnAuthorizationEvent>,
+}
+
+impl Drop for McpTurnActivationGuard {
+    fn drop(&mut self) {
+        let generation = self.activation.generation();
+        self.activation.close();
+        let _ = self.sender.send(McpTurnAuthorizationEvent::End {
+            session_handle_id: self.session_handle_id.clone(),
+            generation,
+        });
+    }
+}
+
+pub(crate) async fn begin_mcp_turn_authorization(
+    options: &CliRunSupervisionOptions,
+    session_handle_id: &str,
+) -> Result<Option<McpTurnActivationGuard>, &'static str> {
+    let Some(context) = options.mcp_turn_authorization.as_ref() else {
+        return if options.mcp_bridge_token.is_some() {
+            Err("MCP turn authorization context is unavailable")
+        } else {
+            Ok(None)
+        };
+    };
+    if session_handle_id.is_empty() {
+        return Err("MCP session handle is empty");
+    }
+    let Some(sender) = options.mcp_turn_authorization_tx.as_ref() else {
+        return Err("MCP turn authorization channel is unavailable");
+    };
+    let sender = sender.clone();
+    let activation = Arc::new(McpTurnActivationState::new());
+    let (ack_tx, ack_rx) = oneshot::channel();
+    sender
+        .send(McpTurnAuthorizationEvent::Begin {
+            session_handle_id: session_handle_id.to_owned(),
+            context: Box::new(context.clone()),
+            activation: Arc::clone(&activation),
+            ack: ack_tx,
+        })
+        .map_err(|_| "MCP turn authorization receiver is unavailable")?;
+    if !ack_rx.await.unwrap_or(false) || !activation.activate() {
+        activation.close();
+        let _ = sender.send(McpTurnAuthorizationEvent::End {
+            session_handle_id: session_handle_id.to_owned(),
+            generation: activation.generation(),
+        });
+        return Err("MCP turn authorization was rejected");
+    }
+    Ok(Some(McpTurnActivationGuard {
+        activation,
+        session_handle_id: session_handle_id.to_owned(),
+        sender,
+    }))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1030,12 +1196,14 @@ pub(crate) struct ChildTimingConfig {
     pub(crate) termination_grace: Duration,
     pub(crate) idle_after_response: Duration,
     pub(crate) idle_stall: Duration,
+    pub(crate) first_event_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TerminationReason {
     Cancelled,
     TimedOut,
+    FirstEventTimedOut { timeout_ms: u64 },
     AgyBackgroundIdleStall { idle_ms: u64 },
     OutputLimit,
 }
@@ -1310,7 +1478,7 @@ async fn prepare_launch_plan(
         request.approval_mode,
         request.enable_web_search,
         workspace_bound,
-        request.timeout_ms,
+        request.effective_timeout_ms(),
         &validated_image_paths,
         excluded_root,
         &launch_options,
@@ -1335,6 +1503,7 @@ async fn prepare_launch_plan(
 /// group (`pgid == pid`), streaming parsed live events and deterministically
 /// tearing down the entire process group on exit, timeout, output limit, or
 /// cancellation.
+#[allow(clippy::too_many_lines)]
 pub async fn supervise_cli_run(
     request: CliRunRequest,
     validated_env_ctx: ValidatedEnvContext,
@@ -1403,11 +1572,35 @@ pub async fn supervise_cli_run(
                 .agy_idle_stall_ms
                 .unwrap_or(DEFAULT_AGY_IDLE_STALL_MS),
         ),
+        first_event_timeout: options.first_event_timeout_ms.map(Duration::from_millis),
     };
     let agy_gemini_dir = plan
         .temp_agy_gemini_dir_guard
         .as_ref()
         .map(|guard| guard.path().to_path_buf());
+    let mcp_turn_guard = match begin_mcp_turn_authorization(
+        &options,
+        options.mcp_session_handle_id.as_deref().unwrap_or(""),
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(detail) => {
+            drop(plan.temp_codex_home_dir_guard);
+            drop(plan.temp_agy_gemini_dir_guard);
+            drop(plan.temp_mcp_config_guard);
+            drop(plan.temp_schema_guard);
+            drop(plan.temp_cwd_guard);
+            return build_error_response(
+                &request,
+                workspace_bound,
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                Some(detail.to_owned()),
+                started_at,
+            );
+        }
+    };
     let response = Box::pin(run_spawned_child(
         &request,
         workspace_bound,
@@ -1427,6 +1620,7 @@ pub async fn supervise_cli_run(
     ))
     .await;
 
+    drop(mcp_turn_guard);
     drop(plan.temp_codex_home_dir_guard);
     drop(plan.temp_agy_gemini_dir_guard);
     drop(plan.temp_mcp_config_guard);
@@ -1520,22 +1714,32 @@ struct StdinWriterGuard {
 }
 
 impl StdinWriterGuard {
-    fn spawn(pending: Option<(pipe::Sender, Vec<u8>)>) -> Self {
-        let handle = pending.map(|(mut stdin_tx, payload)| {
-            tokio::spawn(async move {
-                if let Err(err) = stdin_tx.write_all(&payload).await
-                    && err.kind() != std::io::ErrorKind::BrokenPipe
-                {
-                    tracing::debug!(
-                        %err,
-                        "child stdin write stopped before full payload delivery"
-                    );
-                }
-                let _ = stdin_tx.shutdown().await;
-                drop(stdin_tx);
-            })
+    fn spawn(
+        pending: Option<(pipe::Sender, Vec<u8>)>,
+    ) -> (Self, Option<tokio::sync::oneshot::Receiver<()>>) {
+        let Some((mut stdin_tx, payload)) = pending else {
+            return (Self { handle: None }, None);
+        };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            if let Err(err) = stdin_tx.write_all(&payload).await
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                tracing::debug!(
+                    %err,
+                    "child stdin write stopped before full payload delivery"
+                );
+            }
+            let _ = stdin_tx.shutdown().await;
+            drop(stdin_tx);
+            let _ = done_tx.send(());
         });
-        Self { handle }
+        (
+            Self {
+                handle: Some(handle),
+            },
+            Some(done_rx),
+        )
     }
 
     async fn finish(mut self) {
@@ -1719,7 +1923,15 @@ async fn run_spawned_child(
         let _ = tx.send(handle.ownership().clone()).await;
     }
 
-    let stdin_writer_guard = StdinWriterGuard::spawn(pending_stdin);
+    let (stdin_writer_guard, mut prompt_delivered_rx) = StdinWriterGuard::spawn(pending_stdin);
+    let mut saw_first_event = false;
+    let mut first_event_sleep = if prompt_delivered_rx.is_none() {
+        timing
+            .first_event_timeout
+            .map(|dur| Box::pin(tokio::time::sleep(dur)))
+    } else {
+        None
+    };
 
     if let (Some(tx), Some(runner_instance_id)) = (live_tx, runner_instance_id.as_ref()) {
         let _ = tx.try_send(StreamOutboundEvent::Started(CliRunStartedEvent {
@@ -1749,7 +1961,7 @@ async fn run_spawned_child(
     let mut live_seq: u64 = 0;
 
     let timeout_sleep = request
-        .timeout_ms
+        .effective_timeout_ms()
         .map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
     let mut timeout_sleep = timeout_sleep;
     let mut leader_poll_backoff = LEADER_POLL_INITIAL_INTERVAL;
@@ -1793,6 +2005,34 @@ async fn run_spawned_child(
                 break;
             }
             () = async {
+                if let Some(rx) = prompt_delivered_rx.as_mut() {
+                    let _ = rx.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if prompt_delivered_rx.is_some() => {
+                prompt_delivered_rx = None;
+                if !saw_first_event && first_event_sleep.is_none() {
+                    first_event_sleep = timing
+                        .first_event_timeout
+                        .map(|dur| Box::pin(tokio::time::sleep(dur)));
+                }
+            }
+            () = async {
+                if let Some(sleep) = first_event_sleep.as_mut() {
+                    sleep.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if first_event_sleep.is_some() => {
+                termination_reason = Some(TerminationReason::FirstEventTimedOut {
+                    timeout_ms: timing
+                        .first_event_timeout
+                        .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)),
+                });
+                break;
+            }
+            () = async {
                 if let Some(sleep) = timeout_sleep.as_mut() {
                     sleep.await;
                 } else {
@@ -1828,6 +2068,10 @@ async fn run_spawned_child(
                         );
                     }
                     Ok(n) => {
+                        if n > 0 {
+                            saw_first_event = true;
+                            first_event_sleep = None;
+                        }
                         let slice = &out_chunk[..n];
                         let remaining = MAX_CLI_STDOUT_BYTES.saturating_sub(stdout_buf.len());
                         let accepted = &slice[..n.min(remaining)];
@@ -2035,6 +2279,7 @@ async fn run_spawned_child(
             }
             TerminationReason::Cancelled
             | TerminationReason::TimedOut
+            | TerminationReason::FirstEventTimedOut { .. }
             | TerminationReason::OutputLimit => None,
         } && let Some(recovered) = try_recover_agy_completed_response(
             request,
@@ -2058,9 +2303,15 @@ async fn run_spawned_child(
                 bounded_stderr.or_else(|| {
                     Some(format!(
                         "CLI execution timed out after {}ms",
-                        request.timeout_ms.unwrap_or(0)
+                        request.effective_timeout_ms().unwrap_or(0)
                     ))
                 }),
+            ),
+            TerminationReason::FirstEventTimedOut { timeout_ms } => (
+                CliErrorCode::CliTimeout,
+                Some(format!(
+                    "CLI startup stalled: no first event received within {timeout_ms}ms after prompt delivery"
+                )),
             ),
             TerminationReason::AgyBackgroundIdleStall { idle_ms } => (
                 CliErrorCode::CliTimeout,
@@ -2248,6 +2499,7 @@ pub(crate) fn build_child_response(
         latency_ms: meta.latency_ms,
         provider_session_id,
         warm_hit,
+        session_trace: None,
     }
 }
 
@@ -2593,6 +2845,7 @@ pub(crate) fn build_error_response(
         latency_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
         provider_session_id: None,
         warm_hit: false,
+        session_trace: None,
     }
 }
 
@@ -2638,6 +2891,8 @@ mod tests {
             resume_provider_session_id: None,
             mcp_profile_hash: None,
             mcp_mount_policy: None,
+            driver_epoch: None,
+            first_event_timeout_ms: None,
         }
     }
 

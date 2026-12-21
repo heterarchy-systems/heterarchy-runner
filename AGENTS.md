@@ -18,6 +18,7 @@ This file is the repository entrypoint for coding agents working in `heterarchy-
 **`heterarchy-runner` owns ONLY local `codex`, `agy`, and `claude` CLI execution supervision (`127.0.0.1:8800`).**
 Its scope is strictly:
 - CLI executable discovery, configured path validation, and CLI quota probing (`/v1/cli/config`, `/v1/cli/settings`, `/v1/cli/quotas`);
+- an optional owner-only runtime state directory (`HETERARCHY_RUNNER_STATE_DIR`) for operational CLI configuration, active-process identity/orphan cleanup, and bounded protected receipt evidence; this is not durable business run history;
 - workspace `cwd` confinement, configured excluded build root (`HETERARCHY_EXCLUDED_BUILD_ROOT`) exclusion, and scrubbed child environment construction;
 - closed `argv` construction (`codex exec --json`, `agy --output-format stream-json`, `claude -p --output-format stream-json --verbose --safe-mode`, sandbox/permission policies, reasoning tier normalization);
 - isolated process-group spawning (`CommandExt::process_group(0)`), zombie-pinned `Child` retention, deterministic `-pgid` group cleanup on completion/timeout/cancel/SSE disconnect, and global concurrency semaphore gating;

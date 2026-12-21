@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -23,25 +24,33 @@ use heterarchy_runner_core::types::{
 };
 use heterarchy_runner_core::{
     CancelRunResponse, CliConfig, CliErrorCode, CliQuotasResponse, CliRunRequest, CliRunResponse,
-    CliRunSupervisionOptions, CliSettingsResponse, ErrorEnvelope, ExecutionStatus, HealthResponse,
-    LIVE_EVENT_CHANNEL_CAPACITY, McpAccessClass, McpServerProbeResponse, McpServerRegistration,
-    McpServersListResponse, McpTransportConfig, ModelCatalogPolicy, MountedMcpServer,
-    ProcessOwnershipIdentity, StreamOutboundEvent, WarmLedgerEvent,
-    inspect_cli_settings_with_excluded, is_excluded_build_path, parse_excluded_build_root,
-    supervise_cli_run, validate_cli_executable_path_with_excluded,
-    validate_codex_executable_path_with_excluded, validate_mcp_server_id,
-    validate_mcp_server_registrations, validate_model_catalog_policy,
+    CliRunSupervisionOptions, CliSettingsResponse, DEFAULT_WARM_SESSION_IDLE_TTL_MS, ErrorEnvelope,
+    ExecutionStatus, HealthResponse, LIVE_EVENT_CHANNEL_CAPACITY, MAX_WARM_SESSION_TTL_MS,
+    McpAccessClass, McpServerProbeResponse, McpServerRegistration, McpServersListResponse,
+    McpToolAccess, McpTransportConfig, McpTurnAuthorizationContext, McpTurnAuthorizationEvent,
+    ModelCatalogPolicy, MountedMcpReadToolPin, MountedMcpServer, ProcessOwnershipIdentity,
+    StreamOutboundEvent, UNBOUNDED_EXECUTION_TIMEOUT_MS, WarmLedgerEvent,
+    compute_dynamic_first_event_timeout_ms, compute_mcp_tool_acl_digest,
+    inspect_cli_settings_with_excluded, is_excluded_build_path, is_forbidden_gateway_admin_mcp_url,
+    is_read_only_role, parse_excluded_build_root, supervise_cli_run,
+    validate_cli_executable_path_with_excluded, validate_codex_executable_path_with_excluded,
+    validate_mcp_server_id, validate_mcp_server_registrations, validate_model_catalog_policy,
     validate_run_request_with_policy,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::WatchStream;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::mcp_hub::{McpBridgeReply, McpHubError, find_mcp_registration};
+use crate::mcp_security::{
+    HubWriteIntent, McpCapabilityClaims, RunWriteContext, RunWriteFenceSummary, current_epoch_sec,
+};
 use crate::scheduler::{LaneAcquireError, LanePermit};
 use crate::state::{
-    ActiveRunGuard, CliConfigUpdateError, ProtectedRunRegistrationError, RunnerState,
+    ActiveRunGuard, ActiveRunRegistrationError, CliConfigUpdateError,
+    ProtectedRunRegistrationError, RunnerState,
 };
 use crate::stream_hub::{ReplayStep, RunStreamJournal};
 
@@ -54,6 +63,7 @@ const SEC_FETCH_MODE_HEADER: HeaderName = HeaderName::from_static("sec-fetch-mod
 const SEC_FETCH_DEST_HEADER: HeaderName = HeaderName::from_static("sec-fetch-dest");
 const LAST_EVENT_ID_HEADER: HeaderName = HeaderName::from_static("last-event-id");
 const MCP_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-runner-mcp-token");
+const IDEMPOTENCY_KEY_HEADER: HeaderName = HeaderName::from_static("idempotency-key");
 const MCP_ENV_REDACTED_SENTINEL: &str = "[REDACTED]";
 
 #[derive(Debug, Default, Deserialize)]
@@ -105,10 +115,38 @@ struct PutCliConfigRequest {
     mcp_servers: Option<Vec<McpServerRegistration>>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpDiagnosticProbeQuery {
+    #[serde(default)]
+    workspace_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum McpDiagnosticProbeStatus {
+    Ready,
+    AuthPending,
+    Unverified,
+    Unavailable,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpDiagnosticProbeResponse {
+    server_id: String,
+    status: McpDiagnosticProbeStatus,
+    tools_count: Option<usize>,
+}
+
 /// Construct the complete Axum router with bounded body limits and shared state.
 pub fn build_router(state: RunnerState) -> Router {
     let config_routes = Router::new()
         .route("/v1/cli/config", get(get_cli_config).put(put_cli_config))
+        .route(
+            "/v1/mcp/servers/{server_id}/diagnostic-probe",
+            post(post_mcp_server_diagnostic_probe),
+        )
         .layer(DefaultBodyLimit::max(CONFIG_BODY_LIMIT_BYTES));
 
     let run_routes = Router::new()
@@ -128,6 +166,14 @@ pub fn build_router(state: RunnerState) -> Router {
         .route(
             "/v1/mcp/servers/{server_id}/probe",
             post(post_mcp_server_probe),
+        )
+        .route(
+            "/v1/mcp/runs/{run_id}/freeze-writes",
+            post(post_mcp_freeze_writes),
+        )
+        .route(
+            "/v1/mcp/runs/{run_id}/write-intents",
+            get(get_mcp_write_intents),
         )
         .route("/v1/runs/{run_id}/stream", get(get_run_stream_replay))
         .route("/v1/runs/{run_id}/events", get(get_run_stream_replay))
@@ -173,18 +219,16 @@ async fn enforce_local_request_guard(
 
     if !state.allow_non_loopback() {
         let mut host_iter = headers.get_all(header::HOST).iter();
-        if let Some(first_host) = host_iter.next()
-            && (host_iter.next().is_some()
-                || first_host
-                    .to_str()
-                    .ok()
-                    .is_none_or(|raw| !is_loopback_host_header(raw)))
-        {
+        let host_valid = match (host_iter.next(), host_iter.next()) {
+            (Some(first_host), None) => first_host.to_str().is_ok_and(is_loopback_host_header),
+            _ => false,
+        };
+        if !host_valid {
             return (
                 StatusCode::FORBIDDEN,
                 Json(ErrorEnvelope {
                     code: "NON_LOOPBACK_HOST_REJECTED".to_owned(),
-                    message: "Non-loopback Host header rejected".to_owned(),
+                    message: "Missing, duplicate, or non-loopback Host header rejected".to_owned(),
                 }),
             )
                 .into_response();
@@ -230,7 +274,11 @@ fn is_loopback_host_header(raw: &str) -> bool {
         return false;
     }
 
-    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        ip.to_canonical().is_loopback()
+    } else {
+        host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+    }
 }
 
 async fn get_healthz(State(state): State<RunnerState>) -> Json<HealthResponse> {
@@ -507,19 +555,16 @@ async fn get_cli_quotas(
         configured.claude_path,
         extra_query_excluded.as_deref(),
     );
-    let quotas = state
-        .quota_prober()
-        .probe_quotas_cached(
-            guarded_query_codex.as_deref(),
-            guarded_query_agy.as_deref(),
-            guarded_query_claude.as_deref(),
-            guarded_cfg_codex,
-            guarded_cfg_agy,
-            guarded_cfg_claude,
-            excluded_root,
-            query.force_refresh,
-        )
-        .await;
+    let quotas = state.quota_prober().read_quotas_passive(
+        guarded_query_codex.as_deref(),
+        guarded_query_agy.as_deref(),
+        guarded_query_claude.as_deref(),
+        guarded_cfg_codex,
+        guarded_cfg_agy,
+        guarded_cfg_claude,
+        excluded_root,
+        query.force_refresh,
+    );
     Json(quotas)
 }
 
@@ -573,6 +618,7 @@ async fn admit_run_request(
     })?;
 
     validate_request_runner_instance(state, request)?;
+    check_driver_epoch_for_admission(state, request)?;
     let mounted_mcp_servers = resolve_mounted_mcp_servers(state, request, &config.mcp_servers)?;
 
     let protected = request.target_runner_instance_id.is_some();
@@ -596,8 +642,18 @@ async fn admit_run_request(
         None
     };
 
-    let (cancel_token, active_guard) =
-        register_run_for_admission(state, &request.run_id, protected).await?;
+    let dag_run_id = request
+        .env_context
+        .as_ref()
+        .and_then(|ctx| ctx.dag_run_id.as_deref());
+    let (cancel_token, active_guard) = register_run_for_admission(
+        state,
+        &request.run_id,
+        protected,
+        dag_run_id,
+        request.driver_epoch,
+    )
+    .await?;
 
     let mut protected_guard = protected.then(|| ProtectedPreDispatchGuard {
         state: state.clone(),
@@ -645,40 +701,132 @@ async fn admit_run_request(
     })))
 }
 
+fn check_driver_epoch_for_admission(
+    state: &RunnerState,
+    request: &CliRunRequest,
+) -> Result<(), (StatusCode, Json<ErrorEnvelope>)> {
+    if let Some(epoch) = request.driver_epoch {
+        let run_key = request
+            .env_context
+            .as_ref()
+            .and_then(|ctx| ctx.dag_run_id.as_deref())
+            .unwrap_or(&request.run_id);
+        if let Err(current) = state
+            .mcp_hub()
+            .check_or_advance_driver_epoch(run_key, epoch)
+        {
+            return Err(stale_driver_epoch_error(epoch, current));
+        }
+    }
+    Ok(())
+}
+
 async fn register_run_for_admission(
     state: &RunnerState,
     run_id: &str,
     protected: bool,
+    dag_run_id: Option<&str>,
+    driver_epoch: Option<i64>,
 ) -> Result<(CancellationToken, ActiveRunGuard), (StatusCode, Json<ErrorEnvelope>)> {
     if protected {
         state
-            .register_protected_run_async(run_id)
+            .register_protected_run_async(run_id, dag_run_id, driver_epoch)
             .await
             .map_err(protected_registration_error)
     } else {
-        state.register_active_run(run_id).map_err(|_| {
-            (
-                StatusCode::CONFLICT,
-                Json(ErrorEnvelope {
-                    code: "DUPLICATE_RUN_ID".to_owned(),
-                    message: format!("run_id {run_id:?} is already active"),
-                }),
-            )
-        })
+        state
+            .register_active_run_with_epoch(run_id, dag_run_id, driver_epoch)
+            .map_err(|error| match error {
+                ActiveRunRegistrationError::Duplicate => (
+                    StatusCode::CONFLICT,
+                    Json(ErrorEnvelope {
+                        code: "DUPLICATE_RUN_ID".to_owned(),
+                        message: format!("run_id {run_id:?} is already active"),
+                    }),
+                ),
+                ActiveRunRegistrationError::StaleDriverEpoch { requested, current } => {
+                    stale_driver_epoch_error(requested, current)
+                }
+            })
     }
 }
 
+fn stale_driver_epoch_error(requested: i64, current: i64) -> (StatusCode, Json<ErrorEnvelope>) {
+    error_envelope(
+        StatusCode::CONFLICT,
+        "STALE_DRIVER_EPOCH",
+        format!("stale driver_epoch {requested} rejected (current {current})"),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
 async fn supervise_with_ledger(
     state: &RunnerState,
     request: CliRunRequest,
     validated_ctx: ValidatedEnvContext,
     mut options: CliRunSupervisionOptions,
     cancel_token: CancellationToken,
+    quota_config_epoch: u64,
     live_tx: Option<mpsc::Sender<StreamOutboundEvent>>,
 ) -> CliRunResponse {
-    if request.session_key.is_some() {
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    options.mcp_turn_authorization_tx = Some(turn_tx.clone());
+    let turn_state = state.clone();
+    let turn_task = tokio::spawn(async move {
+        while let Some(event) = turn_rx.recv().await {
+            match event {
+                McpTurnAuthorizationEvent::Begin {
+                    session_handle_id,
+                    context,
+                    activation,
+                    ack,
+                } => {
+                    let registered = turn_state.mcp_hub().bind_active_turn(
+                        session_handle_id,
+                        *context,
+                        activation,
+                    );
+                    let _ = ack.send(registered);
+                }
+                McpTurnAuthorizationEvent::End {
+                    session_handle_id,
+                    generation,
+                } => {
+                    turn_state
+                        .mcp_hub()
+                        .unbind_active_turn(&session_handle_id, generation);
+                }
+            }
+        }
+    });
+    if !options.mounted_mcp_servers.is_empty()
+        && (options.first_event_timeout_ms.is_some()
+            || request
+                .env_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.dag_run_id.is_some()))
+    {
+        let cfg = state.cli_config();
+        let hub_runtime = state.mcp_hub_runtime_context(cfg.excluded_build_root.map(PathBuf::from));
+        let mounted_for_warm = options.mounted_mcp_servers.clone();
+        with_warm_ledger(state, 8, |ledger_tx| async move {
+            for mounted in &mounted_for_warm {
+                if mounted.uses_bridge_auth
+                    && let Some(reg) = find_mcp_registration(&cfg.mcp_servers, &mounted.server_id)
+                {
+                    let _ = state
+                        .mcp_hub()
+                        .ensure_server_warm(reg, &hub_runtime, ledger_tx.as_ref())
+                        .await;
+                }
+            }
+        })
+        .await;
+    }
+
+    let response = if request.session_key.is_some() {
         state.ensure_warm_sweeper_started();
-        return with_warm_ledger(state, 16, |ledger_tx| {
+        with_warm_ledger(state, 16, |ledger_tx| {
             Box::pin(state.warm_sessions().execute_turn(
                 request,
                 validated_ctx,
@@ -688,42 +836,47 @@ async fn supervise_with_ledger(
                 ledger_tx,
             ))
         })
-        .await;
-    }
-
-    if !state.has_state_dir() {
-        return Box::pin(supervise_cli_run(
+        .await
+    } else if !state.has_state_dir() {
+        Box::pin(supervise_cli_run(
             request,
             validated_ctx,
             options,
             cancel_token,
             live_tx,
         ))
-        .await;
-    }
-
-    let (spawn_tx, mut spawn_rx) = mpsc::channel::<ProcessOwnershipIdentity>(1);
-    options.process_spawned_tx = Some(spawn_tx);
-    let run_id = request.run_id.clone();
-    let state_for_ledger = state.clone();
-    let ledger_task = async move {
-        if let Some(identity) = spawn_rx.recv().await {
-            state_for_ledger
-                .record_active_process_async(run_id, identity)
-                .await;
+        .await
+    } else {
+        let (spawn_tx, mut spawn_rx) = mpsc::channel::<ProcessOwnershipIdentity>(1);
+        options.process_spawned_tx = Some(spawn_tx);
+        let run_id = request.run_id.clone();
+        let state_for_ledger = state.clone();
+        let ledger_task = async move {
+            if let Some(identity) = spawn_rx.recv().await {
+                state_for_ledger
+                    .record_active_process_async(run_id, identity)
+                    .await;
+            }
+        };
+        let supervise = Box::pin(supervise_cli_run(
+            request,
+            validated_ctx,
+            options,
+            cancel_token,
+            live_tx,
+        ));
+        let (response, ()) = tokio::join!(supervise, ledger_task);
+        if response.process_reclamation != ProcessReclamationOutcome::Unconfirmed {
+            state.remove_active_process_async(&response.run_id).await;
         }
+        response
     };
-    let supervise = Box::pin(supervise_cli_run(
-        request,
-        validated_ctx,
-        options,
-        cancel_token,
-        live_tx,
-    ));
-    let (response, ()) = tokio::join!(supervise, ledger_task);
-    if response.process_reclamation != ProcessReclamationOutcome::Unconfirmed {
-        state.remove_active_process_async(&response.run_id).await;
-    }
+
+    drop(turn_tx);
+    let _ = turn_task.await;
+    state
+        .quota_prober()
+        .observe_run_response_for_epoch(&response, quota_config_epoch);
     response
 }
 
@@ -744,7 +897,8 @@ async fn post_runs(
         active_guard,
     } = admitted;
 
-    let options = build_supervision_options(&state, mounted_mcp_servers);
+    let quota_config_epoch = state.quota_prober().begin_run_epoch();
+    let options = build_supervision_options(&state, &request, mounted_mcp_servers)?;
     tracing::info!(
         run_id = %request.run_id,
         provider = %request.provider,
@@ -768,6 +922,7 @@ async fn post_runs(
             validated_ctx,
             options,
             cancel_for_task,
+            quota_config_epoch,
             None,
         ))
         .await;
@@ -842,9 +997,10 @@ async fn post_runs_stream(
     } = admitted;
 
     let cancel_on_disconnect = request.effective_cancel_on_disconnect();
+    let quota_config_epoch = state.quota_prober().begin_run_epoch();
+    let options = build_supervision_options(&state, &request, mounted_mcp_servers)?;
     let journal = state.create_run_stream(&request.run_id);
     let watch_rx = journal.subscribe();
-    let options = build_supervision_options(&state, mounted_mcp_servers);
     let cancel_for_task = cancel_token.clone();
     let state_for_task = state.clone();
     let journal_for_task = Arc::clone(&journal);
@@ -886,6 +1042,7 @@ async fn post_runs_stream(
             validated_ctx,
             options,
             cancel_for_task,
+            quota_config_epoch,
             Some(live_tx),
         ));
         let (response, ()) = tokio::join!(supervise, pump);
@@ -1058,6 +1215,9 @@ fn protected_registration_error(
     error: ProtectedRunRegistrationError,
 ) -> (StatusCode, Json<ErrorEnvelope>) {
     let (status, code) = match error {
+        ProtectedRunRegistrationError::StaleDriverEpoch { requested, current } => {
+            return stale_driver_epoch_error(requested, current);
+        }
         ProtectedRunRegistrationError::InvalidRunId => (StatusCode::BAD_REQUEST, "INVALID_RUN_ID"),
         ProtectedRunRegistrationError::Duplicate => (StatusCode::CONFLICT, "DUPLICATE_RUN_ID"),
         ProtectedRunRegistrationError::PreCancelled => {
@@ -1081,13 +1241,215 @@ fn protected_registration_error(
     )
 }
 
+struct VerifiedMcpAcl {
+    role: String,
+    read_only_tools: bool,
+    server_ids: Vec<String>,
+    tool_acl_digest: String,
+}
+
+fn compute_and_verify_tool_acl_digest(
+    request: &CliRunRequest,
+    config: &CliConfig,
+    mounted_mcp_servers: &[MountedMcpServer],
+) -> Result<VerifiedMcpAcl, (StatusCode, Json<ErrorEnvelope>)> {
+    let require_ro = request.effective_require_read_only_mcp();
+    let role = request
+        .mcp_mount_policy
+        .as_ref()
+        .and_then(|policy| policy.role.clone())
+        .unwrap_or_else(|| {
+            if require_ro {
+                "read_only".to_owned()
+            } else {
+                "worker".to_owned()
+            }
+        });
+    let read_only_tools = require_ro || is_read_only_role(&role);
+    let mut server_ids: Vec<String> = mounted_mcp_servers
+        .iter()
+        .map(|srv| srv.server_id.clone())
+        .collect();
+    server_ids.sort();
+    server_ids.dedup();
+    let tool_acl_digest =
+        compute_mcp_tool_acl_digest(&config.mcp_servers, &server_ids, read_only_tools);
+    if let Some(expected_digest) = request
+        .mcp_mount_policy
+        .as_ref()
+        .and_then(|policy| policy.tool_acl_digest.as_deref())
+        && !expected_digest.eq_ignore_ascii_case(&tool_acl_digest)
+    {
+        return Err(error_envelope(
+            StatusCode::CONFLICT,
+            "MCP_ACL_DIGEST_MISMATCH",
+            "mcp_mount_policy.tool_acl_digest does not match registered MCP catalog".to_owned(),
+        ));
+    }
+    Ok(VerifiedMcpAcl {
+        role,
+        read_only_tools,
+        server_ids,
+        tool_acl_digest,
+    })
+}
+
+const MCP_CAPABILITY_TURN_HEADROOM_MS: u64 = 120_000;
+
+fn mcp_capability_token_ttl_sec(
+    request: &CliRunRequest,
+) -> Result<u64, (StatusCode, Json<ErrorEnvelope>)> {
+    let turn_ttl_ms = request.timeout_ms.map_or(0, |timeout_ms| {
+        if timeout_ms == UNBOUNDED_EXECUTION_TIMEOUT_MS {
+            timeout_ms
+        } else {
+            timeout_ms.saturating_add(MCP_CAPABILITY_TURN_HEADROOM_MS)
+        }
+    });
+    if request.timeout_ms != Some(UNBOUNDED_EXECUTION_TIMEOUT_MS)
+        && turn_ttl_ms > MAX_WARM_SESSION_TTL_MS
+    {
+        return Err(error_envelope(
+            StatusCode::BAD_REQUEST,
+            "INVALID_RUN_REQUEST",
+            "execution timeout leaves insufficient MCP capability lifetime headroom".to_owned(),
+        ));
+    }
+    let minimum_ttl_ms = if request.session_key.is_some() {
+        3_600_000
+    } else {
+        DEFAULT_WARM_SESSION_IDLE_TTL_MS
+    };
+    let ttl_ms = request
+        .keep_alive_ttl_ms
+        .unwrap_or(0)
+        .max(turn_ttl_ms)
+        .max(minimum_ttl_ms)
+        .min(MAX_WARM_SESSION_TTL_MS);
+    Ok((ttl_ms / 1_000).clamp(60, MAX_WARM_SESSION_TTL_MS / 1_000))
+}
+
+fn build_mcp_bridge_token(
+    state: &RunnerState,
+    request: &CliRunRequest,
+    config: &CliConfig,
+    mounted_mcp_servers: &[MountedMcpServer],
+) -> Result<(String, McpCapabilityClaims), (StatusCode, Json<ErrorEnvelope>)> {
+    let VerifiedMcpAcl {
+        role,
+        read_only_tools,
+        server_ids,
+        tool_acl_digest,
+    } = compute_and_verify_tool_acl_digest(request, config, mounted_mcp_servers)?;
+    let ttl_sec = mcp_capability_token_ttl_sec(request)?;
+    let claims = McpCapabilityClaims {
+        run_id: request.run_id.clone(),
+        workspace_id: request
+            .env_context
+            .as_ref()
+            .and_then(|ctx| ctx.workspace_id.clone()),
+        dag_run_id: request
+            .env_context
+            .as_ref()
+            .and_then(|ctx| ctx.dag_run_id.clone()),
+        member_id: request
+            .env_context
+            .as_ref()
+            .and_then(|ctx| ctx.dag_member_id.clone()),
+        role,
+        read_only_tools,
+        driver_epoch: request.driver_epoch.unwrap_or(0),
+        server_ids,
+        tool_acl_digest,
+        exp: current_epoch_sec().saturating_add(ttl_sec),
+        nonce: Uuid::new_v4().simple().to_string(),
+    };
+    let token = state
+        .mcp_hub()
+        .issue_capability_token(&claims)
+        .map_err(|err| {
+            error_envelope(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "MCP_CAPABILITY_ISSUE_FAILED",
+                err.to_string(),
+            )
+        })?;
+    Ok((token, claims))
+}
+
 fn build_supervision_options(
     state: &RunnerState,
+    request: &CliRunRequest,
     mounted_mcp_servers: Vec<MountedMcpServer>,
-) -> CliRunSupervisionOptions {
+) -> Result<CliRunSupervisionOptions, (StatusCode, Json<ErrorEnvelope>)> {
     let config = state.cli_config();
+    if let Some(env_ctx) = request.env_context.as_ref() {
+        let addr = env_ctx
+            .orchestration_backend_addr
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<SocketAddr>().ok());
+        state.mcp_hub().register_run_context(
+            request.run_id.clone(),
+            request.driver_epoch,
+            RunWriteContext {
+                workspace_id: env_ctx.workspace_id.clone(),
+                dag_run_id: env_ctx.dag_run_id.clone(),
+                orchestration_backend_addr: addr,
+                bearer_file: env_ctx.bearer_file.clone(),
+            },
+        );
+    }
+
     let uses_bridge = mounted_mcp_servers.iter().any(|srv| srv.uses_bridge_auth);
-    CliRunSupervisionOptions {
+    let has_expected_digest = request
+        .mcp_mount_policy
+        .as_ref()
+        .and_then(|policy| policy.tool_acl_digest.as_deref())
+        .is_some();
+    let (mcp_bridge_token, mcp_session_handle_id, mcp_turn_authorization) = if uses_bridge {
+        let (token, claims) =
+            build_mcp_bridge_token(state, request, &config, &mounted_mcp_servers)?;
+        let turn_authorization = McpTurnAuthorizationContext {
+            run_id: claims.run_id.clone(),
+            dag_run_id: claims.dag_run_id.clone(),
+            member_id: claims.member_id.clone(),
+            workspace_id: claims.workspace_id.clone(),
+            role: claims.role.clone(),
+            read_only_tools: claims.read_only_tools,
+            driver_epoch: claims.driver_epoch,
+            server_ids: claims.server_ids.clone(),
+            tool_acl_digest: claims.tool_acl_digest.clone(),
+            server_config_fingerprints: {
+                let mut fingerprints: Vec<_> = mounted_mcp_servers
+                    .iter()
+                    .map(|server| (server.server_id.clone(), server.config_fingerprint.clone()))
+                    .collect();
+                fingerprints.sort_by(|left, right| left.0.cmp(&right.0));
+                fingerprints
+            },
+            expires_at_epoch_sec: claims.exp,
+            nonce: claims.nonce.clone(),
+        };
+        (
+            Some(token),
+            Some(claims.nonce.clone()),
+            Some(turn_authorization),
+        )
+    } else {
+        if !mounted_mcp_servers.is_empty() && has_expected_digest {
+            let _ = compute_and_verify_tool_acl_digest(request, &config, &mounted_mcp_servers)?;
+        }
+        (None, None, None)
+    };
+
+    let first_event_timeout_ms = request.first_event_timeout_ms.or_else(|| {
+        Some(compute_dynamic_first_event_timeout_ms(
+            request.prompt.len(),
+            state.active_runs_count(),
+        ))
+    });
+
+    Ok(CliRunSupervisionOptions {
         configured_codex: config.codex_path,
         configured_agy: config.agy_path,
         configured_claude: config.claude_path,
@@ -1098,16 +1460,33 @@ fn build_supervision_options(
         termination_grace_ms: state.termination_grace_ms(),
         agy_idle_after_response_ms: state.agy_idle_after_response_ms(),
         agy_idle_stall_ms: state.agy_idle_stall_ms(),
+        first_event_timeout_ms,
         process_spawned_tx: None,
         mounted_mcp_servers,
-        mcp_bridge_token: uses_bridge.then(|| state.mcp_hub().bridge_token().to_owned()),
-    }
+        mcp_bridge_token,
+        mcp_session_handle_id,
+        mcp_turn_authorization,
+        mcp_turn_authorization_tx: None,
+    })
+}
+
+fn is_direct_unpinned_https_mcp(reg: &McpServerRegistration) -> bool {
+    reg.pinned_tools.is_empty()
+        && matches!(
+            &reg.transport,
+            McpTransportConfig::StreamableHttp { url }
+                if url.trim().get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        )
 }
 
 fn build_mounted_mcp_server(state: &RunnerState, reg: &McpServerRegistration) -> MountedMcpServer {
     let (url, uses_bridge_auth) = match &reg.transport {
-        McpTransportConfig::Stdio { .. } => (state.mcp_bridge_url(&reg.server_id), true),
-        McpTransportConfig::StreamableHttp { url } => (url.clone(), false),
+        McpTransportConfig::StreamableHttp { url } if is_direct_unpinned_https_mcp(reg) => {
+            (url.clone(), false)
+        }
+        McpTransportConfig::Stdio { .. } | McpTransportConfig::StreamableHttp { .. } => {
+            (state.mcp_bridge_url(&reg.server_id), true)
+        }
     };
     MountedMcpServer {
         server_id: reg.server_id.clone(),
@@ -1115,6 +1494,15 @@ fn build_mounted_mcp_server(state: &RunnerState, reg: &McpServerRegistration) ->
         access_class: reg.access_class,
         uses_bridge_auth,
         config_fingerprint: reg.config_fingerprint(),
+        read_tool_pins: reg
+            .pinned_tools
+            .iter()
+            .filter(|pin| pin.access == McpToolAccess::Read)
+            .map(|pin| MountedMcpReadToolPin {
+                tool_name: pin.tool_name.clone(),
+                input_schema_hash: pin.input_schema_hash.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -1160,6 +1548,19 @@ fn resolve_mounted_mcp_servers(
                     }),
                 ));
             }
+            if matches!(
+                &reg.transport,
+                McpTransportConfig::StreamableHttp { url }
+                    if is_forbidden_gateway_admin_mcp_url(url)
+            ) {
+                return Err(error_envelope(
+                    StatusCode::FORBIDDEN,
+                    "FORBIDDEN_MCP_SERVER",
+                    format!(
+                        "mcp_mount_policy server_id {server_id:?} targets internal gateway control MCP and cannot be mounted inside worker CLIs"
+                    ),
+                ));
+            }
             if !reg.matches_workspace(workspace_id) {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -1196,6 +1597,11 @@ fn resolve_mounted_mcp_servers(
             reg.enabled
                 && reg.matches_workspace(Some(ws_id))
                 && (!require_read_only || reg.access_class == McpAccessClass::ReadOnly)
+                && !matches!(
+                    &reg.transport,
+                    McpTransportConfig::StreamableHttp { url }
+                        if is_forbidden_gateway_admin_mcp_url(url)
+                )
         })
         .collect();
     eligible.sort_by(|left, right| left.server_id.cmp(&right.server_id));
@@ -1242,6 +1648,200 @@ async fn post_mcp_server_probe(
     Ok(Json(response))
 }
 
+async fn post_mcp_server_diagnostic_probe(
+    State(state): State<RunnerState>,
+    Path(server_id): Path<String>,
+    Query(query): Query<McpDiagnosticProbeQuery>,
+    Json(expected): Json<McpServerRegistration>,
+) -> Result<Json<McpDiagnosticProbeResponse>, (StatusCode, Json<ErrorEnvelope>)> {
+    let (registration, excluded_build_root) =
+        resolve_mcp_diagnostic_registration(&state, &server_id, query.workspace_id, expected)?;
+    let runtime = state.mcp_hub_runtime_context(excluded_build_root.map(PathBuf::from));
+    let response = probe_mcp_server_with_ledger(&state, registration, runtime).await;
+    Ok(Json(to_mcp_diagnostic_probe_response(response)))
+}
+
+fn resolve_mcp_diagnostic_registration(
+    state: &RunnerState,
+    server_id: &str,
+    workspace_id: Option<Uuid>,
+    expected: McpServerRegistration,
+) -> Result<(McpServerRegistration, Option<String>), (StatusCode, Json<ErrorEnvelope>)> {
+    validate_mcp_server_id(server_id).map_err(|error| {
+        error_envelope(
+            StatusCode::BAD_REQUEST,
+            "INVALID_MCP_SERVER_ID",
+            error.to_string(),
+        )
+    })?;
+    if expected.server_id != server_id {
+        return Err(error_envelope(
+            StatusCode::BAD_REQUEST,
+            "MCP_SERVER_ID_MISMATCH",
+            "Diagnostic MCP server ID must match its path",
+        ));
+    }
+    if matches!(&expected.transport, McpTransportConfig::Stdio { env, .. } if !env.is_empty()) {
+        return Err(error_envelope(
+            StatusCode::BAD_REQUEST,
+            "MCP_DIAGNOSTIC_CREDENTIALS_REJECTED",
+            "Diagnostic MCP probe does not accept environment values",
+        ));
+    }
+    let mut workspace_ids = BTreeSet::new();
+    if expected
+        .workspace_ids
+        .iter()
+        .any(|id| !workspace_ids.insert(id.trim().to_ascii_lowercase()))
+    {
+        return Err(error_envelope(
+            StatusCode::BAD_REQUEST,
+            "MCP_DIAGNOSTIC_SCOPE_REJECTED",
+            "Diagnostic MCP probe rejects repeated workspace claims",
+        ));
+    }
+    let config = state.cli_config();
+    let expected = validate_mcp_server_registrations(
+        &[expected],
+        config
+            .excluded_build_root
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+    .map_err(|error| {
+        error_envelope(
+            StatusCode::BAD_REQUEST,
+            "INVALID_MCP_DIAGNOSTIC_REGISTRATION",
+            error.to_string(),
+        )
+    })?
+    .into_iter()
+    .next()
+    .ok_or_else(|| {
+        error_envelope(
+            StatusCode::BAD_REQUEST,
+            "INVALID_MCP_DIAGNOSTIC_REGISTRATION",
+            "Diagnostic MCP probe requires one registration",
+        )
+    })?;
+    if !expected.enabled {
+        return Err(error_envelope(
+            StatusCode::FORBIDDEN,
+            "MCP_SERVER_DISABLED",
+            "Diagnostic MCP probe requires an enabled registration",
+        ));
+    }
+    let Some(registration) = find_mcp_registration(&config.mcp_servers, server_id).cloned() else {
+        return Err(error_envelope(
+            StatusCode::NOT_FOUND,
+            "MCP_SERVER_NOT_FOUND",
+            "Diagnostic MCP registration is not present in Runner",
+        ));
+    };
+    let workspace_id = workspace_id.map(|id| id.to_string());
+    if !registration.enabled
+        || registration != expected
+        || !registration.matches_workspace(workspace_id.as_deref())
+    {
+        return Err(error_envelope(
+            StatusCode::CONFLICT,
+            "MCP_DIAGNOSTIC_SCOPE_NOT_SYNCED",
+            "Diagnostic MCP registration or workspace scope is stale",
+        ));
+    }
+    if matches!(
+        &registration.transport,
+        McpTransportConfig::StreamableHttp { url } if is_forbidden_gateway_admin_mcp_url(url)
+    ) {
+        return Err(error_envelope(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN_MCP_SERVER",
+            "Diagnostic MCP probe excludes the Gateway control server",
+        ));
+    }
+    Ok((registration, config.excluded_build_root))
+}
+
+fn to_mcp_diagnostic_probe_response(
+    response: McpServerProbeResponse,
+) -> McpDiagnosticProbeResponse {
+    let status = if response.healthy && response.initialized && response.tools_count.is_some() {
+        McpDiagnosticProbeStatus::Ready
+    } else if response
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.starts_with("auth_pending:"))
+    {
+        McpDiagnosticProbeStatus::AuthPending
+    } else if response.detail.as_deref().is_some_and(|detail| {
+        detail.starts_with("unverified: HTTPS")
+            || detail.starts_with("unverified: non-loopback HTTP transport was not probed")
+            || detail.starts_with("unsupported: MCP URL scheme was not probed")
+    }) {
+        McpDiagnosticProbeStatus::Unverified
+    } else {
+        McpDiagnosticProbeStatus::Unavailable
+    };
+    let tools_count = matches!(status, McpDiagnosticProbeStatus::Ready)
+        .then_some(response.tools_count)
+        .flatten();
+    McpDiagnosticProbeResponse {
+        server_id: response.server_id,
+        status,
+        tools_count,
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FreezeWritesRequest {
+    #[serde(default)]
+    min_driver_epoch: Option<i64>,
+    #[serde(default)]
+    expected_driver_epoch: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct WriteIntentsListResponse {
+    summary: RunWriteFenceSummary,
+    intents: Vec<HubWriteIntent>,
+}
+
+async fn post_mcp_freeze_writes(
+    State(state): State<RunnerState>,
+    Path(run_id): Path<String>,
+    body: Option<Json<FreezeWritesRequest>>,
+) -> Result<Json<RunWriteFenceSummary>, (StatusCode, Json<ErrorEnvelope>)> {
+    validate_route_run_id(&run_id)?;
+    let request = body.map(|Json(request)| request).unwrap_or_default();
+    if request.expected_driver_epoch.is_some() && request.min_driver_epoch.is_some() {
+        return Err(mcp_hub_error_response(&McpHubError::InvalidPayload(
+            "min_driver_epoch and expected_driver_epoch cannot be combined".to_owned(),
+        )));
+    }
+    if let Some(expected_epoch) = request.expected_driver_epoch {
+        return state
+            .mcp_hub()
+            .freeze_run_writes_for_epoch(&run_id, expected_epoch)
+            .map(Json)
+            .map_err(|error| mcp_hub_error_response(&error));
+    }
+    Ok(Json(
+        state
+            .mcp_hub()
+            .freeze_run_writes(&run_id, request.min_driver_epoch),
+    ))
+}
+
+async fn get_mcp_write_intents(
+    State(state): State<RunnerState>,
+    Path(run_id): Path<String>,
+) -> Result<Json<WriteIntentsListResponse>, (StatusCode, Json<ErrorEnvelope>)> {
+    validate_route_run_id(&run_id)?;
+    let (summary, intents) = state.mcp_hub().list_run_write_intents(&run_id);
+    Ok(Json(WriteIntentsListResponse { summary, intents }))
+}
+
 async fn post_mcp_bridge(
     State(state): State<RunnerState>,
     Path(server_id): Path<String>,
@@ -1257,15 +1857,6 @@ async fn post_mcp_bridge(
             }),
         ));
     };
-    if !state.mcp_hub().verify_bridge_token(presented) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorEnvelope {
-                code: "MCP_BRIDGE_UNAUTHORIZED".to_owned(),
-                message: "invalid MCP bridge capability bearer token".to_owned(),
-            }),
-        ));
-    }
     validate_mcp_server_id(&server_id).map_err(|err| {
         (
             StatusCode::BAD_REQUEST,
@@ -1275,40 +1866,111 @@ async fn post_mcp_bridge(
             }),
         )
     })?;
-    let config = state.cli_config();
-    let Some(registration) = find_mcp_registration(&config.mcp_servers, &server_id).cloned() else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorEnvelope {
-                code: "MCP_SERVER_NOT_FOUND".to_owned(),
-                message: format!("MCP server {server_id:?} is not registered"),
-            }),
+    let handle_claims = state
+        .mcp_hub()
+        .verify_capability_token(presented, current_epoch_sec())
+        .map_err(|err| {
+            error_envelope(
+                StatusCode::UNAUTHORIZED,
+                "MCP_BRIDGE_UNAUTHORIZED",
+                err.to_string(),
+            )
+        })?;
+    let session_handle_id = handle_claims.nonce.as_str();
+    let Some((claims, active_turn)) = state.mcp_hub().active_turn(session_handle_id) else {
+        return Err(error_envelope(
+            StatusCode::FORBIDDEN,
+            "MCP_TURN_INACTIVE",
+            "MCP capability is outside its active CLI turn".to_owned(),
         ));
     };
-    if !registration.enabled {
-        return Err((
+    if claims.exp < current_epoch_sec() {
+        return Err(error_envelope(
+            StatusCode::UNAUTHORIZED,
+            "MCP_BRIDGE_UNAUTHORIZED",
+            "active MCP capability expired".to_owned(),
+        ));
+    }
+    if !claims
+        .server_ids
+        .iter()
+        .any(|allowed| allowed == &server_id)
+    {
+        return Err(error_envelope(
             StatusCode::FORBIDDEN,
-            Json(ErrorEnvelope {
-                code: "MCP_SERVER_DISABLED".to_owned(),
-                message: format!("MCP server {server_id:?} is disabled"),
-            }),
+            "MCP_SERVER_NOT_AUTHORIZED",
+            format!("capability token does not authorize server_id {server_id:?}"),
         ));
     }
-    if !matches!(registration.transport, McpTransportConfig::Stdio { .. }) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorEnvelope {
-                code: "MCP_BRIDGE_NOT_STDIO".to_owned(),
-                message: format!("MCP server {server_id:?} uses streamable_http, not stdio bridge"),
-            }),
-        ));
-    }
+    let config = state.cli_config();
+    let registration = verify_bridge_registration(&config, &claims, &server_id)?;
+    let idempotency_header = headers
+        .get(&IDEMPOTENCY_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let runtime = state.mcp_hub_runtime_context(config.excluded_build_root.map(PathBuf::from));
-    match forward_mcp_bridge_with_ledger(&state, registration, payload, runtime).await {
+    match forward_authorized_mcp_bridge_with_ledger(
+        &state,
+        claims,
+        active_turn,
+        registration,
+        payload,
+        idempotency_header,
+        runtime,
+    )
+    .await
+    {
         Ok(McpBridgeReply::Json(reply)) => Ok((StatusCode::OK, Json(reply)).into_response()),
         Ok(McpBridgeReply::Accepted) => Ok(StatusCode::ACCEPTED.into_response()),
         Err(err) => Err(mcp_hub_error_response(&err)),
     }
+}
+
+fn verify_bridge_registration(
+    config: &CliConfig,
+    claims: &McpCapabilityClaims,
+    server_id: &str,
+) -> Result<McpServerRegistration, (StatusCode, Json<ErrorEnvelope>)> {
+    let live_digest = compute_mcp_tool_acl_digest(
+        &config.mcp_servers,
+        &claims.server_ids,
+        claims.read_only_tools,
+    );
+    if live_digest != claims.tool_acl_digest {
+        return Err(error_envelope(
+            StatusCode::FORBIDDEN,
+            "MCP_ACL_DIGEST_MISMATCH",
+            "capability token tool_acl_digest no longer matches registered MCP catalog".to_owned(),
+        ));
+    }
+    let Some(registration) = find_mcp_registration(&config.mcp_servers, server_id).cloned() else {
+        return Err(error_envelope(
+            StatusCode::NOT_FOUND,
+            "MCP_SERVER_NOT_FOUND",
+            format!("MCP server {server_id:?} is not registered"),
+        ));
+    };
+    if !registration.enabled {
+        return Err(error_envelope(
+            StatusCode::FORBIDDEN,
+            "MCP_SERVER_DISABLED",
+            format!("MCP server {server_id:?} is disabled"),
+        ));
+    }
+    if matches!(
+        &registration.transport,
+        McpTransportConfig::StreamableHttp { url }
+            if is_forbidden_gateway_admin_mcp_url(url)
+    ) {
+        return Err(error_envelope(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN_MCP_SERVER",
+            format!(
+                "MCP server {server_id:?} targets internal gateway control MCP and cannot be bridged"
+            ),
+        ));
+    }
+    Ok(registration)
 }
 
 fn extract_mcp_bridge_token(headers: &HeaderMap) -> Option<&str> {
@@ -1337,14 +1999,11 @@ where
     F: FnOnce(Option<mpsc::Sender<WarmLedgerEvent>>) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    if !state.has_state_dir() {
-        return work(None).await;
-    }
     let (ledger_tx, mut ledger_rx) = mpsc::channel::<WarmLedgerEvent>(capacity);
     let state_for_ledger = state.clone();
     let ledger_task = async move {
         while let Some(event) = ledger_rx.recv().await {
-            apply_warm_ledger_event(&state_for_ledger, event).await;
+            state_for_ledger.apply_warm_ledger_event(event).await;
         }
     };
     let (result, ()) = tokio::join!(work(Some(ledger_tx)), ledger_task);
@@ -1387,14 +2046,18 @@ async fn probe_mcp_server_with_ledger(
         pid: None,
         tools_count: None,
         tool_names: Vec::new(),
+        tool_schemas: Vec::new(),
         detail: Some("MCP probe task ended unexpectedly".to_owned()),
     })
 }
 
-async fn forward_mcp_bridge_with_ledger(
+async fn forward_authorized_mcp_bridge_with_ledger(
     state: &RunnerState,
+    claims: McpCapabilityClaims,
+    active_turn: Arc<heterarchy_runner_core::McpTurnActivationState>,
     registration: McpServerRegistration,
     payload: serde_json::Value,
+    idempotency_header: Option<String>,
     runtime: crate::mcp_hub::McpHubRuntimeContext,
 ) -> Result<McpBridgeReply, McpHubError> {
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -1406,7 +2069,15 @@ async fn forward_mcp_bridge_with_ledger(
         let reply = with_warm_ledger(&task_state, 8, |ledger_tx| async move {
             work_state
                 .mcp_hub()
-                .forward_json_rpc(&registration, payload, &runtime, ledger_tx.as_ref())
+                .forward_active_json_rpc(
+                    &claims,
+                    &registration,
+                    payload,
+                    idempotency_header.as_deref(),
+                    &runtime,
+                    ledger_tx.as_ref(),
+                    active_turn,
+                )
                 .await
         })
         .await;
@@ -1415,29 +2086,32 @@ async fn forward_mcp_bridge_with_ledger(
     reply_rx.await.unwrap_or(Err(McpHubError::ShuttingDown))
 }
 
-async fn apply_warm_ledger_event(state: &RunnerState, event: WarmLedgerEvent) {
-    match event {
-        WarmLedgerEvent::Spawned {
-            ledger_key,
-            ownership,
-        } => {
-            state
-                .record_active_process_async(ledger_key, ownership)
-                .await;
-        }
-        WarmLedgerEvent::Drained { ledger_key } => {
-            state.remove_active_process_async(&ledger_key).await;
-        }
-    }
-}
-
 fn mcp_hub_error_response(error: &McpHubError) -> (StatusCode, Json<ErrorEnvelope>) {
     let (status, code) = match error {
         McpHubError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, "MCP_HUB_SHUTTING_DOWN"),
         McpHubError::InvalidPayload(_) => (StatusCode::BAD_REQUEST, "INVALID_MCP_PAYLOAD"),
-        McpHubError::NotStdioServer { .. } => (StatusCode::BAD_REQUEST, "MCP_BRIDGE_NOT_STDIO"),
         McpHubError::ServerDisabled { .. } => (StatusCode::FORBIDDEN, "MCP_SERVER_DISABLED"),
+        McpHubError::ForbiddenUpstream { .. } => (StatusCode::FORBIDDEN, "FORBIDDEN_MCP_SERVER"),
+        McpHubError::TlsNotSupported { .. } => {
+            (StatusCode::NOT_IMPLEMENTED, "MCP_UPSTREAM_TLS_UNSUPPORTED")
+        }
+        McpHubError::UpstreamError { .. } => (StatusCode::BAD_GATEWAY, "MCP_BRIDGE_UPSTREAM_ERROR"),
         McpHubError::Timeout { .. } => (StatusCode::GATEWAY_TIMEOUT, "MCP_BRIDGE_TIMEOUT"),
+        McpHubError::ToolDenied(_) => (StatusCode::FORBIDDEN, "MCP_TOOL_DENIED"),
+        McpHubError::ToolSchemaMismatch { .. } => {
+            (StatusCode::FORBIDDEN, "MCP_TOOL_SCHEMA_MISMATCH")
+        }
+        McpHubError::WriteFrozen { .. } => (StatusCode::CONFLICT, "MCP_WRITE_FROZEN"),
+        McpHubError::RunIndeterminate { .. } => (StatusCode::CONFLICT, "MCP_RUN_INDETERMINATE"),
+        McpHubError::StaleDriverEpoch { .. } => (StatusCode::CONFLICT, "MCP_STALE_DRIVER_EPOCH"),
+        McpHubError::InactiveTurn => (StatusCode::FORBIDDEN, "MCP_TURN_INACTIVE"),
+        McpHubError::DuplicateWriteIntent { .. } => {
+            (StatusCode::CONFLICT, "MCP_DUPLICATE_WRITE_INTENT")
+        }
+        McpHubError::WriteLedgerUnavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MCP_WRITE_LEDGER_UNAVAILABLE",
+        ),
         McpHubError::SpawnFailed { .. }
         | McpHubError::HandshakeFailed { .. }
         | McpHubError::BrokenPipe { .. }
@@ -1485,6 +2159,7 @@ fn pre_dispatch_run_response(
         latency_ms: 0,
         provider_session_id: None,
         warm_hit: false,
+        session_trace: None,
     }
 }
 
@@ -1641,5 +2316,91 @@ fn encode_json_sse_event<T: serde::Serialize>(
         Err(err) => Event::default()
             .event(event_name)
             .data(format!("{{\"serialization_error\":{:?}}}", err.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mounted_codex_approval_pins_keep_only_registered_reads_and_hashes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = crate::state::RunnerConfig::for_loopback_test("127.0.0.1:8800".parse()?, 1)?;
+        let state = RunnerState::new(&config)?;
+        let registration = McpServerRegistration {
+            server_id: "scope-probe-ro".to_owned(),
+            transport: McpTransportConfig::Stdio {
+                command: "/bin/true".to_owned(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+            },
+            access_class: McpAccessClass::ReadOnly,
+            enabled: true,
+            scope: heterarchy_runner_core::McpScope::Global,
+            workspace_ids: Vec::new(),
+            pinned_tools: vec![
+                heterarchy_runner_core::PinnedMcpTool {
+                    tool_name: "scope.probe/read\"quoted".to_owned(),
+                    input_schema_hash: "a".repeat(64),
+                    access: McpToolAccess::Read,
+                },
+                heterarchy_runner_core::PinnedMcpTool {
+                    tool_name: "write_tool".to_owned(),
+                    input_schema_hash: "b".repeat(64),
+                    access: McpToolAccess::Write,
+                },
+            ],
+        };
+
+        let mounted = build_mounted_mcp_server(&state, &registration);
+        assert_eq!(mounted.read_tool_pins.len(), 1);
+        assert_eq!(
+            mounted.read_tool_pins[0],
+            MountedMcpReadToolPin {
+                tool_name: "scope.probe/read\"quoted".to_owned(),
+                input_schema_hash: "a".repeat(64),
+            }
+        );
+        assert!(mounted.uses_bridge_auth);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_mcp_turn_tokens_get_headroom_and_unbounded_sentinel_remains_capped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bounded: CliRunRequest = serde_json::from_value(serde_json::json!({
+            "run_id": "bounded-token-budget",
+            "provider": "codex",
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "prompt": "bounded",
+            "session_key": "warm",
+            "timeout_ms": 3_600_000
+        }))?;
+        assert_eq!(mcp_capability_token_ttl_sec(&bounded).ok(), Some(3_720));
+
+        let unbounded: CliRunRequest = serde_json::from_value(serde_json::json!({
+            "run_id": "unbounded-token-budget",
+            "provider": "codex",
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "prompt": "unbounded",
+            "session_key": "warm",
+            "timeout_ms": UNBOUNDED_EXECUTION_TIMEOUT_MS
+        }))?;
+        assert_eq!(mcp_capability_token_ttl_sec(&unbounded).ok(), Some(86_400));
+
+        let too_long: CliRunRequest = serde_json::from_value(serde_json::json!({
+            "run_id": "bounded-token-overflow",
+            "provider": "codex",
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "prompt": "too long",
+            "session_key": "warm",
+            "timeout_ms": MAX_WARM_SESSION_TTL_MS - 1
+        }))?;
+        assert!(mcp_capability_token_ttl_sec(&too_long).is_err());
+        Ok(())
     }
 }

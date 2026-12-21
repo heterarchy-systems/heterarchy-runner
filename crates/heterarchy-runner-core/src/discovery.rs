@@ -71,18 +71,6 @@ fn validate_provider_executable_path(
     }
 }
 
-/// Resolve all valid candidate executables for `provider` from `PATH`,
-/// pre-resolved login shell paths, and known CLI directories.
-#[must_use]
-pub fn collect_cli_candidates(
-    provider: CliProvider,
-    login_paths: &BTreeMap<String, PathBuf>,
-    ambient_path: Option<&OsStr>,
-    home_dir: Option<&Path>,
-) -> Vec<(String, CliResolutionSource)> {
-    collect_cli_candidates_with_excluded(provider, login_paths, ambient_path, home_dir, None)
-}
-
 /// Resolve all valid candidate executables for `provider` while enforcing an
 /// optional runtime `configured_excluded_root`.
 #[must_use]
@@ -140,16 +128,6 @@ pub fn collect_cli_candidates_with_excluded(
     ordered
 }
 
-/// Resolve the effective executable path for `provider`, preferring a valid
-/// `configured_path` before falling back to auto-discovered candidates.
-#[must_use]
-pub fn resolve_effective_cli_binary(
-    provider: CliProvider,
-    configured_path: Option<&str>,
-) -> Option<PathBuf> {
-    resolve_effective_cli_binary_with_excluded(provider, configured_path, None)
-}
-
 /// Resolve the effective executable path for `provider` while enforcing an
 /// optional runtime `configured_excluded_root`.
 #[must_use]
@@ -185,23 +163,6 @@ pub fn resolve_effective_cli_binary_with_excluded(
         configured_excluded_root,
     );
     candidates.first().map(|(path, _)| PathBuf::from(path))
-}
-
-/// Resolve an explicit query/override path without falling back to host discovery.
-///
-/// Returns `Ok(Some(path))` if valid, `Ok(None)` if empty/cleared, or `Err`
-/// if a non-empty path is invalid.
-pub(crate) fn resolve_explicit_query_path(
-    raw: &str,
-    configured_excluded_root: Option<&Path>,
-) -> Result<Option<PathBuf>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    validate_cli_executable_path_with_excluded(trimmed, configured_excluded_root)
-        .map(Some)
-        .map_err(|err| err.to_string())
 }
 
 /// Probe `codex`, `agy`, and `claude` CLI availability, candidate locations,

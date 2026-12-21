@@ -454,7 +454,10 @@ fn parse_agy_output_inner(
         terminal_success: state.terminal_success,
         rate_limit: state.rate_limit_signal.detail,
         rate_limit_kind: state.rate_limit_signal.kind,
-        usage_receipt: state.usage.finish(),
+        usage_receipt: state.usage.finish_for_agy(
+            state.conversation_id.as_deref(),
+            crate::discovery::epoch_ms(),
+        ),
         provider_session_id: state.conversation_id,
     })
 }
@@ -2177,6 +2180,8 @@ mod tests {
                 reasoning_tokens: Some(120),
                 tool_call_count: 2,
                 total_cost_usd: None,
+                codex_quota_update: None,
+                context_usage: None,
             })
         );
 
@@ -2202,6 +2207,8 @@ mod tests {
                 reasoning_tokens: None,
                 tool_call_count: 2,
                 total_cost_usd: Some(0.0425),
+                codex_quota_update: None,
+                context_usage: None,
             })
         );
 
@@ -2217,21 +2224,84 @@ mod tests {
             "\n"
         );
         let agy = parse_agy_output(agy_stream.as_bytes(), None).map_err(|_| "reply limit")?;
+        let agy_receipt = agy.usage_receipt.ok_or("missing agy usage receipt")?;
         assert_eq!(
-            agy.usage_receipt,
-            Some(CliExecutionUsageReceipt {
-                observed_model_id: Some("gemini-4-hydrogen".to_owned()),
-                input_tokens: Some(2_000),
-                cached_input_tokens: Some(1_500),
-                output_tokens: Some(300),
-                reasoning_tokens: Some(110),
-                tool_call_count: 1,
-                total_cost_usd: Some(0.015),
-            })
+            agy_receipt.observed_model_id.as_deref(),
+            Some("gemini-4-hydrogen")
         );
+        assert_eq!(agy_receipt.input_tokens, Some(2_000));
+        assert_eq!(agy_receipt.cached_input_tokens, Some(1_500));
+        assert_eq!(agy_receipt.output_tokens, Some(300));
+        assert_eq!(agy_receipt.reasoning_tokens, Some(110));
+        assert_eq!(agy_receipt.tool_call_count, 1);
+        assert_eq!(agy_receipt.total_cost_usd, Some(0.015));
+        assert_eq!(agy_receipt.codex_quota_update, None);
+        let agy_ctx = agy_receipt
+            .context_usage
+            .ok_or("missing agy context_usage")?;
+        assert_eq!(agy_ctx.thread_id, "11111111-2222-4333-8444-555555555555");
+        assert_eq!(agy_ctx.turn_id, "agy-step-3");
+        assert_eq!(agy_ctx.last_total_tokens, 2_300);
+        assert_eq!(agy_ctx.model_context_window, 1_000_000);
+        assert!(agy_ctx.observed_at_ms > 0);
         assert_eq!(
             agy.provider_session_id.as_deref(),
             Some("11111111-2222-4333-8444-555555555555")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn agy_context_usage_prefers_last_step_and_fails_closed_on_unknown_or_overflow() -> TestResult {
+        // Multi-step turn: context_usage uses last step_update total_tokens (not cumulative result),
+        // and cached_input_tokens parses cache_read_tokens.
+        let multi_step = concat!(
+            r#"{"event":"init","conversation_id":"conv-multi","init":{"model":"gemini-4-carbon"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","usage":{"input_tokens":10000,"output_tokens":100,"cache_read_tokens":400,"total_tokens":10100}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":2,"state":"DONE","usage":{"input_tokens":12000,"output_tokens":50,"cache_read_tokens":800,"total_tokens":12050}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"conversation_id":"conv-multi","status":"SUCCESS","num_turns":2,"response":"Done","usage":{"input_tokens":22000,"output_tokens":150,"cache_read_tokens":1200,"thinking_tokens":40,"total_tokens":22150}}}"#,
+            "\n"
+        );
+        let parsed = parse_agy_output(multi_step.as_bytes(), None).map_err(|_| "reply limit")?;
+        let receipt = parsed.usage_receipt.ok_or("missing multi-step receipt")?;
+        assert_eq!(receipt.cached_input_tokens, Some(1_200));
+        assert_eq!(receipt.reasoning_tokens, Some(40));
+        let ctx = receipt.context_usage.ok_or("missing multi-step context")?;
+        assert_eq!(ctx.thread_id, "conv-multi");
+        assert_eq!(ctx.turn_id, "agy-step-2");
+        assert_eq!(ctx.last_total_tokens, 12_050);
+        assert_eq!(ctx.model_context_window, 1_000_000);
+        assert!(ctx.observed_at_ms > 0);
+
+        // Unknown model without explicit context_window fails closed.
+        let unknown_model = concat!(
+            r#"{"event":"init","conversation_id":"conv-unk","init":{"model":"mystery-model-x"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"conversation_id":"conv-unk","status":"SUCCESS","response":"Ok","usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}"#,
+            "\n"
+        );
+        let unk = parse_agy_output(unknown_model.as_bytes(), None).map_err(|_| "reply limit")?;
+        assert!(
+            unk.usage_receipt
+                .as_ref()
+                .is_some_and(|r| r.context_usage.is_none())
+        );
+
+        // Overflow (last_total_tokens > model_context_window) fails closed.
+        let overflow = concat!(
+            r#"{"event":"init","conversation_id":"conv-ovf","init":{"model":"gemini-4-carbon","context_window":1000}}"#,
+            "\n",
+            r#"{"event":"result","result":{"conversation_id":"conv-ovf","status":"SUCCESS","response":"Ok","usage":{"input_tokens":950,"output_tokens":100,"total_tokens":1050}}}"#,
+            "\n"
+        );
+        let ovf = parse_agy_output(overflow.as_bytes(), None).map_err(|_| "reply limit")?;
+        assert!(
+            ovf.usage_receipt
+                .as_ref()
+                .is_some_and(|r| r.context_usage.is_none())
         );
         Ok(())
     }

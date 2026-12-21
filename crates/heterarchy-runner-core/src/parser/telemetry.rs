@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use crate::quota::parse_rfc3339_timestamp;
 use crate::types::{
-    CliErrorCode, CliExecutionUsageReceipt, CliRateLimitDetail, ExecutionStatus,
+    CliErrorCode, CliExecutionUsageReceipt, CliRateLimitDetail, CodexContextUsage, ExecutionStatus,
     truncate_prefix_chars,
 };
 
@@ -558,6 +558,7 @@ struct TokenTotals {
     cached_input: Option<u64>,
     output: Option<u64>,
     reasoning: Option<u64>,
+    total: Option<u64>,
 }
 
 impl TokenTotals {
@@ -566,6 +567,7 @@ impl TokenTotals {
             && self.cached_input.is_none()
             && self.output.is_none()
             && self.reasoning.is_none()
+            && self.total.is_none()
     }
 
     fn accumulate(&mut self, next: &Self) {
@@ -573,6 +575,7 @@ impl TokenTotals {
         add_opt(&mut self.cached_input, next.cached_input);
         add_opt(&mut self.output, next.output);
         add_opt(&mut self.reasoning, next.reasoning);
+        add_opt(&mut self.total, next.total);
     }
 
     fn fill_missing_from(&mut self, fallback: &Self) {
@@ -588,6 +591,18 @@ impl TokenTotals {
         if self.reasoning.is_none() {
             self.reasoning = fallback.reasoning;
         }
+        if self.total.is_none() {
+            self.total = fallback.total;
+        }
+    }
+
+    fn effective_total(&self) -> Option<u64> {
+        self.total
+            .or_else(|| {
+                self.input
+                    .map(|input| input.saturating_add(self.output.unwrap_or(0)))
+            })
+            .filter(|total| *total > 0)
     }
 }
 
@@ -608,9 +623,29 @@ pub(super) struct UsageReceiptAccumulator {
     tool_call_count: u64,
     explicit_tool_call_count: Option<u64>,
     total_cost_usd: Option<f64>,
+    observed_context_window: Option<u64>,
+    last_step_total_tokens: Option<u64>,
+    last_step_index: Option<i64>,
+    result_total_tokens: Option<u64>,
+    result_num_turns: Option<u64>,
 }
 
 impl UsageReceiptAccumulator {
+    fn record_context_window(&mut self, obj: &Map<String, Value>) {
+        if let Some(window) = extract_u64_field(
+            obj,
+            &[
+                "model_context_window",
+                "modelContextWindow",
+                "context_window",
+                "contextWindow",
+            ],
+        )
+        .filter(|value| *value > 0)
+        {
+            self.observed_context_window = Some(window);
+        }
+    }
     pub(super) fn set_model_if_absent(&mut self, candidate: Option<String>) {
         if self.observed_model_id.is_none() {
             self.set_model(candidate);
@@ -700,9 +735,15 @@ impl UsageReceiptAccumulator {
                 super::string_field(init_obj, &["model", "model_id"])
                     .or_else(|| super::string_field(event, &["model", "model_id"])),
             );
+            self.record_context_window(init_obj);
+            self.record_context_window(event);
         }
         if event_type == "step_update" {
             self.set_model_if_absent(super::string_field(step_update, &["model", "model_id"]));
+            self.record_context_window(step_update);
+            if let Some(idx) = step_update.get("step_index").and_then(Value::as_i64) {
+                self.last_step_index = Some(idx);
+            }
             let step_type = step_update.get("step_type").and_then(Value::as_str);
             let has_tool = step_type == Some("tool")
                 || step_update
@@ -717,8 +758,12 @@ impl UsageReceiptAccumulator {
                 self.record_tool_call(dedup.as_deref());
             }
             if let Some(usage) = find_usage_object(step_update) {
+                self.record_context_window(usage);
                 let parsed = parse_usage_object(usage);
                 if !parsed.is_empty() {
+                    if let Some(step_total) = parsed.effective_total() {
+                        self.last_step_total_tokens = Some(step_total);
+                    }
                     self.accumulated_tokens.accumulate(&parsed);
                 }
             }
@@ -728,10 +773,21 @@ impl UsageReceiptAccumulator {
                 super::string_field(result_obj, &["model", "model_id"])
                     .or_else(|| super::string_field(event, &["model", "model_id"])),
             );
+            self.record_context_window(result_obj);
+            self.record_context_window(event);
+            if let Some(num_turns) = extract_u64_field(result_obj, &["num_turns", "numTurns"])
+                .or_else(|| extract_u64_field(event, &["num_turns", "numTurns"]))
+            {
+                self.result_num_turns = Some(num_turns);
+            }
             if let Some(usage) = find_usage_object(result_obj).or_else(|| find_usage_object(event))
             {
+                self.record_context_window(usage);
                 let parsed = parse_usage_object(usage);
                 if !parsed.is_empty() {
+                    if let Some(result_total) = parsed.effective_total() {
+                        self.result_total_tokens = Some(result_total);
+                    }
                     self.authoritative_tokens = Some(parsed);
                 }
                 self.set_cost(extract_cost_usd(usage));
@@ -828,6 +884,50 @@ impl UsageReceiptAccumulator {
     }
 
     pub(super) fn finish(self) -> Option<CliExecutionUsageReceipt> {
+        self.finish_with_context_usage(None)
+    }
+
+    pub(super) fn finish_for_agy(
+        self,
+        conversation_id: Option<&str>,
+        observed_at_ms: u64,
+    ) -> Option<CliExecutionUsageReceipt> {
+        let thread_id = conversation_id.map(str::trim).filter(|id| !id.is_empty());
+        let last_total_tokens = self
+            .last_step_total_tokens
+            .or(self.result_total_tokens)
+            .filter(|total| *total > 0);
+        let model_context_window = resolve_agy_context_window(
+            self.observed_context_window,
+            self.observed_model_id.as_deref(),
+        )
+        .filter(|window| *window > 0);
+        let context_usage = match (thread_id, last_total_tokens, model_context_window) {
+            (Some(tid), Some(total), Some(window)) if observed_at_ms > 0 && total <= window => {
+                let turn_id = if let Some(idx) = self.last_step_index {
+                    format!("agy-step-{idx}")
+                } else if let Some(turns) = self.result_num_turns {
+                    format!("agy-turn-{turns}")
+                } else {
+                    "agy-turn-result".to_owned()
+                };
+                Some(CodexContextUsage {
+                    thread_id: tid.to_owned(),
+                    turn_id,
+                    last_total_tokens: total,
+                    model_context_window: window,
+                    observed_at_ms,
+                })
+            }
+            _ => None,
+        };
+        self.finish_with_context_usage(context_usage)
+    }
+
+    fn finish_with_context_usage(
+        self,
+        context_usage: Option<CodexContextUsage>,
+    ) -> Option<CliExecutionUsageReceipt> {
         let mut tokens = self.authoritative_tokens.unwrap_or_default();
         if !self.accumulated_tokens.is_empty() {
             tokens.fill_missing_from(&self.accumulated_tokens);
@@ -843,9 +943,29 @@ impl UsageReceiptAccumulator {
             reasoning_tokens: tokens.reasoning,
             tool_call_count,
             total_cost_usd: self.total_cost_usd,
+            codex_quota_update: None,
+            context_usage,
         };
         (!receipt.is_empty()).then_some(receipt)
     }
+}
+
+fn resolve_agy_context_window(
+    observed_window: Option<u64>,
+    observed_model_id: Option<&str>,
+) -> Option<u64> {
+    if let Some(window) = observed_window.filter(|value| *value > 0) {
+        return Some(window);
+    }
+    let model_id = observed_model_id?;
+    let normalized = crate::command::normalize_agy_model_id(model_id).to_ascii_lowercase();
+    if normalized.starts_with("gemini-4-")
+        || normalized.starts_with("gemini-helium")
+        || normalized.starts_with("gemini-pro-orchestrator")
+    {
+        return Some(1_000_000);
+    }
+    None
 }
 
 fn find_usage_object(obj: &Map<String, Value>) -> Option<&Map<String, Value>> {
@@ -878,6 +998,8 @@ fn parse_usage_object(usage: &Map<String, Value>) -> TokenTotals {
             "cachedInputTokens",
             "cache_read_input_tokens",
             "cacheReadInputTokens",
+            "cache_read_tokens",
+            "cacheReadTokens",
             "cached_tokens",
             "cachedTokens",
             "cachedContentTokenCount",
@@ -925,11 +1047,15 @@ fn parse_usage_object(usage: &Map<String, Value>) -> TokenTotals {
             })
     });
 
+    let total_tokens =
+        extract_u64_field(usage, &["total_tokens", "totalTokens", "totalTokenCount"]);
+
     TokenTotals {
         input: input_tokens,
         cached_input: cached_input_tokens,
         output: output_tokens,
         reasoning: reasoning_tokens,
+        total: total_tokens,
     }
 }
 

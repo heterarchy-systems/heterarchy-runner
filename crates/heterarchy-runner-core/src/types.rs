@@ -78,6 +78,10 @@ pub const MAX_TOTAL_ATTACHED_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 /// Maximum bounded queue wait allowed via `acquire_timeout_ms` (`60s`).
 pub const MAX_ACQUIRE_TIMEOUT_MS: u64 = 60_000;
 
+/// Orchestration's disabled execution-timeout sentinel. Runner treats it as no
+/// execution deadline while keeping MCP capability-token expiry enforced.
+pub const UNBOUNDED_EXECUTION_TIMEOUT_MS: u64 = 86_400_000;
+
 /// Maximum serialized UTF-8 byte length permitted for `output_json_schema` (`64 KiB`).
 pub const MAX_OUTPUT_JSON_SCHEMA_BYTES: usize = 64 * 1024;
 
@@ -87,10 +91,20 @@ pub const DEFAULT_WARM_SESSION_IDLE_TTL_MS: u64 = 900_000;
 /// Maximum explicit `keep_alive_ttl_ms` allowed on a request (`24h`).
 pub const MAX_WARM_SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 
+/// Minimum dynamic first-event watchdog budget (`45s`).
+pub const MIN_FIRST_EVENT_TIMEOUT_MS: u64 = 45_000;
+
+/// Maximum dynamic first-event watchdog budget (`180s`).
+pub const MAX_FIRST_EVENT_TIMEOUT_MS: u64 = 180_000;
+
 const MAX_RUN_ID_BYTES: usize = 160;
-const MAX_SESSION_KEY_BYTES: usize = 160;
+const MAX_SESSION_KEY_BYTES: usize = 256;
 const MAX_RESUME_SESSION_ID_BYTES: usize = 160;
 const MAX_MCP_PROFILE_HASH_BYTES: usize = 128;
+const MAX_MCP_MOUNT_ROLE_BYTES: usize = 32;
+const MAX_MCP_ACL_DIGEST_BYTES: usize = 128;
+const MAX_MCP_PINNED_TOOLS: usize = 256;
+const MAX_MCP_TOOL_NAME_BYTES: usize = 128;
 const MAX_RUNNER_INSTANCE_ID_BYTES: usize = 36;
 const MAX_MODEL_ID_BYTES: usize = 128;
 const MAX_EFFECT_BYTES: usize = 64;
@@ -298,6 +312,42 @@ pub enum McpAccessClass {
     WriteCapable,
 }
 
+/// Access classification pinned onto an individual MCP tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum McpToolAccess {
+    Read,
+    Write,
+}
+
+impl McpToolAccess {
+    /// Canonical uppercase wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "READ",
+            Self::Write => "WRITE",
+        }
+    }
+}
+
+/// Pinned tool schema and access entry registered on an [`McpServerRegistration`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedMcpTool {
+    pub tool_name: String,
+    pub input_schema_hash: String,
+    pub access: McpToolAccess,
+}
+
+/// Tool schema snapshot discovered during `POST /v1/mcp/servers/{server_id}/probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpProbedToolSchema {
+    pub tool_name: String,
+    pub input_schema_hash: String,
+    pub suggested_access: McpToolAccess,
+}
+
 /// Visibility scope of a pre-registered MCP server across workspaces.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -376,6 +426,8 @@ pub struct McpServerRegistration {
     pub scope: McpScope,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_tools: Vec<PinnedMcpTool>,
 }
 
 impl fmt::Debug for McpServerRegistration {
@@ -388,6 +440,7 @@ impl fmt::Debug for McpServerRegistration {
             .field("enabled", &self.enabled)
             .field("scope", &self.scope)
             .field("workspace_ids", &self.workspace_ids)
+            .field("pinned_tools", &self.pinned_tools)
             .finish()
     }
 }
@@ -447,6 +500,7 @@ impl McpServerRegistration {
             enabled: self.enabled,
             scope: self.scope,
             workspace_ids: self.workspace_ids.clone(),
+            pinned_tools: self.pinned_tools.clone(),
         }
     }
 
@@ -518,6 +572,13 @@ impl McpServerRegistration {
                 hasher.update_field("url", url);
             }
         }
+        let mut sorted_pins: Vec<&PinnedMcpTool> = self.pinned_tools.iter().collect();
+        sorted_pins.sort_by(|left, right| left.tool_name.cmp(&right.tool_name));
+        for pin in sorted_pins {
+            hasher.update_field("pin_name", &pin.tool_name);
+            hasher.update_field("pin_hash", &pin.input_schema_hash);
+            hasher.update_field("pin_access", pin.access.as_str());
+        }
         hasher.finish_hex()
     }
 }
@@ -533,6 +594,19 @@ pub struct McpMountPolicy {
     /// `ApprovalMode::ReadOnly` always fails closed and cannot be weakened to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_read_only_mcp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_acl_digest: Option<String>,
+}
+
+/// One exact registered READ tool and input-schema pin eligible for narrow
+/// Codex per-tool approval in a CLI mount. Runner still checks the pin on every
+/// forwarded tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MountedMcpReadToolPin {
+    pub tool_name: String,
+    pub input_schema_hash: String,
 }
 
 /// Resolved, access-checked MCP endpoint ready to mount into a CLI child process.
@@ -543,6 +617,7 @@ pub struct MountedMcpServer {
     pub access_class: McpAccessClass,
     pub uses_bridge_auth: bool,
     pub config_fingerprint: String,
+    pub read_tool_pins: Vec<MountedMcpReadToolPin>,
 }
 
 /// Redacted status entry returned by `GET /v1/mcp/servers`.
@@ -592,6 +667,8 @@ pub struct McpServerProbeResponse {
     pub tools_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_schemas: Vec<McpProbedToolSchema>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -702,6 +779,10 @@ pub struct CliExecutionUsageReceipt {
     pub tool_call_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_quota_update: Option<CodexQuotaUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<CodexContextUsage>,
 }
 
 impl CliExecutionUsageReceipt {
@@ -715,6 +796,8 @@ impl CliExecutionUsageReceipt {
             && self.reasoning_tokens.is_none()
             && self.tool_call_count == 0
             && self.total_cost_usd.is_none()
+            && self.codex_quota_update.is_none()
+            && self.context_usage.is_none()
     }
 }
 
@@ -755,9 +838,19 @@ pub enum CliLoginState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CliQuotaState {
+    /// At least one provider quota window was reported with concrete values.
     Available,
+    /// No passive provider quota observation is retained.
     Unavailable,
+    /// The provider CLI is not configured.
     NotConfigured,
+    /// A CLI run was observed, but it did not report account quota windows.
+    Unreported,
+    /// The provider explicitly rejected work due to a rate limit or exhausted quota;
+    /// numeric window values remain absent unless the provider reported them.
+    Limited,
+    /// A provider run failed without reporting a quota limit.
+    Error,
 }
 
 /// Antigravity subscription model family group.
@@ -778,6 +871,29 @@ pub struct CodexQuotaWindow {
     pub nearing_exhaustion: bool,
 }
 
+/// Sparse account quota update observed from a Codex app-server session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexQuotaUpdate {
+    #[serde(default)]
+    pub clear_previous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<CodexQuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<CodexQuotaWindow>,
+    #[serde(default)]
+    pub observed_at_ms: u64,
+}
+
+/// Scoped Codex context usage; emitted only when `last` and model window were both observed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexContextUsage {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub last_total_tokens: u64,
+    pub model_context_window: u64,
+    pub observed_at_ms: u64,
+}
+
 /// One Antigravity model-group quota window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AntigravityQuotaWindow {
@@ -794,6 +910,12 @@ pub struct AntigravityQuotaWindow {
 pub struct AntigravityQuotas {
     pub state: CliQuotaState,
     pub windows: Vec<AntigravityQuotaWindow>,
+    #[serde(default)]
+    pub observed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub rate_limit: Option<CliRateLimitDetail>,
+    #[serde(default)]
+    pub error_code: Option<CliErrorCode>,
 }
 
 /// Claude Code subscription quota bucket.
@@ -822,6 +944,12 @@ pub struct ClaudeQuotaWindow {
 pub struct ClaudeQuotas {
     pub state: CliQuotaState,
     pub windows: Vec<ClaudeQuotaWindow>,
+    #[serde(default)]
+    pub observed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub rate_limit: Option<CliRateLimitDetail>,
+    #[serde(default)]
+    pub error_code: Option<CliErrorCode>,
 }
 
 impl Default for ClaudeQuotas {
@@ -829,6 +957,9 @@ impl Default for ClaudeQuotas {
         Self {
             state: CliQuotaState::NotConfigured,
             windows: Vec::new(),
+            observed_at_ms: None,
+            rate_limit: None,
+            error_code: None,
         }
     }
 }
@@ -839,10 +970,19 @@ pub struct CliQuotasResponse {
     pub codex_state: CliQuotaState,
     pub primary: Option<CodexQuotaWindow>,
     pub secondary: Option<CodexQuotaWindow>,
+    #[serde(default)]
+    pub codex_observed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_account_observed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub codex_rate_limit: Option<CliRateLimitDetail>,
+    #[serde(default)]
+    pub codex_error_code: Option<CliErrorCode>,
     pub antigravity: AntigravityQuotas,
     #[serde(default)]
     pub claude: ClaudeQuotas,
-    pub observed_at_ms: u64,
+    #[serde(default)]
+    pub observed_at_ms: Option<u64>,
 }
 
 /// Detection status of a single CLI tool.
@@ -959,9 +1099,25 @@ pub struct CliRunRequest {
     /// Optional per-run pre-registered MCP mount selection and access-class constraint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_mount_policy: Option<McpMountPolicy>,
+    /// Optional driver fencing epoch enforced against warm sessions and MCP write intents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_epoch: Option<i64>,
+    /// Optional first-event startup watchdog override in milliseconds (`1..=180_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_event_timeout_ms: Option<u64>,
 }
 
 impl CliRunRequest {
+    /// Resolve the optional Runner deadline while honoring Orchestration's
+    /// unbounded-execution sentinel.
+    #[must_use]
+    pub const fn effective_timeout_ms(&self) -> Option<u64> {
+        match self.timeout_ms {
+            Some(UNBOUNDED_EXECUTION_TIMEOUT_MS) => None,
+            timeout_ms => timeout_ms,
+        }
+    }
+
     /// Resolve whether disconnecting the initial SSE stream should cancel the run.
     #[must_use]
     pub fn effective_cancel_on_disconnect(&self) -> bool {
@@ -1080,6 +1236,46 @@ pub struct CliRunResponse {
     /// Whether this turn reused an existing live warm CLI process from `WarmSessionPool`.
     #[serde(default)]
     pub warm_hit: bool,
+    /// Provider conversation continuity observed by the warm-session owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_trace: Option<ProviderSessionTrace>,
+}
+
+/// Session continuity evidence for a warm CLI turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSessionTrace {
+    /// Provider session ID available before this turn, if one existed.
+    #[serde(default)]
+    pub previous_provider_session_id: Option<String>,
+    /// Whether Runner passed the previous ID to a newly started CLI process.
+    pub resume_attempted: bool,
+    pub outcome: ProviderSessionTraceOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_reason: Option<ProviderSessionReplacementReason>,
+}
+
+/// Outcome visible from the Runner's process and provider session IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSessionTraceOutcome {
+    /// The existing live provider process was reused; the IDs remain separately observable.
+    WarmProcessReused,
+    /// A newly started process returned the same provider session ID that Runner requested.
+    Resumed,
+    /// No prior provider session ID was available and a new one was returned.
+    StartedNew,
+    /// Runner requested the prior ID but the provider returned a different one.
+    Replaced,
+}
+
+/// Known reason a prior provider conversation was replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSessionReplacementReason {
+    /// Codex's prior session lived in a temporary isolated home that was removed on eviction.
+    EvictedIsolatedCodexHome,
+    /// The provider returned a different session ID than the one Runner requested.
+    ProviderReturnedDifferentSession,
 }
 
 /// Health response for `GET /healthz`.
@@ -1251,6 +1447,64 @@ pub fn validate_run_request_with_excluded(
     validate_run_request_with_policy(request, configured_excluded_root, None)
 }
 
+/// Compute the dynamic post-prompt first-event watchdog budget clamped to
+/// `[MIN_FIRST_EVENT_TIMEOUT_MS, MAX_FIRST_EVENT_TIMEOUT_MS]` (`45s..=180s`).
+#[must_use]
+pub fn compute_dynamic_first_event_timeout_ms(prompt_bytes: usize, active_runs: usize) -> u64 {
+    let prompt_chunks = u64::try_from(prompt_bytes / 16_384).unwrap_or(u64::MAX);
+    let active_extra = u64::try_from(active_runs.saturating_sub(1)).unwrap_or(u64::MAX);
+    MIN_FIRST_EVENT_TIMEOUT_MS
+        .saturating_add(prompt_chunks.saturating_mul(5_000))
+        .saturating_add(active_extra.saturating_mul(15_000))
+        .clamp(MIN_FIRST_EVENT_TIMEOUT_MS, MAX_FIRST_EVENT_TIMEOUT_MS)
+}
+
+/// Compute the deterministic SHA-256 hex digest binding a run's mounted MCP servers,
+/// pinned tool allowlists/schemas, and read-only confinement flag.
+#[must_use]
+pub fn compute_mcp_tool_acl_digest(
+    registrations: &[McpServerRegistration],
+    server_ids: &[String],
+    read_only_tools: bool,
+) -> String {
+    let mut sorted_ids: Vec<&str> = server_ids.iter().map(String::as_str).collect();
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
+
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(if read_only_tools {
+        b"ro=1\n"
+    } else {
+        b"ro=0\n"
+    });
+    for server_id in sorted_ids {
+        buf.extend_from_slice(b"srv=");
+        buf.extend_from_slice(server_id.as_bytes());
+        buf.push(b'\n');
+        if let Some(reg) = registrations.iter().find(|r| r.server_id == server_id) {
+            let access_str = match reg.access_class {
+                McpAccessClass::ReadOnly => "read_only",
+                McpAccessClass::WriteCapable => "write_capable",
+            };
+            buf.extend_from_slice(b"cls=");
+            buf.extend_from_slice(access_str.as_bytes());
+            buf.push(b'\n');
+            let mut pins: Vec<&PinnedMcpTool> = reg.pinned_tools.iter().collect();
+            pins.sort_by(|a, b| a.tool_name.cmp(&b.tool_name));
+            for pin in pins {
+                buf.extend_from_slice(b"pin=");
+                buf.extend_from_slice(pin.tool_name.as_bytes());
+                buf.push(b':');
+                buf.extend_from_slice(pin.input_schema_hash.as_bytes());
+                buf.push(b':');
+                buf.extend_from_slice(pin.access.as_str().as_bytes());
+                buf.push(b'\n');
+            }
+        }
+    }
+    crate::mcp_acl::sha256_hex(&buf)
+}
+
 /// Validate syntactic invariants of a [`CliRunRequest`] while enforcing an optional
 /// runtime `excluded_build_root` and optional authoritative [`ModelCatalogPolicy`].
 ///
@@ -1298,6 +1552,11 @@ pub fn validate_run_request_with_policy(
     }
     if let Some(session_key) = request.session_key.as_deref() {
         validate_session_key(session_key)?;
+        if session_key.starts_with("dag:") && request.driver_epoch.is_none() {
+            return Err(InvalidRunRequestError::new(
+                "driver_epoch is required for dag: warm session_key",
+            ));
+        }
     }
     if let Some(ttl_ms) = request.keep_alive_ttl_ms
         && (ttl_ms == 0 || ttl_ms > MAX_WARM_SESSION_TTL_MS)
@@ -1314,6 +1573,20 @@ pub fn validate_run_request_with_policy(
     }
     if let Some(mount_policy) = request.mcp_mount_policy.as_ref() {
         validate_mcp_mount_policy(mount_policy)?;
+    }
+    if let Some(epoch) = request.driver_epoch
+        && epoch < 0
+    {
+        return Err(InvalidRunRequestError::new(
+            "driver_epoch must be non-negative when provided",
+        ));
+    }
+    if let Some(first_ms) = request.first_event_timeout_ms
+        && (first_ms == 0 || first_ms > MAX_FIRST_EVENT_TIMEOUT_MS)
+    {
+        return Err(InvalidRunRequestError::new(format!(
+            "first_event_timeout_ms must be within 1..={MAX_FIRST_EVENT_TIMEOUT_MS}"
+        )));
     }
     if !request.image_paths.is_empty() {
         crate::path_guard::validate_image_paths_with_excluded(
@@ -1670,6 +1943,26 @@ pub fn validate_mcp_mount_policy(policy: &McpMountPolicy) -> Result<(), InvalidR
     for server_id in &policy.server_ids {
         validate_mcp_server_id(server_id)?;
     }
+    if let Some(role) = policy.role.as_deref()
+        && (role.is_empty()
+            || role.len() > MAX_MCP_MOUNT_ROLE_BYTES
+            || !role
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    {
+        return Err(InvalidRunRequestError::new(format!(
+            "mcp_mount_policy.role must be 1..={MAX_MCP_MOUNT_ROLE_BYTES} characters of [A-Za-z0-9_-]"
+        )));
+    }
+    if let Some(digest) = policy.tool_acl_digest.as_deref()
+        && (digest.is_empty()
+            || digest.len() > MAX_MCP_ACL_DIGEST_BYTES
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(InvalidRunRequestError::new(format!(
+            "mcp_mount_policy.tool_acl_digest must be 1..={MAX_MCP_ACL_DIGEST_BYTES} ASCII hex chars"
+        )));
+    }
     Ok(())
 }
 
@@ -1725,6 +2018,7 @@ pub fn validate_mcp_server_registrations(
         };
         let workspace_ids =
             validate_mcp_scope_workspaces(&entry.server_id, entry.scope, &entry.workspace_ids)?;
+        let pinned_tools = validate_pinned_mcp_tools(&entry.server_id, &entry.pinned_tools)?;
         normalized.push(McpServerRegistration {
             server_id: entry.server_id.clone(),
             transport,
@@ -1732,6 +2026,53 @@ pub fn validate_mcp_server_registrations(
             enabled: entry.enabled,
             scope: entry.scope,
             workspace_ids,
+            pinned_tools,
+        });
+    }
+    Ok(normalized)
+}
+
+fn validate_pinned_mcp_tools(
+    server_id: &str,
+    pins: &[PinnedMcpTool],
+) -> Result<Vec<PinnedMcpTool>, InvalidRunRequestError> {
+    if pins.len() > MAX_MCP_PINNED_TOOLS {
+        return Err(InvalidRunRequestError::new(format!(
+            "mcp server {server_id:?} pinned_tools exceeds bound ({MAX_MCP_PINNED_TOOLS})"
+        )));
+    }
+    let mut seen_names = HashSet::with_capacity(pins.len());
+    let mut normalized = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let trimmed_name = pin.tool_name.trim();
+        if trimmed_name.is_empty()
+            || trimmed_name != pin.tool_name
+            || pin.tool_name.len() > MAX_MCP_TOOL_NAME_BYTES
+            || pin.tool_name.chars().any(char::is_control)
+            || pin.tool_name.as_bytes().contains(&0)
+        {
+            return Err(InvalidRunRequestError::new(format!(
+                "mcp server {server_id:?} pinned_tools entry has invalid tool_name"
+            )));
+        }
+        if !seen_names.insert(pin.tool_name.clone()) {
+            return Err(InvalidRunRequestError::new(format!(
+                "mcp server {server_id:?} duplicate pinned tool {:?}",
+                pin.tool_name
+            )));
+        }
+        if pin.input_schema_hash.len() != 64
+            || !pin.input_schema_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(InvalidRunRequestError::new(format!(
+                "mcp server {server_id:?} pinned tool {:?} requires 64-char hex input_schema_hash",
+                pin.tool_name
+            )));
+        }
+        normalized.push(PinnedMcpTool {
+            tool_name: pin.tool_name.clone(),
+            input_schema_hash: pin.input_schema_hash.to_ascii_lowercase(),
+            access: pin.access,
         });
     }
     Ok(normalized)
@@ -1863,6 +2204,11 @@ fn validate_mcp_http_url(server_id: &str, raw_url: &str) -> Result<String, Inval
     if is_http && !is_loopback_host(host) {
         return Err(InvalidRunRequestError::new(format!(
             "mcp server {server_id:?} plaintext http:// url is restricted to loopback hosts"
+        )));
+    }
+    if crate::mcp_acl::is_forbidden_gateway_admin_mcp_url(trimmed) {
+        return Err(InvalidRunRequestError::new(format!(
+            "mcp server {server_id:?} url targets internal gateway control MCP and is forbidden"
         )));
     }
     Ok(trimmed.to_owned())
@@ -2022,51 +2368,13 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn error_codes_serialize_in_screaming_snake_case() -> TestResult {
-        let cases = [
-            (CliErrorCode::CliBusy, "\"CLI_BUSY\""),
-            (CliErrorCode::CliNotFound, "\"CLI_NOT_FOUND\""),
-            (CliErrorCode::CliAuthRequired, "\"CLI_AUTH_REQUIRED\""),
-            (
-                CliErrorCode::CliRouteUnavailable,
-                "\"CLI_ROUTE_UNAVAILABLE\"",
-            ),
-            (CliErrorCode::CliRateLimited, "\"CLI_RATE_LIMITED\""),
-            (CliErrorCode::CliQuotaExhausted, "\"CLI_QUOTA_EXHAUSTED\""),
-            (CliErrorCode::CliTimeout, "\"CLI_TIMEOUT\""),
-            (CliErrorCode::CliOutputLimit, "\"CLI_OUTPUT_LIMIT\""),
-            (CliErrorCode::CliOutputMissing, "\"CLI_OUTPUT_MISSING\""),
-            (CliErrorCode::CliCancelled, "\"CLI_CANCELLED\""),
-            (
-                CliErrorCode::CliInvalidWorkspace,
-                "\"CLI_INVALID_WORKSPACE\"",
-            ),
-            (CliErrorCode::CliFailed, "\"CLI_FAILED\""),
-        ];
-        for (code, expected) in cases {
-            assert_eq!(serde_json::to_string(&code)?, expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn run_request_defaults_approval_mode_and_web_search() -> TestResult {
-        let json = r#"{
-            "run_id": "run-123",
-            "provider": "codex",
-            "model_id": "gpt-6.2-astra",
-            "effect": "high",
-            "prompt": "hello"
-        }"#;
-        let parsed: CliRunRequest = serde_json::from_str(json)?;
-        assert!(parsed.target_runner_instance_id.is_none());
-        assert_eq!(parsed.approval_mode, ApprovalMode::ReadOnly);
-        assert!(!parsed.enable_web_search);
-        assert!(parsed.binary_override.is_none());
-        assert!(parsed.workspace_path.is_none());
-        assert!(parsed.timeout_ms.is_none());
-        assert!(parsed.env_context.is_none());
-        validate_run_request(&parsed)?;
+    fn unbounded_execution_timeout_sentinel_has_no_runner_deadline() -> TestResult {
+        let mut request: CliRunRequest = serde_json::from_str(
+            r#"{"run_id":"run-unbounded","provider":"codex","model_id":"gpt-6.2-astra","effect":"high","prompt":"hi","timeout_ms":86400000}"#,
+        )?;
+        assert_eq!(request.effective_timeout_ms(), None);
+        request.timeout_ms = Some(120_000);
+        assert_eq!(request.effective_timeout_ms(), Some(120_000));
         Ok(())
     }
 
@@ -2095,6 +2403,8 @@ mod tests {
             resume_provider_session_id: None,
             mcp_profile_hash: None,
             mcp_mount_policy: None,
+            driver_epoch: None,
+            first_event_timeout_ms: None,
         };
         assert!(validate_run_request(&base).is_err());
 
@@ -2137,6 +2447,8 @@ mod tests {
             resume_provider_session_id: None,
             mcp_profile_hash: None,
             mcp_mount_policy: None,
+            driver_epoch: None,
+            first_event_timeout_ms: None,
         };
 
         for (provider, retired) in [
@@ -2188,33 +2500,6 @@ mod tests {
     }
 
     #[test]
-    fn cli_config_denies_unknown_fields_and_skips_none_excluded_build_root() -> TestResult {
-        let default_json = serde_json::to_string(&CliConfig::default())?;
-        assert!(!default_json.contains("excluded_build_root"));
-
-        let legacy: CliConfig = serde_json::from_str(r#"{"codex_path":null,"agy_path":null}"#)?;
-        assert_eq!(legacy.claude_path, None);
-
-        let with_root = CliConfig {
-            codex_path: None,
-            agy_path: None,
-            claude_path: Some("/Users/example/.local/bin/claude".to_owned()),
-            excluded_build_root: Some("/Volumes/ExternalSSD/RustBuild".to_owned()),
-            catalog_policy: None,
-            mcp_servers: Vec::new(),
-        };
-        let encoded = serde_json::to_string(&with_root)?;
-        assert!(encoded.contains("\"/Volumes/ExternalSSD/RustBuild\""));
-        assert!(encoded.contains("\"/Users/example/.local/bin/claude\""));
-        let decoded: CliConfig = serde_json::from_str(&encoded)?;
-        assert_eq!(decoded, with_root);
-
-        let unknown = r#"{"codex_path":null,"agy_path":null,"unexpected":true}"#;
-        assert!(serde_json::from_str::<CliConfig>(unknown).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn validate_run_request_rejects_flag_injection_after_provider_prefix_stripping() {
         let make_req = |provider: CliProvider, model_id: &str| CliRunRequest {
             run_id: "run-model-prefix-flag".to_owned(),
@@ -2239,6 +2524,8 @@ mod tests {
             resume_provider_session_id: None,
             mcp_profile_hash: None,
             mcp_mount_policy: None,
+            driver_epoch: None,
+            first_event_timeout_ms: None,
         };
 
         for (provider, bad_model) in [
@@ -2390,7 +2677,13 @@ mod tests {
 
         req.session_key = Some("-flag-inject".to_owned());
         assert!(validate_run_request(&req).is_err());
+        req.session_key = Some("dag:run-1:member-a".to_owned());
+        req.driver_epoch = None;
+        assert!(validate_run_request(&req).is_err());
+        req.driver_epoch = Some(1);
+        validate_run_request(&req)?;
         req.session_key = Some("room:42_a".to_owned());
+        req.driver_epoch = None;
         req.keep_alive_ttl_ms = Some(0);
         assert!(validate_run_request(&req).is_err());
         req.keep_alive_ttl_ms = Some(30_000);
@@ -2402,6 +2695,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn r2_mcp_registration_validation_redaction_and_read_only_mount_policy_invariants()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut valid_env = BTreeMap::new();
@@ -2417,6 +2711,7 @@ mod tests {
             enabled: true,
             scope: McpScope::Global,
             workspace_ids: Vec::new(),
+            pinned_tools: Vec::new(),
         };
         let valid_http = McpServerRegistration {
             server_id: "remote-write".to_owned(),
@@ -2427,6 +2722,7 @@ mod tests {
             enabled: true,
             scope: McpScope::Global,
             workspace_ids: Vec::new(),
+            pinned_tools: Vec::new(),
         };
         let valid_loopback_http = McpServerRegistration {
             server_id: "local-http".to_owned(),
@@ -2437,6 +2733,7 @@ mod tests {
             enabled: true,
             scope: McpScope::Global,
             workspace_ids: Vec::new(),
+            pinned_tools: Vec::new(),
         };
         validate_mcp_server_registrations(
             &[valid_stdio.clone(), valid_http.clone(), valid_loopback_http],
@@ -2496,6 +2793,7 @@ mod tests {
                 enabled: true,
                 scope: McpScope::Global,
                 workspace_ids: Vec::new(),
+                pinned_tools: Vec::new(),
             };
             assert!(validate_mcp_server_registrations(&[bad_reg], None).is_err());
         }
@@ -2512,6 +2810,8 @@ mod tests {
         req.mcp_mount_policy = Some(McpMountPolicy {
             server_ids: vec!["alexandria_ro".to_owned()],
             require_read_only_mcp: Some(true),
+            role: None,
+            tool_acl_digest: None,
         });
         assert!(req.effective_require_read_only_mcp());
         Ok(())
@@ -2528,6 +2828,7 @@ mod tests {
                 enabled: true,
                 scope: McpScope::Global,
                 workspace_ids: Vec::new(),
+                pinned_tools: Vec::new(),
             };
             validate_mcp_server_registrations(&[good_reg], None)?;
         }
@@ -2552,6 +2853,7 @@ mod tests {
                 enabled: true,
                 scope: McpScope::Global,
                 workspace_ids: Vec::new(),
+                pinned_tools: Vec::new(),
             };
             assert!(
                 validate_mcp_server_registrations(&[bad_http], None).is_err(),

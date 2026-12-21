@@ -9,19 +9,24 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::{Method, Request, StatusCode};
+use heterarchy_runner_backend::mcp_security::current_epoch_sec;
 use heterarchy_runner_backend::{
-    ActiveProcessLedgerEntry, RunnerConfig, RunnerState, build_router,
+    ActiveProcessLedgerEntry, McpCapabilityClaims, RunWriteFenceSummary, RunnerConfig, RunnerState,
+    build_router,
 };
 use heterarchy_runner_core::{
-    CancelRunResponse, ClaudeQuotaBucket, CliActionKind, CliConfig, CliErrorCode, CliLiveEvent,
-    CliLoginState, CliProvider, CliQuotaState, CliQuotasResponse, CliRunResponse,
-    CliRunStartedEvent, CliSettingsResponse, ErrorEnvelope, ExecutionStatus, HealthResponse,
-    ProcessReclamationOutcome, ProtectedRunOutcome, ProtectedRunReceipt, TempIsolatedCwd,
-    inspect_process_ownership, is_pid_alive,
+    CancelRunResponse, CliActionKind, CliConfig, CliErrorCode, CliLiveEvent, CliLoginState,
+    CliProvider, CliQuotaState, CliQuotasResponse, CliRunResponse, CliRunStartedEvent,
+    CliSettingsResponse, ErrorEnvelope, ExecutionStatus, HealthResponse, McpTurnActivationState,
+    McpTurnAuthorizationContext, ProcessReclamationOutcome, ProtectedRunOutcome,
+    ProtectedRunReceipt, ProviderSessionReplacementReason, ProviderSessionTraceOutcome,
+    TempIsolatedCwd, compute_dynamic_first_event_timeout_ms, compute_mcp_tool_acl_digest,
+    inspect_process_ownership, is_pid_alive, sha256_canonical_json_hex,
 };
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
@@ -110,6 +115,52 @@ impl TestServer {
         self.shutdown.cancel();
         let _ = self.join.await;
     }
+}
+
+fn activate_test_mcp_turn(
+    server: &TestServer,
+    claims: &McpCapabilityClaims,
+) -> Result<Arc<McpTurnActivationState>, TestError> {
+    let state = server.state();
+    let config = state.cli_config();
+    let mut fingerprints: Vec<_> = claims
+        .server_ids
+        .iter()
+        .filter_map(|server_id| {
+            config
+                .mcp_servers
+                .iter()
+                .find(|registration| registration.server_id == *server_id)
+                .map(|registration| (server_id.clone(), registration.config_fingerprint()))
+        })
+        .collect();
+    if fingerprints.len() != claims.server_ids.len() {
+        return Err("test MCP turn references an unregistered server".into());
+    }
+    fingerprints.sort_by(|left, right| left.0.cmp(&right.0));
+    let activation = Arc::new(McpTurnActivationState::new());
+    let context = McpTurnAuthorizationContext {
+        run_id: claims.run_id.clone(),
+        dag_run_id: claims.dag_run_id.clone(),
+        member_id: claims.member_id.clone(),
+        workspace_id: claims.workspace_id.clone(),
+        role: claims.role.clone(),
+        read_only_tools: claims.read_only_tools,
+        driver_epoch: claims.driver_epoch,
+        server_ids: claims.server_ids.clone(),
+        tool_acl_digest: claims.tool_acl_digest.clone(),
+        server_config_fingerprints: fingerprints,
+        expires_at_epoch_sec: claims.exp,
+        nonce: claims.nonce.clone(),
+    };
+    if !state
+        .mcp_hub()
+        .bind_active_turn(claims.nonce.clone(), context, Arc::clone(&activation))
+        || !activation.activate()
+    {
+        return Err("test MCP turn binding could not be activated".into());
+    }
+    Ok(activation)
 }
 
 fn write_executable_script(dir: &Path, name: &str, body: &str) -> Result<PathBuf, TestError> {
@@ -389,6 +440,7 @@ exit 1
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn config_settings_quotas_and_healthz_contract() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-cfg-")?;
     let (mock_codex, mock_agy, mock_claude, plain_text) = write_config_quota_mocks(dir.path())?;
@@ -461,22 +513,37 @@ async fn config_settings_quotas_and_healthz_contract() -> TestResult {
     );
     assert_eq!(settings.tools[2].login_state, CliLoginState::LoggedIn);
 
-    let (st, quotas_bytes) = http_json(server.addr, Method::GET, "/v1/cli/quotas", None).await?;
-    assert_eq!(st, StatusCode::OK);
-    let quotas: CliQuotasResponse = serde_json::from_slice(&quotas_bytes)?;
-    assert_eq!(quotas.primary.as_ref().map(|p| p.used_percent), Some(15));
-    assert_eq!(quotas.antigravity.windows.len(), 1);
-    assert_eq!(quotas.antigravity.windows[0].remaining_fraction, Some(0.9));
-    assert_eq!(quotas.claude.state, CliQuotaState::Available);
-    assert_eq!(quotas.claude.windows.len(), 3);
+    let (cold_st, cold_bytes) = http_json(server.addr, Method::GET, "/v1/cli/quotas", None).await?;
+    assert_eq!(cold_st, StatusCode::OK);
+    let cold_quotas: CliQuotasResponse = serde_json::from_slice(&cold_bytes)?;
+    assert_eq!(cold_quotas.codex_state, CliQuotaState::Unavailable);
+    assert_eq!(cold_quotas.antigravity.state, CliQuotaState::Unavailable);
+    assert_eq!(cold_quotas.claude.state, CliQuotaState::Unavailable);
+    assert_eq!(cold_quotas.observed_at_ms, None);
+    assert_eq!(cold_quotas.codex_observed_at_ms, None);
+    assert_eq!(cold_quotas.antigravity.observed_at_ms, None);
+    assert_eq!(cold_quotas.claude.observed_at_ms, None);
+
+    // Passive-only /v1/cli/quotas never spawns subprocesses even with force_refresh=true.
+    let (refresh_st, refresh_bytes) = http_json(
+        server.addr,
+        Method::GET,
+        "/v1/cli/quotas?force_refresh=true",
+        None,
+    )
+    .await?;
+    assert_eq!(refresh_st, StatusCode::OK);
+    let refreshed_quotas: CliQuotasResponse = serde_json::from_slice(&refresh_bytes)?;
+    assert_eq!(refreshed_quotas.codex_state, CliQuotaState::Unavailable);
     assert_eq!(
-        quotas.claude.windows[0].bucket,
-        ClaudeQuotaBucket::AllModels
+        refreshed_quotas.antigravity.state,
+        CliQuotaState::Unavailable
     );
-    assert_eq!(quotas.claude.windows[0].duration_minutes, 300);
-    assert_eq!(quotas.claude.windows[0].used_percent, 2);
-    assert_eq!(quotas.claude.windows[2].bucket, ClaudeQuotaBucket::Fable);
-    assert_eq!(quotas.claude.windows[2].used_percent, 14);
+    assert_eq!(refreshed_quotas.claude.state, CliQuotaState::Unavailable);
+    assert_eq!(refreshed_quotas.observed_at_ms, None);
+    assert_eq!(refreshed_quotas.codex_observed_at_ms, None);
+    assert_eq!(refreshed_quotas.antigravity.observed_at_ms, None);
+    assert_eq!(refreshed_quotas.claude.observed_at_ms, None);
 
     let (st, clear_bytes) = http_json(
         server.addr,
@@ -743,7 +810,8 @@ async fn protected_shutdown_drains_process_group_before_receipt_completion() -> 
     assert!(!is_pid_alive(child_pid));
     assert_eq!(
         state
-            .protected_run_receipt("shutdown-protected-run")
+            .protected_run_receipt_async("shutdown-protected-run")
+            .await
             .outcome,
         ProtectedRunOutcome::Reaped
     );
@@ -801,7 +869,10 @@ async fn protected_stream_started_event_is_bound_to_runner_instance() -> TestRes
         ProcessReclamationOutcome::Reaped
     );
 
-    let receipt = server.state().protected_run_receipt("protected-stream-run");
+    let receipt = server
+        .state()
+        .protected_run_receipt_async("protected-stream-run")
+        .await;
     assert_eq!(receipt.outcome, ProtectedRunOutcome::Reaped);
     assert_eq!(receipt.runner_instance_id, health.runner_instance_id);
     server.stop().await;
@@ -2422,96 +2493,6 @@ async fn large_prompt_over_100kib_streams_over_concurrent_stdin_without_pipe_dea
     Ok(())
 }
 
-async fn http_with_headers(
-    addr: SocketAddr,
-    method: Method,
-    path_and_query: &str,
-    host_header: &str,
-    extra_headers: &[(&str, &str)],
-    json_body: Option<&Value>,
-) -> Result<(StatusCode, Bytes), TestError> {
-    let stream = TcpStream::connect(addr).await?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    let conn_task = tokio::spawn(conn);
-
-    let body_bytes = match json_body {
-        Some(val) => Bytes::from(serde_json::to_vec(val)?),
-        None => Bytes::new(),
-    };
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(path_and_query)
-        .header("host", host_header);
-    if json_body.is_some() {
-        builder = builder.header("content-type", "application/json");
-    }
-    for (name, val) in extra_headers {
-        builder = builder.header(*name, *val);
-    }
-    let req = builder.body(Full::new(body_bytes))?;
-    let resp = sender.send_request(req).await?;
-    let status = resp.status();
-    let collected = resp.into_body().collect().await?.to_bytes();
-    drop(sender);
-    let _ = conn_task.await;
-    Ok((status, collected))
-}
-
-#[tokio::test]
-async fn rejects_browser_csrf_headers_and_non_loopback_host_headers() -> TestResult {
-    let server = TestServer::start(4, None).await?;
-    let host_ok = format!("127.0.0.1:{}", server.addr.port());
-
-    for (hdr, val) in [
-        ("origin", "https://evil.example"),
-        ("sec-fetch-site", "cross-site"),
-        ("sec-fetch-mode", "no-cors"),
-        ("sec-fetch-dest", "image"),
-    ] {
-        let (st, bytes) = http_with_headers(
-            server.addr,
-            Method::GET,
-            "/v1/cli/settings",
-            &host_ok,
-            &[(hdr, val)],
-            None,
-        )
-        .await?;
-        assert_eq!(st, StatusCode::FORBIDDEN, "header {hdr} must be rejected");
-        let env: ErrorEnvelope = serde_json::from_slice(&bytes)?;
-        assert_eq!(env.code, "BROWSER_ORIGIN_REJECTED");
-    }
-
-    for bad_host in [
-        "evil.example:8800",
-        "192.168.1.5:8800",
-        "127.0.0.1.evil.com",
-    ] {
-        let (st, bytes) =
-            http_with_headers(server.addr, Method::GET, "/healthz", bad_host, &[], None).await?;
-        assert_eq!(
-            st,
-            StatusCode::FORBIDDEN,
-            "host {bad_host} must be rejected"
-        );
-        let env: ErrorEnvelope = serde_json::from_slice(&bytes)?;
-        assert_eq!(env.code, "NON_LOOPBACK_HOST_REJECTED");
-    }
-    for good_host in [
-        format!("localhost:{}", server.addr.port()),
-        format!("[::1]:{}", server.addr.port()),
-        host_ok,
-    ] {
-        let (st, _) =
-            http_with_headers(server.addr, Method::GET, "/healthz", &good_host, &[], None).await?;
-        assert_eq!(st, StatusCode::OK, "loopback host {good_host} must pass");
-    }
-
-    server.stop().await;
-    Ok(())
-}
-
 #[tokio::test]
 async fn query_cannot_weaken_excluded_build_root_and_prefix_flag_injection_is_rejected()
 -> TestResult {
@@ -2889,24 +2870,37 @@ async fn http_rate_limit_usage_receipt_and_quotas_force_refresh_contract() -> Te
     assert_eq!(rl.resets_at_sec, Some(1_795_309_200));
     assert_eq!(rl.window_kind.as_deref(), Some("five_hour"));
 
-    // /v1/cli/quotas serves cached snapshot within 45s TTL and bypasses cache on force_refresh=true.
+    // /v1/cli/quotas is strictly passive: never spawns subprocesses even with force_refresh=true,
+    // and retains aged passive telemetry from finished/rate-limited CLI runs.
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let agy_str = mock_agy_quota.to_str().ok_or("utf8")?;
     let base_q = format!("/v1/cli/quotas?codex_path=&claude_path=&agy_path={agy_str}");
-    let (q1_st, q1_bytes) = http_json(server.addr, Method::GET, &base_q, None).await?;
-    assert_eq!(q1_st, StatusCode::OK);
-    let q1: CliQuotasResponse = serde_json::from_slice(&q1_bytes)?;
-    assert_eq!(q1.antigravity.windows.len(), 1);
-    assert!(q1.antigravity.windows[0].nearing_exhaustion);
-    assert_eq!(fs::read_to_string(&count_file)?, "1");
-
-    let (q2_st, _) = http_json(server.addr, Method::GET, &base_q, None).await?;
-    assert_eq!(q2_st, StatusCode::OK);
-    assert_eq!(fs::read_to_string(&count_file)?, "1");
+    let (q0_st, q0_bytes) = http_json(server.addr, Method::GET, &base_q, None).await?;
+    assert_eq!(q0_st, StatusCode::OK);
+    let q0: CliQuotasResponse = serde_json::from_slice(&q0_bytes)?;
+    assert_eq!(q0.claude.state, CliQuotaState::Limited);
+    assert!(q0.claude.windows.is_empty());
+    assert_eq!(q0.claude.error_code, Some(CliErrorCode::CliQuotaExhausted));
+    assert_eq!(
+        q0.claude
+            .rate_limit
+            .as_ref()
+            .and_then(|detail| detail.window_kind.as_deref()),
+        Some("five_hour")
+    );
+    assert!(q0.claude.observed_at_ms.is_some());
+    assert!(!count_file.exists());
 
     let force_q = format!("{base_q}&force_refresh=true");
-    let (q3_st, _) = http_json(server.addr, Method::GET, &force_q, None).await?;
-    assert_eq!(q3_st, StatusCode::OK);
-    assert_eq!(fs::read_to_string(&count_file)?, "2");
+    let (q1_st, q1_bytes) = http_json(server.addr, Method::GET, &force_q, None).await?;
+    assert_eq!(q1_st, StatusCode::OK);
+    let q1: CliQuotasResponse = serde_json::from_slice(&q1_bytes)?;
+    assert_eq!(q1.claude.state, CliQuotaState::Limited);
+    assert_eq!(q1.antigravity.state, CliQuotaState::Unavailable);
+    assert_eq!(q1.observed_at_ms, q0.observed_at_ms);
+    assert_eq!(q1.claude.observed_at_ms, q0.claude.observed_at_ms);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!count_file.exists());
 
     server.stop().await;
     Ok(())
@@ -3045,6 +3039,10 @@ fn warm_codex_app_server_mock_script() -> &'static str {
            ;;\n\
          *'\"method\":\"initialized\"'*)\n\
            ;;\n\
+         *'\"method\":\"account/rateLimits/read\"'*)\n\
+           REQUEST_ID=$(printf '%s' \"$line\" | sed -E 's/.*\"id\":([0-9]+).*/\\1/')\n\
+           printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":\"fixture does not support quota read\"}}\\n' \"$REQUEST_ID\"\n\
+           ;;\n\
          *'\"method\":\"thread/start\"'*)\n\
            printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-warm-42\"},\"model\":\"gpt-6.2-astra\",\"modelProvider\":\"openai\",\"cwd\":\"/tmp\",\"approvalPolicy\":\"never\",\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"readOnly\"}}}\\n'\n\
            ;;\n\
@@ -3063,6 +3061,92 @@ fn warm_codex_app_server_mock_script() -> &'static str {
      done\n"
 }
 
+fn codex_quota_app_server_mock_script() -> &'static str {
+    r#"#!/bin/sh
+if [ "$1" != "app-server" ] || [ "$2" != "--listen" ] || [ "$3" != "stdio://" ]; then
+  exit 2
+fi
+while IFS= read -r line; do
+  REQUEST_ID=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"userAgent":"quota-test"}}\n' "$REQUEST_ID"
+      ;;
+    *'"method":"initialized"'*)
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-quota-1"}}}\n' "$REQUEST_ID"
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"accountId":"private-account-id","rateLimits":{"limitId":"codex","primary":{"usedPercent":23,"windowDurationMins":300,"resetsAt":1900000000},"secondary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1900604800}},"rateLimitsByLimitId":{"other":{"primary":{"usedPercent":99,"windowDurationMins":60,"resetsAt":1900000000}}}}}\n' "$REQUEST_ID"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thread-quota-1","turn":{"id":"turn-quota-1","status":"inProgress","items":[]}}}\n'
+      printf '{"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":24,"windowDurationMins":300,"resetsAt":1900000000},"secondary":null}}}\n'
+      printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"other-thread","turnId":"turn-quota-1","tokenUsage":{"last":{"inputTokens":5,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0,"totalTokens":6},"total":{"inputTokens":5,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0,"totalTokens":6},"modelContextWindow":4096}}}\n'
+      printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"thread-quota-1","turnId":"turn-quota-1","tokenUsage":{"last":{"inputTokens":120,"cachedInputTokens":80,"outputTokens":30,"reasoningOutputTokens":10,"totalTokens":150},"total":{"inputTokens":120,"cachedInputTokens":80,"outputTokens":30,"reasoningOutputTokens":10,"totalTokens":150},"modelContextWindow":8192}}}\n'
+      printf '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thread-quota-1","turnId":"turn-quota-1","item":{"id":"msg-quota-1","type":"agentMessage","text":"quota-ok"}}}\n'
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-quota-1","turn":{"id":"turn-quota-1","status":"completed","items":[]}}}\n'
+      ;;
+  esac
+done
+"#
+}
+
+fn codex_eviction_resume_mock_script(
+    resume_log: &Path,
+    home_log: &Path,
+    start_count_path: &Path,
+) -> String {
+    let script = r#"#!/bin/sh
+if [ "$1" != "app-server" ] || [ "$2" != "--listen" ] || [ "$3" != "stdio://" ]; then
+  exit 2
+fi
+printf '%s\n' "$CODEX_HOME" >> __HOME_LOG__
+THREAD_ID=""
+TURN=0
+while IFS= read -r line; do
+  REQUEST_ID=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"userAgent":"mock"}}\n'
+      ;;
+    *'"method":"initialized"'*)
+      ;;
+    *'"method":"thread/resume"'*)
+      REQUESTED_THREAD=$(printf '%s' "$line" | sed -E 's/.*"threadId":"([^"]+)".*/\1/')
+      printf '%s\n' "$REQUESTED_THREAD" >> __RESUME_LOG__
+      if [ -f "$CODEX_HOME/thread.id" ] && [ "$(cat "$CODEX_HOME/thread.id")" = "$REQUESTED_THREAD" ]; then
+        THREAD_ID="$REQUESTED_THREAD"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"%s"}}}\n' "$REQUEST_ID" "$THREAD_ID"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"thread not found in isolated home"}}\n' "$REQUEST_ID"
+      fi
+      ;;
+    *'"method":"thread/start"'*)
+      if [ -f __START_COUNT__ ]; then COUNT=$(cat __START_COUNT__); else COUNT=0; fi
+      COUNT=$((COUNT + 1))
+      printf '%s' "$COUNT" > __START_COUNT__
+      THREAD_ID="thread-eviction-$COUNT"
+      printf '%s\n' "$THREAD_ID" > "$CODEX_HOME/thread.id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"%s"}}}\n' "$REQUEST_ID" "$THREAD_ID"
+      ;;
+    *'"method":"turn/start"'*)
+      TURN=$((TURN + 1))
+      printf '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"%s","turn":{"id":"turn-%s","status":"inProgress","items":[]}}}\n' "$THREAD_ID" "$TURN"
+      printf '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"%s","turnId":"turn-%s","item":{"id":"msg-%s","type":"agentMessage","text":"codex-eviction-ok"}}}\n' "$THREAD_ID" "$TURN" "$TURN"
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"%s","turn":{"id":"turn-%s","status":"completed","items":[]}}}\n' "$THREAD_ID" "$TURN"
+      ;;
+  esac
+done
+"#;
+    let quote = |path: &Path| format!("'{}'", path.display());
+    script
+        .replace("__RESUME_LOG__", &quote(resume_log))
+        .replace("__HOME_LOG__", &quote(home_log))
+        .replace("__START_COUNT__", &quote(start_count_path))
+}
+
 async fn post_run_json(
     addr: std::net::SocketAddr,
     body: serde_json::Value,
@@ -3070,6 +3154,27 @@ async fn post_run_json(
     let (status, bytes) = http_json(addr, Method::POST, "/v1/runs", Some(&body)).await?;
     let resp: CliRunResponse = serde_json::from_slice(&bytes)?;
     Ok((status, resp))
+}
+
+fn assert_session_trace(
+    response: &CliRunResponse,
+    previous_provider_session_id: Option<&str>,
+    resume_attempted: bool,
+    outcome: ProviderSessionTraceOutcome,
+    replacement_reason: Option<ProviderSessionReplacementReason>,
+) -> TestResult {
+    let trace = response
+        .session_trace
+        .as_ref()
+        .ok_or("missing session trace")?;
+    assert_eq!(
+        trace.previous_provider_session_id.as_deref(),
+        previous_provider_session_id
+    );
+    assert_eq!(trace.resume_attempted, resume_attempted);
+    assert_eq!(trace.outcome, outcome);
+    assert_eq!(trace.replacement_reason, replacement_reason);
+    Ok(())
 }
 
 fn lane_run_body(
@@ -3306,8 +3411,7 @@ async fn r1_warm_session_reuses_live_process_across_turns_for_agy_claude_and_cod
         "mock-codex-warm",
         warm_codex_app_server_mock_script(),
     )?;
-
-    let server = TestServer::start(4, None).await?;
+    let server = TestServer::start(4, Some(dir.path().to_path_buf())).await?;
     let _ = http_json(
         server.addr,
         Method::PUT,
@@ -3389,6 +3493,13 @@ async fn r1_warm_session_reuses_live_process_across_turns_for_agy_claude_and_cod
     )
     .await?;
     assert!(x2.warm_hit && x2.pid == Some(codex_pid));
+    assert_session_trace(
+        &x2,
+        Some("thread-warm-42"),
+        false,
+        ProviderSessionTraceOutcome::WarmProcessReused,
+        None,
+    )?;
     assert_eq!(
         x2.reply.as_deref(),
         Some(format!("codex-pid={codex_pid}-turn=2-schema=no").as_str())
@@ -3398,6 +3509,196 @@ async fn r1_warm_session_reuses_live_process_across_turns_for_agy_claude_and_cod
     assert!(wait_for_pid_death(agy_pid).await);
     assert!(wait_for_pid_death(claude_pid).await);
     assert!(wait_for_pid_death(codex_pid).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_app_server_rate_limits_and_scoped_context_usage_are_reported_from_observations()
+-> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-codex-quota-")?;
+    let empty_home = dir.path().join("empty-home");
+    fs::create_dir(&empty_home)?;
+    assert!(!empty_home.join(".codex").exists());
+    let codex_bin = write_executable_script(
+        dir.path(),
+        "mock-codex-quota",
+        codex_quota_app_server_mock_script(),
+    )?;
+    let server = TestServer::start(2, Some(empty_home)).await?;
+    let (config_status, _) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&serde_json::json!({"codex_path": codex_bin.to_string_lossy()})),
+    )
+    .await?;
+    assert_eq!(config_status, StatusCode::OK);
+
+    let (run_status, response) = post_run_json(
+        server.addr,
+        serde_json::json!({
+            "run_id": "codex-quota-warm",
+            "provider": "codex",
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "prompt": "report the observed quota",
+            "session_key": "quota-session"
+        }),
+    )
+    .await?;
+    assert_eq!(run_status, StatusCode::OK);
+    assert_eq!(response.execution_status, ExecutionStatus::Completed);
+    assert_eq!(response.reply.as_deref(), Some("quota-ok"));
+
+    let usage = response
+        .usage_receipt
+        .as_ref()
+        .ok_or("missing usage receipt")?;
+    let context = usage
+        .context_usage
+        .as_ref()
+        .ok_or("missing scoped context usage")?;
+    assert_eq!(context.thread_id, "thread-quota-1");
+    assert_eq!(context.turn_id, "turn-quota-1");
+    assert_eq!(context.last_total_tokens, 150);
+    assert_eq!(context.model_context_window, 8192);
+    let update = usage
+        .codex_quota_update
+        .as_ref()
+        .ok_or("missing app-server account quota read")?;
+    assert_eq!(
+        update.primary.as_ref().map(|window| window.used_percent),
+        Some(24)
+    );
+    assert_eq!(
+        update.secondary.as_ref().map(|window| window.used_percent),
+        Some(47)
+    );
+
+    let (quota_status, quota_bytes) =
+        http_json(server.addr, Method::GET, "/v1/cli/quotas", None).await?;
+    assert_eq!(quota_status, StatusCode::OK);
+    let quotas: Value = serde_json::from_slice(&quota_bytes)?;
+    assert_eq!(quotas["codex_state"], "available");
+    assert_eq!(quotas["primary"]["used_percent"], 24);
+    assert_eq!(quotas["secondary"]["used_percent"], 47);
+    assert!(quotas["codex_account_observed_at_ms"].as_u64().is_some());
+    assert!(quotas.get("codex_context_usage").is_none());
+    let rendered = String::from_utf8(quota_bytes.to_vec())?;
+    assert!(!rendered.contains("private-account-id"));
+    assert!(!rendered.contains("rateLimitsByLimitId"));
+
+    let pid = response.pid.ok_or("missing codex app-server pid")?;
+    server.stop().await;
+    assert!(wait_for_pid_death(pid).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_eviction_reports_resume_replacement_after_isolated_home_removal() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-r1-codex-eviction-")?;
+    let fake_home = dir.path().join("fake-host-home");
+    fs::create_dir_all(&fake_home)?;
+    let resume_log = dir.path().join("resume-ids.txt");
+    let home_log = dir.path().join("codex-homes.txt");
+    let start_count = dir.path().join("thread-start-count.txt");
+    let codex_bin = write_executable_script(
+        dir.path(),
+        "mock-codex-eviction",
+        &codex_eviction_resume_mock_script(&resume_log, &home_log, &start_count),
+    )?;
+    let agy_bin = write_executable_script(dir.path(), "mock-agy-evictor", warm_agy_mock_script())?;
+
+    let mut config = RunnerConfig::for_loopback_test("127.0.0.1:0".parse()?, 2)?
+        .with_warm_session_policy(1, 10_000);
+    config.home_override = Some(fake_home);
+    config.termination_grace_ms = Some(200);
+    let server = TestServer::start_with_config(config).await?;
+
+    let (_, first) = post_run_json(
+        server.addr,
+        serde_json::json!({
+            "run_id": "codex-eviction-1",
+            "provider": "codex",
+            "binary_override": codex_bin.to_str().ok_or("utf8")?,
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "prompt": "first thread",
+            "session_key": "room-codex-eviction"
+        }),
+    )
+    .await?;
+    let first_pid = first.pid.ok_or("missing first codex pid")?;
+    assert_eq!(
+        first.provider_session_id.as_deref(),
+        Some("thread-eviction-1")
+    );
+    let first_home = PathBuf::from(
+        fs::read_to_string(&home_log)?
+            .lines()
+            .next()
+            .ok_or("missing first CODEX_HOME")?,
+    );
+    assert!(first_home.is_dir());
+
+    let (_, other) = post_run_json(
+        server.addr,
+        serde_json::json!({
+            "run_id": "codex-eviction-occupy",
+            "provider": "agy",
+            "binary_override": agy_bin.to_str().ok_or("utf8")?,
+            "model_id": "gemini-4-hydrogen",
+            "effect": "high",
+            "prompt": "evict codex slot",
+            "session_key": "room-other-provider"
+        }),
+    )
+    .await?;
+    let other_pid = other.pid.ok_or("missing eviction provider pid")?;
+    assert!(wait_for_pid_death(first_pid).await);
+    assert!(!first_home.exists());
+
+    let (_, replacement) = post_run_json(
+        server.addr,
+        serde_json::json!({
+            "run_id": "codex-eviction-2",
+            "provider": "codex",
+            "binary_override": codex_bin.to_str().ok_or("utf8")?,
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "prompt": "continue after eviction",
+            "session_key": "room-codex-eviction"
+        }),
+    )
+    .await?;
+    let replacement_pid = replacement.pid.ok_or("missing replacement codex pid")?;
+    assert_eq!(
+        replacement.provider_session_id.as_deref(),
+        Some("thread-eviction-2")
+    );
+    assert_eq!(
+        fs::read_to_string(&resume_log)?.lines().collect::<Vec<_>>(),
+        vec!["thread-eviction-1"]
+    );
+    let homes = fs::read_to_string(&home_log)?;
+    let mut home_paths = homes.lines();
+    assert_eq!(home_paths.next(), Some(first_home.to_str().ok_or("utf8")?));
+    let second_home = PathBuf::from(home_paths.next().ok_or("missing replacement CODEX_HOME")?);
+    assert!(home_paths.next().is_none());
+    assert_ne!(first_home, second_home);
+    assert!(second_home.is_dir());
+
+    assert_session_trace(
+        &replacement,
+        Some("thread-eviction-1"),
+        true,
+        ProviderSessionTraceOutcome::Replaced,
+        Some(ProviderSessionReplacementReason::EvictedIsolatedCodexHome),
+    )?;
+
+    server.stop().await;
+    assert!(wait_for_pid_death(other_pid).await);
+    assert!(wait_for_pid_death(replacement_pid).await);
     Ok(())
 }
 
@@ -3637,7 +3938,6 @@ printf '{{"event":"result","result":{{"status":"SUCCESS","response":"first=%s mo
 
 async fn assert_r2_three_cli_mounts(
     addr: SocketAddr,
-    bridge_token: &str,
     fake_codex: &Path,
     fake_claude: &Path,
     fake_agy: &Path,
@@ -3659,9 +3959,12 @@ async fn assert_r2_three_cli_mounts(
     )
     .await?;
     let codex_reply = codex_resp.reply.as_deref().unwrap_or("");
-    assert!(codex_reply.contains(&format!("tok={bridge_token}")));
-    let argv_part = codex_reply.split_once(" argv=").map_or("", |(_, a)| a);
-    assert!(!argv_part.contains(bridge_token));
+    let (tok_part, argv_part) = codex_reply
+        .split_once(" argv=")
+        .ok_or("missing codex tok=/argv= delimiter")?;
+    let codex_tok = tok_part.strip_prefix("tok=").ok_or("missing tok= prefix")?;
+    assert!(codex_tok.starts_with("v1.") && codex_tok.split('.').count() == 3);
+    assert!(!argv_part.contains(codex_tok));
     assert!(argv_part.contains("mcp_servers.ro_stdio.bearer_token_env_var="));
 
     let (_, claude_resp) = post_run_json(
@@ -3702,7 +4005,7 @@ async fn assert_r2_three_cli_mounts(
         "first=--gemini_dir mode=600 mcp_mode=600 allow=1 mcp_deny=0 write_deny=1 mcp_servers=0 mcp_auth=1 markers=1"
     ));
     let agy_argv_part = agy_reply.split_once(" argv=").map_or("", |(_, a)| a);
-    assert!(!agy_argv_part.contains(bridge_token));
+    assert!(!agy_argv_part.contains("v1."));
     let logged_agy_paths = fs::read_to_string(agy_path_log)?;
     let mut agy_lines = logged_agy_paths.lines();
     let agy_settings_path = PathBuf::from(agy_lines.next().unwrap_or(""));
@@ -3785,10 +4088,8 @@ async fn r2_mcp_catalog_enforces_read_only_confinement_redacts_secrets_and_clean
     let err_env: ErrorEnvelope = serde_json::from_slice(&ro_err_bytes)?;
     assert_eq!(err_env.code, "INVALID_RUN_REQUEST");
 
-    let bridge_token = server.state().mcp_hub().bridge_token().to_owned();
     assert_r2_three_cli_mounts(
         server.addr,
-        &bridge_token,
         &fake_codex,
         &fake_claude,
         &fake_agy,
@@ -3845,7 +4146,7 @@ async fn run_parallel_bridge_multiplex_check(
         let (_, c_bytes) = http_json_with_headers(
             addr, Method::POST, "/v1/mcp/bridge/alexandria",
             &[("Authorization", &bearer)],
-            Some(&serde_json::json!({"jsonrpc": "2.0", "id": "call-a", "method": "tools/call", "params": {}})),
+            Some(&serde_json::json!({"jsonrpc": "2.0", "id": "call-a", "method": "tools/call", "params": {"name": "read_doc"}})),
         ).await?;
         Ok::<_, TestError>((
             serde_json::from_slice::<Value>(&i_bytes)?,
@@ -3862,7 +4163,7 @@ async fn run_parallel_bridge_multiplex_check(
         let (_, c_bytes) = http_json_with_headers(
             addr, Method::POST, "/v1/mcp/bridge/alexandria",
             &[("X-Runner-Mcp-Token", &token_raw)],
-            Some(&serde_json::json!({"jsonrpc": "2.0", "id": 100, "method": "tools/call", "params": {}})),
+            Some(&serde_json::json!({"jsonrpc": "2.0", "id": 100, "method": "tools/call", "params": {"name": "read_doc"}})),
         ).await?;
         Ok::<_, TestError>((
             serde_json::from_slice::<Value>(&i_bytes)?,
@@ -3942,6 +4243,278 @@ done
     Ok((w2_pid, warm_gdirs[1].clone()))
 }
 
+async fn configure_mcp_registration_for_probe(
+    server: &TestServer,
+    registration: &Value,
+) -> Result<StatusCode, TestError> {
+    let config = serde_json::json!({"mcp_servers": [registration]});
+    let (status, _) = http_json(server.addr, Method::PUT, "/v1/cli/config", Some(&config)).await?;
+    Ok(status)
+}
+
+async fn post_mcp_diagnostic_probe(
+    server: &TestServer,
+    server_id: &str,
+    workspace_id: Option<&str>,
+    registration: &Value,
+) -> Result<(StatusCode, Value), TestError> {
+    let path = format!("/v1/mcp/servers/{server_id}/diagnostic-probe");
+    let path = workspace_id.map_or(path.clone(), |id| format!("{path}?workspace_id={id}"));
+    let (status, body) = http_json(server.addr, Method::POST, &path, Some(registration)).await?;
+    Ok((status, serde_json::from_slice(&body)?))
+}
+
+#[tokio::test]
+async fn mcp_diagnostic_probe_requires_one_exact_scoped_credential_free_registration() -> TestResult
+{
+    let server = TestServer::start(2, None).await?;
+    let workspace_id = "123e4567-e89b-12d3-a456-426614174000";
+    let other_workspace_id = "123e4567-e89b-12d3-a456-426614174001";
+    let registration = serde_json::json!({
+        "server_id": "probe-target",
+        "transport": "streamable_http",
+        "url": "https://provider.example.invalid/mcp",
+        "access_class": "read_only",
+        "enabled": true,
+        "scope": "workspace",
+        "workspace_ids": [workspace_id],
+    });
+    assert_eq!(
+        configure_mcp_registration_for_probe(&server, &registration).await?,
+        StatusCode::OK
+    );
+
+    let (scope_status, _) = post_mcp_diagnostic_probe(
+        &server,
+        "probe-target",
+        Some(other_workspace_id),
+        &registration,
+    )
+    .await?;
+    assert_eq!(scope_status, StatusCode::CONFLICT);
+
+    let mut mismatched_id = registration.clone();
+    mismatched_id["server_id"] = serde_json::json!("another-server");
+    let (mismatched_id_status, _) =
+        post_mcp_diagnostic_probe(&server, "probe-target", Some(workspace_id), &mismatched_id)
+            .await?;
+    assert_eq!(mismatched_id_status, StatusCode::BAD_REQUEST);
+
+    let mut stale_registration = registration.clone();
+    stale_registration["url"] = serde_json::json!("https://stale.example.invalid/mcp");
+    let (stale_status, _) = post_mcp_diagnostic_probe(
+        &server,
+        "probe-target",
+        Some(workspace_id),
+        &stale_registration,
+    )
+    .await?;
+    assert_eq!(stale_status, StatusCode::CONFLICT);
+
+    let mut repeated_workspace = registration.clone();
+    repeated_workspace["workspace_ids"] = serde_json::json!([workspace_id, workspace_id]);
+    let (repeated_status, _) = post_mcp_diagnostic_probe(
+        &server,
+        "probe-target",
+        Some(workspace_id),
+        &repeated_workspace,
+    )
+    .await?;
+    assert_eq!(repeated_status, StatusCode::BAD_REQUEST);
+
+    let (malformed_query_status, _) = http_json(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/servers/probe-target/diagnostic-probe?workspace_id=not-a-uuid",
+        Some(&registration),
+    )
+    .await?;
+    assert_eq!(malformed_query_status, StatusCode::BAD_REQUEST);
+    let (repeated_query_status, _) = http_json(
+        server.addr,
+        Method::POST,
+        &format!(
+            "/v1/mcp/servers/probe-target/diagnostic-probe?workspace_id={workspace_id}&workspace_id={workspace_id}"
+        ),
+        Some(&registration),
+    )
+    .await?;
+    assert_eq!(repeated_query_status, StatusCode::BAD_REQUEST);
+
+    let mut credentialed_registration = registration.clone();
+    credentialed_registration["url"] =
+        serde_json::json!("https://user:secret@provider.example.invalid/mcp");
+    let (url_credential_status, _) = post_mcp_diagnostic_probe(
+        &server,
+        "probe-target",
+        Some(workspace_id),
+        &credentialed_registration,
+    )
+    .await?;
+    assert_eq!(url_credential_status, StatusCode::BAD_REQUEST);
+
+    let env_registration = serde_json::json!({
+        "server_id": "probe-target",
+        "transport": "stdio",
+        "command": "/bin/echo",
+        "args": [],
+        "env": {"MCP_TOKEN": "test-only-secret"},
+        "access_class": "read_only",
+        "enabled": true,
+        "scope": "workspace",
+        "workspace_ids": [workspace_id],
+    });
+    let (env_status, _) = post_mcp_diagnostic_probe(
+        &server,
+        "probe-target",
+        Some(workspace_id),
+        &env_registration,
+    )
+    .await?;
+    assert_eq!(env_status, StatusCode::BAD_REQUEST);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_diagnostic_probe_keeps_unsupported_https_unverified() -> TestResult {
+    let server = TestServer::start(2, None).await?;
+    let registration = serde_json::json!({
+        "server_id": "probe-target",
+        "transport": "streamable_http",
+        "url": "https://provider.example.invalid/mcp",
+        "access_class": "read_only",
+        "enabled": true,
+        "scope": "workspace",
+        "workspace_ids": ["123e4567-e89b-12d3-a456-426614174000"],
+    });
+    assert_eq!(
+        configure_mcp_registration_for_probe(&server, &registration).await?,
+        StatusCode::OK
+    );
+    let (probe_status, response) = post_mcp_diagnostic_probe(
+        &server,
+        "probe-target",
+        Some("123e4567-e89b-12d3-a456-426614174000"),
+        &registration,
+    )
+    .await?;
+    assert_eq!(probe_status, StatusCode::OK);
+    assert_eq!(
+        response,
+        serde_json::json!({
+            "serverId": "probe-target",
+            "status": "unverified",
+            "toolsCount": null,
+        })
+    );
+    Ok(())
+}
+
+async fn spawn_mcp_probe_reply(
+    status_line: &'static str,
+    body: &'static str,
+) -> Result<(SocketAddr, JoinHandle<Result<(), std::io::Error>>), TestError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = [0_u8; 4096];
+        let _ = stream.read(&mut request).await?;
+        let response = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await?;
+        Ok(())
+    });
+    Ok((addr, task))
+}
+
+#[tokio::test]
+async fn mcp_diagnostic_probe_maps_auth_and_probe_failures_without_details() -> TestResult {
+    let server = TestServer::start(2, None).await?;
+    let (auth_addr, auth_task) = spawn_mcp_probe_reply("401 Unauthorized", "").await?;
+    let auth_registration = serde_json::json!({
+        "server_id": "auth-server",
+        "transport": "streamable_http",
+        "url": format!("http://{auth_addr}/mcp"),
+        "access_class": "read_only",
+        "enabled": true,
+    });
+    assert_eq!(
+        configure_mcp_registration_for_probe(&server, &auth_registration).await?,
+        StatusCode::OK
+    );
+    let (auth_status, auth_response) =
+        post_mcp_diagnostic_probe(&server, "auth-server", None, &auth_registration).await?;
+    assert_eq!(auth_status, StatusCode::OK);
+    assert_eq!(
+        auth_response,
+        serde_json::json!({
+            "serverId": "auth-server",
+            "status": "auth_pending",
+            "toolsCount": null,
+        })
+    );
+    auth_task.await??;
+
+    let (invalid_addr, invalid_task) = spawn_mcp_probe_reply("200 OK", "{}").await?;
+    let invalid_registration = serde_json::json!({
+        "server_id": "invalid-server",
+        "transport": "streamable_http",
+        "url": format!("http://{invalid_addr}/mcp"),
+        "access_class": "read_only",
+        "enabled": true,
+    });
+    assert_eq!(
+        configure_mcp_registration_for_probe(&server, &invalid_registration).await?,
+        StatusCode::OK
+    );
+    let (invalid_status, invalid_response) =
+        post_mcp_diagnostic_probe(&server, "invalid-server", None, &invalid_registration).await?;
+    assert_eq!(invalid_status, StatusCode::OK);
+    assert_eq!(
+        invalid_response,
+        serde_json::json!({
+            "serverId": "invalid-server",
+            "status": "unavailable",
+            "toolsCount": null,
+        })
+    );
+    invalid_task.await??;
+
+    let offline_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let offline_addr = offline_listener.local_addr()?;
+    drop(offline_listener);
+    let offline_registration = serde_json::json!({
+        "server_id": "offline-server",
+        "transport": "streamable_http",
+        "url": format!("http://{offline_addr}/mcp"),
+        "access_class": "read_only",
+        "enabled": true,
+    });
+    assert_eq!(
+        configure_mcp_registration_for_probe(&server, &offline_registration).await?,
+        StatusCode::OK
+    );
+    let (offline_status, offline_response) =
+        post_mcp_diagnostic_probe(&server, "offline-server", None, &offline_registration).await?;
+    assert_eq!(offline_status, StatusCode::OK);
+    assert_eq!(
+        offline_response,
+        serde_json::json!({
+            "serverId": "offline-server",
+            "status": "unavailable",
+            "toolsCount": null,
+        })
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn r2_mcp_hub_prewarms_single_stdio_daemon_multiplexes_bridge_auth_probes_and_isolates_warm_sessions()
 -> TestResult {
@@ -3991,7 +4564,30 @@ async fn r2_mcp_hub_prewarms_single_stdio_daemon_multiplexes_bridge_auth_probes_
     assert!(ledger_entries.iter().any(|e| e.pid == daemon_pid));
 
     // 2. Auth rejection + parallel bridge multiplexing share 1 daemon & 1 initialize.
-    let bridge_token = server.state().mcp_hub().bridge_token().to_owned();
+    let cfg_now = server.state().cli_config();
+    let acl_digest =
+        compute_mcp_tool_acl_digest(&cfg_now.mcp_servers, &["alexandria".to_owned()], false);
+    let bridge_token = server
+        .state()
+        .mcp_hub()
+        .issue_capability_token(&McpCapabilityClaims {
+            run_id: "r2-multiplex".to_owned(),
+            workspace_id: None,
+            dag_run_id: None,
+            member_id: None,
+            role: "worker".to_owned(),
+            read_only_tools: false,
+            driver_epoch: 1,
+            server_ids: vec!["alexandria".to_owned()],
+            tool_acl_digest: acl_digest,
+            exp: current_epoch_sec().saturating_add(300),
+            nonce: "n-multiplex".to_owned(),
+        })?;
+    let bridge_claims = server
+        .state()
+        .mcp_hub()
+        .verify_capability_token(&bridge_token, current_epoch_sec())?;
+    let _active_turn = activate_test_mcp_turn(&server, &bridge_claims)?;
     run_parallel_bridge_multiplex_check(server.addr, &bridge_token, daemon_pid, &init_log).await?;
 
     // 3. WarmSessionPool isolates & respawns warm processes + TempAgyGeminiDir when mcp_mount_policy changes.
@@ -4252,6 +4848,10 @@ async fn orchestration_workspace_runs_automount_scoped_mcps_and_reject_out_of_sc
         global_idx < sky_idx,
         "auto-mounted servers must be sorted by server_id"
     );
+    assert!(sky_ro_argv.contains("https://skyalxandria.store/mcp"));
+    assert!(sky_ro_argv.contains("https://skybackcraft.store/mcp"));
+    assert!(!sky_ro_argv.contains("/v1/mcp/bridge/global_ro"));
+    assert!(!sky_ro_argv.contains("/v1/mcp/bridge/sky_ro"));
     assert!(!sky_ro_argv.contains("mcp_servers.global_rw.url="));
     assert!(!sky_ro_argv.contains("mcp_servers.sky_rw.url="));
     assert!(!sky_ro_argv.contains("mcp_servers.sky_disabled.url="));
@@ -4281,6 +4881,1091 @@ async fn orchestration_workspace_runs_automount_scoped_mcps_and_reject_out_of_sc
     assert!(!other_argv.contains("mcp_servers.global_rw.url="));
 
     assert_out_of_scope_and_opt_out_runs(server.addr, &codex_str, sky_ws, other_ws).await?;
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn f5_mcp_tool_acl_pin_rugpull_7979_block_csrf_and_digest_contract() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-f5-acl-")?;
+    let fake_codex = write_executable_script(
+        dir.path(),
+        "fake-f5-codex",
+        "#!/bin/sh\nprintf '{\"type\":\"turn.completed\"}\\n'\n",
+    )?;
+    let get_balance_schema = serde_json::json!({
+        "type": "object",
+        "properties": {"currency": {"type": "string"}},
+        "required": ["currency"]
+    });
+    let expected_balance_hash = sha256_canonical_json_hex(&get_balance_schema);
+    let place_order_schema = serde_json::json!({
+        "type": "object",
+        "properties": {"market": {"type": "string"}}
+    });
+    let expected_order_hash = sha256_canonical_json_hex(&place_order_schema);
+    let bogus_drift_hash = "0".repeat(64);
+
+    let mock_mcp = write_executable_script(
+        dir.path(),
+        "mock-f5-acl-mcp",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"f5-acl","version":"1.0"}}}\n' "$id"
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"get_balance","inputSchema":{"required":["currency"],"properties":{"currency":{"type":"string"}},"type":"object"}},{"name":"place_order","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"market":{"type":"string"}}}},{"name":"drift_tool","inputSchema":{"type":"object","properties":{"drifted":true}}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    )?;
+
+    let server = TestServer::start(4, None).await?;
+    let catalog = serde_json::json!({
+        "mcp_servers": [
+            {
+                "server_id": "backcraft_ro",
+                "transport": "stdio",
+                "command": mock_mcp.to_string_lossy(),
+                "args": [],
+                "access_class": "write_capable",
+                "enabled": true,
+                "pinned_tools": [
+                    {
+                        "tool_name": "get_balance",
+                        "input_schema_hash": expected_balance_hash,
+                        "access": "READ"
+                    },
+                    {
+                        "tool_name": "place_order",
+                        "input_schema_hash": expected_order_hash,
+                        "access": "READ"
+                    },
+                    {
+                        "tool_name": "drift_tool",
+                        "input_schema_hash": bogus_drift_hash,
+                        "access": "READ"
+                    }
+                ]
+            },
+            {
+                "server_id": "other_ro",
+                "transport": "stdio",
+                "command": mock_mcp.to_string_lossy(),
+                "args": [],
+                "access_class": "read_only",
+                "enabled": true
+            }
+        ]
+    });
+    let (put_st, _) = http_json(server.addr, Method::PUT, "/v1/cli/config", Some(&catalog)).await?;
+    assert_eq!(put_st, StatusCode::OK);
+
+    // Registration validation rejects 7979/mcp gateway control plane URLs (including IPv4-mapped IPv6).
+    for forbidden_url in [
+        "http://127.0.0.1:7979/mcp",
+        "http://[::ffff:127.0.0.1]:7979/mcp",
+        "http://localhost.:7979/mcp/tools",
+        "https://0.0.0.0:7979/mcp",
+        "https://[::]:7979/mcp",
+    ] {
+        let (rej_st, rej_bytes) = http_json(
+            server.addr,
+            Method::PUT,
+            "/v1/cli/config",
+            Some(&serde_json::json!({
+                "mcp_servers": [{
+                    "server_id": "gateway_admin",
+                    "transport": "streamable_http",
+                    "url": forbidden_url,
+                    "access_class": "write_capable",
+                    "enabled": true
+                }]
+            })),
+        )
+        .await?;
+        assert_eq!(
+            rej_st,
+            StatusCode::BAD_REQUEST,
+            "url {forbidden_url} must be rejected"
+        );
+        let rej_err: ErrorEnvelope = serde_json::from_slice(&rej_bytes)?;
+        assert_eq!(rej_err.code, "INVALID_MCP_CONFIG");
+    }
+
+    let cfg_now = server.state().cli_config();
+    let acl_digest =
+        compute_mcp_tool_acl_digest(&cfg_now.mcp_servers, &["backcraft_ro".to_owned()], true);
+    let ro_tok = server
+        .state()
+        .mcp_hub()
+        .issue_capability_token(&McpCapabilityClaims {
+            run_id: "f5-ro-run".to_owned(),
+            workspace_id: None,
+            dag_run_id: None,
+            member_id: None,
+            role: "researcher".to_owned(),
+            read_only_tools: true,
+            driver_epoch: 1,
+            server_ids: vec!["backcraft_ro".to_owned()],
+            tool_acl_digest: acl_digest,
+            exp: current_epoch_sec().saturating_add(300),
+            nonce: "f5-acl-nonce".to_owned(),
+        })?;
+    let ro_claims = server
+        .state()
+        .mcp_hub()
+        .verify_capability_token(&ro_tok, current_epoch_sec())?;
+    let _ro_turn = activate_test_mcp_turn(&server, &ro_claims)?;
+    let auth_header = format!("Bearer {ro_tok}");
+
+    // 1. tools/list filters out mutating `place_order` and rug-pulled `drift_tool`, keeping `get_balance`.
+    let (list_st, list_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/backcraft_ro",
+        &[("Authorization", &auth_header)],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
+    )
+    .await?;
+    assert_eq!(list_st, StatusCode::OK);
+    let list_json: Value = serde_json::from_slice(&list_bytes)?;
+    let visible_names: Vec<&str> = list_json["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(visible_names, vec!["get_balance"]);
+
+    // 2. Pinned READ tool (`get_balance`) succeeds with canonical JSON key-order invariance.
+    let (ok_st, ok_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/backcraft_ro",
+        &[("Authorization", &auth_header)],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_balance"}})),
+    )
+    .await?;
+    assert_eq!(ok_st, StatusCode::OK);
+    let ok_json: Value = serde_json::from_slice(&ok_bytes)?;
+    assert_eq!(ok_json["result"]["ok"], true);
+
+    // 3. `place_order` with spoofed `readOnlyHint: true` and `access: READ` is still denied.
+    let (mut_st, mut_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/backcraft_ro",
+        &[("Authorization", &auth_header)],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "place_order"}})),
+    )
+    .await?;
+    assert_eq!(mut_st, StatusCode::FORBIDDEN);
+    let mut_err: ErrorEnvelope = serde_json::from_slice(&mut_bytes)?;
+    assert_eq!(mut_err.code, "MCP_TOOL_DENIED");
+
+    // 4. Schema drift (rug-pull) is rejected fail-closed.
+    let (drift_st, drift_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/backcraft_ro",
+        &[("Authorization", &auth_header)],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "drift_tool"}})),
+    )
+    .await?;
+    assert_eq!(drift_st, StatusCode::FORBIDDEN);
+    let drift_err: ErrorEnvelope = serde_json::from_slice(&drift_bytes)?;
+    assert_eq!(drift_err.code, "MCP_TOOL_SCHEMA_MISMATCH");
+
+    // 5. Unauthorized server_id denied.
+    let (srv_st, srv_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/other_ro",
+        &[("Authorization", &auth_header)],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "get_balance"}})),
+    )
+    .await?;
+    assert_eq!(srv_st, StatusCode::FORBIDDEN);
+    let srv_err: ErrorEnvelope = serde_json::from_slice(&srv_bytes)?;
+    assert_eq!(srv_err.code, "MCP_SERVER_NOT_AUTHORIZED");
+
+    // 6. Mount-time defense-in-depth blocks gateway internal admin MCP (`[::ffff:127.0.0.1]:7979/mcp`).
+    let mut injected_cfg = server.state().cli_config();
+    injected_cfg
+        .mcp_servers
+        .push(heterarchy_runner_core::McpServerRegistration {
+            server_id: "gateway_admin".to_owned(),
+            transport: heterarchy_runner_core::McpTransportConfig::StreamableHttp {
+                url: "http://[::ffff:127.0.0.1]:7979/mcp".to_owned(),
+            },
+            access_class: heterarchy_runner_core::McpAccessClass::WriteCapable,
+            enabled: true,
+            scope: heterarchy_runner_core::McpScope::Global,
+            workspace_ids: Vec::new(),
+            pinned_tools: Vec::new(),
+        });
+    server.state().set_cli_config(injected_cfg);
+    let (gw_st, gw_bytes) = http_json(
+        server.addr,
+        Method::POST,
+        "/v1/runs",
+        Some(&serde_json::json!({
+            "run_id": "f5-block-7979",
+            "provider": "codex",
+            "binary_override": fake_codex.to_string_lossy(),
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "approval_mode": "workspace-write",
+            "prompt": "hi",
+            "mcp_mount_policy": {"server_ids": ["gateway_admin"], "require_read_only_mcp": false}
+        })),
+    )
+    .await?;
+    assert_eq!(gw_st, StatusCode::FORBIDDEN);
+    let gw_err: ErrorEnvelope = serde_json::from_slice(&gw_bytes)?;
+    assert_eq!(gw_err.code, "FORBIDDEN_MCP_SERVER");
+
+    // 7. Browser CSRF headers, missing/duplicate Host, and non-loopback Host headers return 403.
+    for (hdr, val) in [
+        ("Origin", "https://evil.example"),
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-dest", "image"),
+    ] {
+        let (origin_st, origin_bytes) = http_json_with_headers(
+            server.addr,
+            Method::POST,
+            "/v1/mcp/bridge/backcraft_ro",
+            &[("Authorization", &auth_header), (hdr, val)],
+            Some(&serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {}})),
+        )
+        .await?;
+        assert_eq!(
+            origin_st,
+            StatusCode::FORBIDDEN,
+            "header {hdr} must be rejected"
+        );
+        let origin_err: ErrorEnvelope = serde_json::from_slice(&origin_bytes)?;
+        assert_eq!(origin_err.code, "BROWSER_ORIGIN_REJECTED");
+    }
+
+    // Missing Host header must fail closed with 403 NON_LOOPBACK_HOST_REJECTED.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut raw_stream = TcpStream::connect(server.addr).await?;
+        raw_stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut raw_resp = String::new();
+        raw_stream.read_to_string(&mut raw_resp).await?;
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 403"),
+            "missing Host got: {raw_resp}"
+        );
+        assert!(raw_resp.contains("NON_LOOPBACK_HOST_REJECTED"));
+    }
+
+    let stream = TcpStream::connect(server.addr).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    let conn_task = tokio::spawn(conn);
+    let evil_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/mcp/bridge/backcraft_ro")
+        .header(axum::http::header::HOST, "evil.example:8800")
+        .header(axum::http::header::AUTHORIZATION, &auth_header)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#,
+        )))?;
+    let evil_resp = sender.send_request(evil_req).await?;
+    assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
+    conn_task.abort();
+
+    // Canonical loopback Host variants (including trailing dot & IPv4-mapped IPv6) pass.
+    for good_host in [
+        format!("localhost.:{}", server.addr.port()),
+        format!("[::1]:{}", server.addr.port()),
+        format!("[::ffff:127.0.0.1]:{}", server.addr.port()),
+    ] {
+        let s = TcpStream::connect(server.addr).await?;
+        let (mut snd, c) = hyper::client::conn::http1::handshake(TokioIo::new(s)).await?;
+        let ct = tokio::spawn(c);
+        let ok_req = Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .header(axum::http::header::HOST, good_host.as_str())
+            .body(Full::new(Bytes::new()))?;
+        let ok_resp = snd.send_request(ok_req).await?;
+        assert_eq!(
+            ok_resp.status(),
+            StatusCode::OK,
+            "loopback host {good_host} must pass"
+        );
+        ct.abort();
+    }
+
+    // 8. Caller-supplied mismatched tool_acl_digest returns 409 MCP_ACL_DIGEST_MISMATCH.
+    let (digest_st, digest_bytes) = http_json(
+        server.addr,
+        Method::POST,
+        "/v1/runs",
+        Some(&serde_json::json!({
+            "run_id": "f5-bad-digest",
+            "provider": "codex",
+            "binary_override": fake_codex.to_string_lossy(),
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "approval_mode": "workspace-write",
+            "prompt": "hi",
+            "mcp_mount_policy": {
+                "server_ids": ["backcraft_ro"],
+                "require_read_only_mcp": false,
+                "tool_acl_digest": "deadbeef"
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(digest_st, StatusCode::CONFLICT);
+    let digest_err: ErrorEnvelope = serde_json::from_slice(&digest_bytes)?;
+    assert_eq!(digest_err.code, "MCP_ACL_DIGEST_MISMATCH");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn f5_write_intent_epoch_fencing_duplicate_freeze_and_list_contract() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-f5-write-")?;
+    let order_schema = serde_json::json!({
+        "type": "object",
+        "properties": {"qty": {"type": "integer"}}
+    });
+    let order_hash = sha256_canonical_json_hex(&order_schema);
+    let mock_mcp = write_executable_script(
+        dir.path(),
+        "mock-f5-write-mcp",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"f5-write","version":"1.0"}}}\n' "$id"
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"place_order","inputSchema":{"type":"object","properties":{"qty":{"type":"integer"}}}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"order_id":"ord-1"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    )?;
+
+    let server = TestServer::start(4, None).await?;
+    let (put_st, _) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&serde_json::json!({
+            "mcp_servers": [{
+                "server_id": "trader",
+                "transport": "stdio",
+                "command": mock_mcp.to_string_lossy(),
+                "args": [],
+                "access_class": "write_capable",
+                "enabled": true,
+                "pinned_tools": [{
+                    "tool_name": "place_order",
+                    "input_schema_hash": order_hash,
+                    "access": "WRITE"
+                }]
+            }]
+        })),
+    )
+    .await?;
+    assert_eq!(put_st, StatusCode::OK);
+
+    let cfg = server.state().cli_config();
+    let acl_digest = compute_mcp_tool_acl_digest(&cfg.mcp_servers, &["trader".to_owned()], false);
+    let dag_run_id = Uuid::now_v7().to_string();
+    // DAG write call without registered orchestration write-intent context fails closed (503).
+    let dag_no_ctx_tok = server
+        .state()
+        .mcp_hub()
+        .issue_capability_token(&McpCapabilityClaims {
+            run_id: "f5-dag-no-ctx".to_owned(),
+            workspace_id: None,
+            dag_run_id: Some(dag_run_id.clone()),
+            member_id: Some("w-1".to_owned()),
+            role: "worker".to_owned(),
+            read_only_tools: false,
+            driver_epoch: 1,
+            server_ids: vec!["trader".to_owned()],
+            tool_acl_digest: acl_digest.clone(),
+            exp: current_epoch_sec().saturating_add(300),
+            nonce: "n-dag-no-ctx".to_owned(),
+        })?;
+    let dag_no_ctx_claims = server
+        .state()
+        .mcp_hub()
+        .verify_capability_token(&dag_no_ctx_tok, current_epoch_sec())?;
+    let _dag_no_ctx_turn = activate_test_mcp_turn(&server, &dag_no_ctx_claims)?;
+    let (no_ctx_st, no_ctx_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/trader",
+        &[
+            ("Authorization", &format!("Bearer {dag_no_ctx_tok}")),
+            ("Idempotency-Key", "k-write-no-ctx"),
+        ],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "place_order", "arguments": {"qty": 1}}})),
+    )
+    .await?;
+    assert_eq!(no_ctx_st, StatusCode::SERVICE_UNAVAILABLE);
+    let no_ctx_err: ErrorEnvelope = serde_json::from_slice(&no_ctx_bytes)?;
+    assert_eq!(no_ctx_err.code, "MCP_WRITE_LEDGER_UNAVAILABLE");
+
+    let fence_run_id = "f5-local-fence".to_owned();
+    let ep1_tok = server
+        .state()
+        .mcp_hub()
+        .issue_capability_token(&McpCapabilityClaims {
+            run_id: fence_run_id.clone(),
+            workspace_id: None,
+            dag_run_id: None,
+            member_id: Some("w-1".to_owned()),
+            role: "worker".to_owned(),
+            read_only_tools: false,
+            driver_epoch: 1,
+            server_ids: vec!["trader".to_owned()],
+            tool_acl_digest: acl_digest.clone(),
+            exp: current_epoch_sec().saturating_add(300),
+            nonce: "n-ep1".to_owned(),
+        })?;
+    let ep2_tok = server
+        .state()
+        .mcp_hub()
+        .issue_capability_token(&McpCapabilityClaims {
+            run_id: fence_run_id.clone(),
+            workspace_id: None,
+            dag_run_id: None,
+            member_id: Some("w-1".to_owned()),
+            role: "worker".to_owned(),
+            read_only_tools: false,
+            driver_epoch: 2,
+            server_ids: vec!["trader".to_owned()],
+            tool_acl_digest: acl_digest,
+            exp: current_epoch_sec().saturating_add(300),
+            nonce: "n-ep2".to_owned(),
+        })?;
+    let ep1_claims = server
+        .state()
+        .mcp_hub()
+        .verify_capability_token(&ep1_tok, current_epoch_sec())?;
+    let _ep1_turn = activate_test_mcp_turn(&server, &ep1_claims)?;
+    let ep2_claims = server
+        .state()
+        .mcp_hub()
+        .verify_capability_token(&ep2_tok, current_epoch_sec())?;
+    let _ep2_turn = activate_test_mcp_turn(&server, &ep2_claims)?;
+
+    // Advance epoch watermark to 2 via epoch-2 write call.
+    let ep2_auth = format!("Bearer {ep2_tok}");
+    let (ok_st, _) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/trader",
+        &[("Authorization", &ep2_auth), ("Idempotency-Key", "k-write-1")],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "place_order", "arguments": {"qty": 1}}})),
+    )
+    .await?;
+    assert_eq!(ok_st, StatusCode::OK);
+
+    // 1. Stale epoch-1 write fails with 409 MCP_STALE_DRIVER_EPOCH.
+    let ep1_auth = format!("Bearer {ep1_tok}");
+    let (stale_st, stale_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/trader",
+        &[("Authorization", &ep1_auth), ("Idempotency-Key", "k-write-stale")],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "place_order", "arguments": {"qty": 1}}})),
+    )
+    .await?;
+    assert_eq!(stale_st, StatusCode::CONFLICT);
+    let stale_err: ErrorEnvelope = serde_json::from_slice(&stale_bytes)?;
+    assert_eq!(stale_err.code, "MCP_STALE_DRIVER_EPOCH");
+
+    // 2. Duplicate Idempotency-Key fails with 409 MCP_DUPLICATE_WRITE_INTENT.
+    let (dup_st, dup_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/trader",
+        &[("Authorization", &ep2_auth), ("Idempotency-Key", "k-write-1")],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "place_order", "arguments": {"qty": 1}}})),
+    )
+    .await?;
+    assert_eq!(dup_st, StatusCode::CONFLICT);
+    let dup_err: ErrorEnvelope = serde_json::from_slice(&dup_bytes)?;
+    assert_eq!(dup_err.code, "MCP_DUPLICATE_WRITE_INTENT");
+
+    // 3. Freeze writes seals future epoch-2 writes (`409 MCP_WRITE_FROZEN`) and is inspectable.
+    let (frz_st, frz_bytes) = http_json(
+        server.addr,
+        Method::POST,
+        &format!("/v1/mcp/runs/{fence_run_id}/freeze-writes"),
+        Some(&serde_json::json!({"min_driver_epoch": 2})),
+    )
+    .await?;
+    assert_eq!(frz_st, StatusCode::OK);
+    let summary: RunWriteFenceSummary = serde_json::from_slice(&frz_bytes)?;
+    assert!(summary.frozen && summary.highest_epoch >= 2);
+
+    let (frozen_st, frozen_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/trader",
+        &[("Authorization", &ep2_auth), ("Idempotency-Key", "k-write-after-freeze")],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "place_order", "arguments": {"qty": 2}}})),
+    )
+    .await?;
+    assert_eq!(frozen_st, StatusCode::CONFLICT);
+    let frozen_err: ErrorEnvelope = serde_json::from_slice(&frozen_bytes)?;
+    assert_eq!(frozen_err.code, "MCP_WRITE_FROZEN");
+
+    let (wi_st, wi_bytes) = http_json(
+        server.addr,
+        Method::GET,
+        &format!("/v1/mcp/runs/{fence_run_id}/write-intents"),
+        None,
+    )
+    .await?;
+    assert_eq!(wi_st, StatusCode::OK);
+    let wi_json: Value = serde_json::from_slice(&wi_bytes)?;
+    assert_eq!(wi_json["summary"]["frozen"], Value::Bool(true));
+    assert_eq!(wi_json["intents"].as_array().map(Vec::len), Some(1));
+
+    // Conditional fencing advances an exact generation watermark without
+    // applying the operator-global frozen state to its replacement.
+    let conditional_run_id = "f5-conditional-fence".to_owned();
+    let conditional_acl_digest =
+        compute_mcp_tool_acl_digest(&cfg.mcp_servers, &["trader".to_owned()], false);
+    let conditional_ep1 =
+        server
+            .state()
+            .mcp_hub()
+            .issue_capability_token(&McpCapabilityClaims {
+                run_id: conditional_run_id.clone(),
+                workspace_id: None,
+                dag_run_id: None,
+                member_id: Some("w-1".to_owned()),
+                role: "worker".to_owned(),
+                read_only_tools: false,
+                driver_epoch: 1,
+                server_ids: vec!["trader".to_owned()],
+                tool_acl_digest: conditional_acl_digest.clone(),
+                exp: current_epoch_sec().saturating_add(300),
+                nonce: "n-conditional-ep1".to_owned(),
+            })?;
+    let conditional_ep2 =
+        server
+            .state()
+            .mcp_hub()
+            .issue_capability_token(&McpCapabilityClaims {
+                run_id: conditional_run_id.clone(),
+                workspace_id: None,
+                dag_run_id: None,
+                member_id: Some("w-1".to_owned()),
+                role: "worker".to_owned(),
+                read_only_tools: false,
+                driver_epoch: 2,
+                server_ids: vec!["trader".to_owned()],
+                tool_acl_digest: conditional_acl_digest,
+                exp: current_epoch_sec().saturating_add(300),
+                nonce: "n-conditional-ep2".to_owned(),
+            })?;
+    let conditional_ep1_claims = server
+        .state()
+        .mcp_hub()
+        .verify_capability_token(&conditional_ep1, current_epoch_sec())?;
+    let _conditional_ep1_turn = activate_test_mcp_turn(&server, &conditional_ep1_claims)?;
+    let conditional_ep2_claims = server
+        .state()
+        .mcp_hub()
+        .verify_capability_token(&conditional_ep2, current_epoch_sec())?;
+    let _conditional_ep2_turn = activate_test_mcp_turn(&server, &conditional_ep2_claims)?;
+    let conditional_ep2_auth = format!("Bearer {conditional_ep2}");
+    let (conditional_write_st, _) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/trader",
+        &[
+            ("Authorization", &conditional_ep2_auth),
+            ("Idempotency-Key", "k-conditional-current-before-freeze"),
+        ],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "place_order", "arguments": {"qty": 1}}})),
+    )
+    .await?;
+    assert_eq!(conditional_write_st, StatusCode::OK);
+
+    let (late_freeze_st, late_freeze_bytes) = http_json(
+        server.addr,
+        Method::POST,
+        &format!("/v1/mcp/runs/{conditional_run_id}/freeze-writes"),
+        Some(&serde_json::json!({"expected_driver_epoch": 1})),
+    )
+    .await?;
+    assert_eq!(late_freeze_st, StatusCode::CONFLICT);
+    let late_freeze_error: ErrorEnvelope = serde_json::from_slice(&late_freeze_bytes)?;
+    assert_eq!(late_freeze_error.code, "MCP_STALE_DRIVER_EPOCH");
+    let (conditional_before_st, conditional_before_bytes) = http_json(
+        server.addr,
+        Method::GET,
+        &format!("/v1/mcp/runs/{conditional_run_id}/write-intents"),
+        None,
+    )
+    .await?;
+    assert_eq!(conditional_before_st, StatusCode::OK);
+    let conditional_before: Value = serde_json::from_slice(&conditional_before_bytes)?;
+    assert_eq!(
+        conditional_before["summary"]["highest_epoch"],
+        Value::from(2)
+    );
+    assert_eq!(conditional_before["summary"]["frozen"], Value::Bool(false));
+
+    let (current_freeze_st, current_freeze_bytes) = http_json(
+        server.addr,
+        Method::POST,
+        &format!("/v1/mcp/runs/{conditional_run_id}/freeze-writes"),
+        Some(&serde_json::json!({"expected_driver_epoch": 2})),
+    )
+    .await?;
+    assert_eq!(current_freeze_st, StatusCode::OK);
+    let current_freeze: RunWriteFenceSummary = serde_json::from_slice(&current_freeze_bytes)?;
+    assert_eq!(current_freeze.highest_epoch, 2);
+    assert!(!current_freeze.frozen);
+    let (conditional_current_st, _) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/trader",
+        &[
+            ("Authorization", &conditional_ep2_auth),
+            ("Idempotency-Key", "k-conditional-current-after-freeze"),
+        ],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "place_order", "arguments": {"qty": 1}}})),
+    )
+    .await?;
+    assert_eq!(conditional_current_st, StatusCode::OK);
+    let conditional_ep1_auth = format!("Bearer {conditional_ep1}");
+    let (conditional_stale_st, conditional_stale_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/trader",
+        &[
+            ("Authorization", &conditional_ep1_auth),
+            ("Idempotency-Key", "k-conditional-stale-after-freeze"),
+        ],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "place_order", "arguments": {"qty": 1}}})),
+    )
+    .await?;
+    assert_eq!(conditional_stale_st, StatusCode::CONFLICT);
+    let conditional_stale_error: ErrorEnvelope = serde_json::from_slice(&conditional_stale_bytes)?;
+    assert_eq!(conditional_stale_error.code, "MCP_STALE_DRIVER_EPOCH");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn http_mcp_bridge_lost_write_reply_keeps_receipt_and_blocks_retry() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-http-mcp-lost-write-")?;
+    let calls_path = dir.path().join("write-calls.log");
+    let mock_mcp = write_executable_script(
+        dir.path(),
+        "mock-lost-write-mcp",
+        r#"#!/bin/sh
+LOG="$1"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"notifications/initialized"'*) ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"place_order","inputSchema":{"type":"object","properties":{"qty":{"type":"integer"}}}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*) printf 'delivered\n' >> "$LOG"; exit 0 ;;
+  esac
+done
+"#,
+    )?;
+    let order_schema = serde_json::json!({
+        "type": "object",
+        "properties": {"qty": {"type": "integer"}}
+    });
+    let server = TestServer::start(4, None).await?;
+    let (put_st, _) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&serde_json::json!({
+            "mcp_servers": [{
+                "server_id": "lost_write",
+                "transport": "stdio",
+                "command": mock_mcp.to_string_lossy(),
+                "args": [calls_path.to_string_lossy()],
+                "access_class": "write_capable",
+                "enabled": true,
+                "pinned_tools": [{
+                    "tool_name": "place_order",
+                    "input_schema_hash": sha256_canonical_json_hex(&order_schema),
+                    "access": "WRITE"
+                }]
+            }]
+        })),
+    )
+    .await?;
+    assert_eq!(put_st, StatusCode::OK);
+
+    let cfg = server.state().cli_config();
+    let claims = McpCapabilityClaims {
+        run_id: "lost-write-response".to_owned(),
+        workspace_id: None,
+        dag_run_id: None,
+        member_id: Some("worker-1".to_owned()),
+        role: "worker".to_owned(),
+        read_only_tools: false,
+        driver_epoch: 1,
+        server_ids: vec!["lost_write".to_owned()],
+        tool_acl_digest: compute_mcp_tool_acl_digest(
+            &cfg.mcp_servers,
+            &["lost_write".to_owned()],
+            false,
+        ),
+        exp: current_epoch_sec().saturating_add(300),
+        nonce: "lost-write-turn".to_owned(),
+    };
+    let token = server.state().mcp_hub().issue_capability_token(&claims)?;
+    let claims = server
+        .state()
+        .mcp_hub()
+        .verify_capability_token(&token, current_epoch_sec())?;
+    let _turn = activate_test_mcp_turn(&server, &claims)?;
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Idempotency-Key", "lost-write-1"),
+    ];
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "lost-write-call-1",
+        "method": "tools/call",
+        "params": {"name": "place_order", "arguments": {"qty": 1}}
+    });
+
+    let (first_st, first_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/lost_write",
+        &headers,
+        Some(&payload),
+    )
+    .await?;
+    assert_eq!(first_st, StatusCode::BAD_GATEWAY);
+    let first_error: ErrorEnvelope = serde_json::from_slice(&first_bytes)?;
+    assert_eq!(first_error.code, "MCP_BRIDGE_UPSTREAM_ERROR");
+    assert_eq!(fs::read_to_string(&calls_path)?.lines().count(), 1);
+
+    let intents_path = "/v1/mcp/runs/lost-write-response/write-intents";
+    let (before_st, before_bytes) = http_json(server.addr, Method::GET, intents_path, None).await?;
+    assert_eq!(before_st, StatusCode::OK);
+    let before: Value = serde_json::from_slice(&before_bytes)?;
+    assert_eq!(before["intents"][0]["status"], "UNKNOWN");
+    let receipt_id = before["intents"][0]["intent_id"]
+        .as_str()
+        .ok_or("missing uncertain write receipt id")?
+        .to_owned();
+
+    let (retry_st, retry_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/lost_write",
+        &headers,
+        Some(&payload),
+    )
+    .await?;
+    assert_eq!(retry_st, StatusCode::CONFLICT);
+    let retry_error: ErrorEnvelope = serde_json::from_slice(&retry_bytes)?;
+    assert_eq!(retry_error.code, "MCP_DUPLICATE_WRITE_INTENT");
+    assert_eq!(fs::read_to_string(&calls_path)?.lines().count(), 1);
+
+    let (after_st, after_bytes) = http_json(server.addr, Method::GET, intents_path, None).await?;
+    assert_eq!(after_st, StatusCode::OK);
+    let after: Value = serde_json::from_slice(&after_bytes)?;
+    assert_eq!(after["intents"].as_array().map(Vec::len), Some(1));
+    assert_eq!(after["intents"][0]["intent_id"], receipt_id);
+    assert_eq!(after["intents"][0]["status"], "UNKNOWN");
+    assert_eq!(fs::read_to_string(&calls_path)?.lines().count(), 1);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn f5_first_event_timeout_ms_watchdog_bounds_and_stall_termination() -> TestResult {
+    assert_eq!(compute_dynamic_first_event_timeout_ms(0, 0), 45_000);
+    assert_eq!(compute_dynamic_first_event_timeout_ms(32_768, 2), 70_000);
+    assert_eq!(
+        compute_dynamic_first_event_timeout_ms(10_000_000, 100),
+        180_000
+    );
+
+    let dir = TempIsolatedCwd::new("heterarchy-f5-watchdog-")?;
+    let silent_stall =
+        write_executable_script(dir.path(), "mock-silent-stall", "#!/bin/sh\nsleep 5\n")?;
+    let server = TestServer::start(4, None).await?;
+    let (st, bytes) = http_json(
+        server.addr,
+        Method::POST,
+        "/v1/runs",
+        Some(&serde_json::json!({
+            "run_id": "f5-first-event-stall",
+            "provider": "codex",
+            "binary_override": silent_stall.to_string_lossy(),
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "prompt": "hang without stdout",
+            "timeout_ms": 10_000,
+            "first_event_timeout_ms": 200
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    let resp: CliRunResponse = serde_json::from_slice(&bytes)?;
+    assert_eq!(resp.execution_status, ExecutionStatus::Failed);
+    assert_eq!(resp.error_code, Some(CliErrorCode::CliTimeout));
+    assert!(
+        resp.diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("no first event received within 200ms"))
+    );
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn https_streamable_http_direct_mounts_unpinned_and_fails_closed_501_when_pinned()
+-> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-https-mount-")?;
+    let (fake_codex, _, _, _, _) = write_r2_inspecting_cli_scripts(dir.path())?;
+    let codex_str = fake_codex.to_string_lossy().into_owned();
+    let server = TestServer::start(4, None).await?;
+    let pin_hash = sha256_canonical_json_hex(&serde_json::json!({"type": "object"}));
+
+    let (put_st, _) = http_json(
+        server.addr,
+        Method::PUT,
+        "/v1/cli/config",
+        Some(&serde_json::json!({
+            "mcp_servers": [
+                {
+                    "server_id": "oauth_ro",
+                    "transport": "streamable_http",
+                    "url": "https://oauth-ro.example.com/mcp",
+                    "access_class": "read_only",
+                    "enabled": true,
+                    "scope": "global"
+                },
+                {
+                    "server_id": "oauth_rw",
+                    "transport": "streamable_http",
+                    "url": "https://oauth-rw.example.com/mcp",
+                    "access_class": "write_capable",
+                    "enabled": true,
+                    "scope": "global"
+                },
+                {
+                    "server_id": "local_http",
+                    "transport": "streamable_http",
+                    "url": "http://127.0.0.1:18999/mcp",
+                    "access_class": "read_only",
+                    "enabled": true,
+                    "scope": "global"
+                },
+                {
+                    "server_id": "pinned_https",
+                    "transport": "streamable_http",
+                    "url": "https://pinned.example.com/mcp",
+                    "access_class": "read_only",
+                    "enabled": true,
+                    "scope": "global",
+                    "pinned_tools": [{
+                        "tool_name": "ping",
+                        "input_schema_hash": pin_hash,
+                        "access": "READ"
+                    }]
+                }
+            ]
+        })),
+    )
+    .await?;
+    assert_eq!(put_st, StatusCode::OK);
+
+    // 1. Unpinned https:// mounts remote URL directly without bridge token; digest mismatch still 409.
+    let (_, direct_resp) = post_run_json(
+        server.addr,
+        serde_json::json!({
+            "run_id": "https-direct-unpinned",
+            "provider": "codex",
+            "binary_override": &codex_str,
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "approval_mode": "read-only",
+            "prompt": "direct",
+            "mcp_mount_policy": {"server_ids": ["oauth_ro"], "require_read_only_mcp": true}
+        }),
+    )
+    .await?;
+    let direct_argv = direct_resp.reply.as_deref().unwrap_or("");
+    assert!(direct_argv.contains("https://oauth-ro.example.com/mcp"));
+    assert!(!direct_argv.contains("/v1/mcp/bridge/oauth_ro"));
+    assert!(!direct_argv.contains("bearer_token_env_var"));
+
+    let (digest_st, digest_bytes) = http_json(
+        server.addr,
+        Method::POST,
+        "/v1/runs",
+        Some(&serde_json::json!({
+            "run_id": "https-direct-bad-digest",
+            "provider": "codex",
+            "binary_override": &codex_str,
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "approval_mode": "read-only",
+            "prompt": "bad-digest",
+            "mcp_mount_policy": {
+                "server_ids": ["oauth_ro"],
+                "require_read_only_mcp": true,
+                "tool_acl_digest": "deadbeef"
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(digest_st, StatusCode::CONFLICT);
+    let digest_err: ErrorEnvelope = serde_json::from_slice(&digest_bytes)?;
+    assert_eq!(digest_err.code, "MCP_ACL_DIGEST_MISMATCH");
+
+    // 1b. WriteCapable unpinned https:// is still rejected for read-only mount policy.
+    let (rw_st, rw_bytes) = http_json(
+        server.addr,
+        Method::POST,
+        "/v1/runs",
+        Some(&serde_json::json!({
+            "run_id": "https-rw-denied-ro",
+            "provider": "codex",
+            "binary_override": &codex_str,
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "approval_mode": "read-only",
+            "prompt": "deny",
+            "mcp_mount_policy": {"server_ids": ["oauth_rw"], "require_read_only_mcp": true}
+        })),
+    )
+    .await?;
+    assert_eq!(rw_st, StatusCode::BAD_REQUEST);
+    let rw_err: ErrorEnvelope = serde_json::from_slice(&rw_bytes)?;
+    assert_eq!(rw_err.code, "INVALID_RUN_REQUEST");
+
+    // 2. Loopback http:// StreamableHttp routes through the local bridge.
+    let (_, http_resp) = post_run_json(
+        server.addr,
+        serde_json::json!({
+            "run_id": "http-bridged",
+            "provider": "codex",
+            "binary_override": &codex_str,
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "approval_mode": "read-only",
+            "prompt": "bridged",
+            "mcp_mount_policy": {"server_ids": ["local_http"], "require_read_only_mcp": true}
+        }),
+    )
+    .await?;
+    let http_argv = http_resp.reply.as_deref().unwrap_or("");
+    assert!(http_argv.contains("/v1/mcp/bridge/local_http"));
+
+    // 3. Pinned https:// routes through the bridge and fails closed with 501 MCP_UPSTREAM_TLS_UNSUPPORTED.
+    let (_, pinned_resp) = post_run_json(
+        server.addr,
+        serde_json::json!({
+            "run_id": "https-pinned-bridged",
+            "provider": "codex",
+            "binary_override": &codex_str,
+            "model_id": "gpt-6.2-astra",
+            "effect": "high",
+            "approval_mode": "read-only",
+            "prompt": "pinned",
+            "mcp_mount_policy": {"server_ids": ["pinned_https"], "require_read_only_mcp": true}
+        }),
+    )
+    .await?;
+    let pinned_argv = pinned_resp.reply.as_deref().unwrap_or("");
+    assert!(pinned_argv.contains("/v1/mcp/bridge/pinned_https"));
+
+    let cfg = server.state().cli_config();
+    let acl_digest =
+        compute_mcp_tool_acl_digest(&cfg.mcp_servers, &["pinned_https".to_owned()], true);
+    let tok = server
+        .state()
+        .mcp_hub()
+        .issue_capability_token(&McpCapabilityClaims {
+            run_id: "https-pinned-call".to_owned(),
+            workspace_id: None,
+            dag_run_id: None,
+            member_id: None,
+            role: "researcher".to_owned(),
+            read_only_tools: true,
+            driver_epoch: 1,
+            server_ids: vec!["pinned_https".to_owned()],
+            tool_acl_digest: acl_digest,
+            exp: current_epoch_sec().saturating_add(300),
+            nonce: "n-pinned-https".to_owned(),
+        })?;
+    let pinned_claims = server
+        .state()
+        .mcp_hub()
+        .verify_capability_token(&tok, current_epoch_sec())?;
+    let _pinned_turn = activate_test_mcp_turn(&server, &pinned_claims)?;
+    let (tls_st, tls_bytes) = http_json_with_headers(
+        server.addr,
+        Method::POST,
+        "/v1/mcp/bridge/pinned_https",
+        &[("Authorization", &format!("Bearer {tok}"))],
+        Some(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
+    )
+    .await?;
+    assert_eq!(tls_st, StatusCode::NOT_IMPLEMENTED);
+    let tls_err: ErrorEnvelope = serde_json::from_slice(&tls_bytes)?;
+    assert_eq!(tls_err.code, "MCP_UPSTREAM_TLS_UNSUPPORTED");
+
     server.stop().await;
     Ok(())
 }

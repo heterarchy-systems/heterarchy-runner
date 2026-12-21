@@ -1,6 +1,7 @@
 //! Loopback Axum HTTP and native SSE server for `heterarchy-runner`.
 
 pub mod mcp_hub;
+pub mod mcp_security;
 mod persistence;
 pub mod routes;
 pub mod scheduler;
@@ -10,6 +11,10 @@ mod stream_hub;
 use tokio::net::TcpListener;
 
 pub use mcp_hub::{McpBridgeReply, McpHubError, McpHubRuntimeContext, RunnerMcpHub};
+pub use mcp_security::{
+    HubWriteIntent, HubWriteIntentStatus, McpCapError, McpCapabilityClaims, RunWriteContext,
+    RunWriteFenceSummary,
+};
 pub use persistence::{ActiveProcessLedgerEntry, BootSweepReport};
 pub use routes::build_router;
 pub use scheduler::{

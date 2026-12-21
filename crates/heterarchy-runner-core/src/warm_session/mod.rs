@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -37,8 +37,9 @@ use crate::process::{
     AGY_TRANSCRIPT_POLL_INTERVAL, AgyIdleWatchdog, ChildProcessMeta, ChildTimingConfig,
     DEFAULT_AGY_IDLE_AFTER_RESPONSE_MS, DEFAULT_AGY_IDLE_STALL_MS, DEFAULT_TERMINATION_GRACE_MS,
     LEADER_POLL_INITIAL_INTERVAL, LEADER_POLL_MAX_INTERVAL, MAX_LINE_BUFFER_BYTES,
-    ProcessOwnershipIdentity, READ_CHUNK_BYTES, SpawnedProcessHandle, StreamOutboundEvent,
-    TerminationReason, build_bounded_stderr_diagnostic, build_child_response, build_error_response,
+    McpTurnActivationGuard, ProcessOwnershipIdentity, READ_CHUNK_BYTES, SpawnedProcessHandle,
+    StreamOutboundEvent, TerminationReason, begin_mcp_turn_authorization,
+    build_bounded_stderr_diagnostic, build_child_response, build_error_response,
     check_leader_exited_blocking, current_system_boot_id, exit_code_from_status,
     format_agy_idle_stall_diagnostic, inject_mcp_bridge_env_if_needed,
     materialize_temp_agy_gemini_dir, materialize_temp_codex_home_dir, materialize_temp_mcp_config,
@@ -49,7 +50,9 @@ use crate::process::{
 use crate::types::{
     ApprovalMode, CliErrorCode, CliEventMetadata, CliProvider, CliRunRequest, CliRunResponse,
     CliRunStartedEvent, DEFAULT_WARM_SESSION_IDLE_TTL_MS, ExecutionStatus, Fnv1a128,
-    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, ProcessReclamationOutcome, ValidatedEnvContext,
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, ProcessReclamationOutcome,
+    ProviderSessionReplacementReason, ProviderSessionTrace, ProviderSessionTraceOutcome,
+    ValidatedEnvContext,
 };
 
 const DEFAULT_MAX_WARM_SESSIONS: usize = 16;
@@ -80,6 +83,19 @@ pub enum WarmSessionPhase {
     Draining,
 }
 
+const MAX_EPOCH_WATERMARKS: usize = 4_096;
+const MCP_TOKEN_EXPIRY_SAFETY_MARGIN_SEC: u64 = 60;
+const DEFAULT_WARM_TURN_TOKEN_BUDGET_SEC: u64 = 300;
+
+/// Extract the logical session family (`dag:{run}:member:{m}`) before any `:ep<n>`
+/// suffix so higher-epoch warm requests preempt lower-epoch slots cleanly.
+#[must_use]
+pub fn logical_session_family(session_key: &str) -> &str {
+    session_key
+        .split_once(":ep")
+        .map_or(session_key, |(family, _)| family)
+}
+
 /// Strict isolation tuple governing whether an existing warm process may be reused.
 /// Any mismatch in this tuple forces `-pgid` drain and a fresh process spawn.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -90,6 +106,9 @@ pub struct WarmSessionIsolationKey {
     pub approval_mode: ApprovalMode,
     pub workspace_path: Option<PathBuf>,
     pub mcp_profile_hash: String,
+    pub driver_epoch: Option<i64>,
+    pub role: Option<String>,
+    pub tool_acl_digest: Option<String>,
 }
 
 /// Ledger lifecycle notifications emitted when a warm child spawns or is drained.
@@ -101,6 +120,16 @@ pub enum WarmLedgerEvent {
     },
     Drained {
         ledger_key: String,
+    },
+    /// A warm process group was drained and its pinned leader was reaped.
+    WarmSessionReaped {
+        ledger_key: String,
+        ownership: ProcessOwnershipIdentity,
+    },
+    WarmSessionTurnRetained {
+        run_id: String,
+        ledger_key: String,
+        ownership: ProcessOwnershipIdentity,
     },
 }
 
@@ -175,8 +204,19 @@ pub(super) struct LiveWarmProcess {
     pub(super) temp_codex_home_dir_guard: Option<TempCodexHomeDir>,
     pub(super) agy_home_dir: Option<PathBuf>,
     pub(super) codex_thread_id: Option<String>,
+    pub(super) codex_quota_update: Option<crate::types::CodexQuotaUpdate>,
+    pub(super) pending_quota_read: Option<PendingCodexQuotaRead>,
+    pub(super) quota_notification_revision: u64,
+    pub(super) mcp_session_handle_id: Option<String>,
+    pub(super) mcp_bridge_token_expires_at_epoch_sec: Option<u64>,
     pub(super) next_rpc_id: u64,
     pub(super) provider_session_id: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PendingCodexQuotaRead {
+    pub(super) rpc_id: u64,
+    pub(super) notification_revision: u64,
 }
 
 impl LiveWarmProcess {
@@ -208,7 +248,10 @@ impl LiveWarmProcess {
         }
     }
 
-    async fn drain_and_reap(self, grace: Duration) -> (bool, Option<ExitStatus>, String) {
+    async fn drain_and_reap(
+        self,
+        grace: Duration,
+    ) -> (bool, Option<ExitStatus>, ProcessOwnershipIdentity, String) {
         let Self {
             ledger_key,
             mut handle,
@@ -225,8 +268,9 @@ impl LiveWarmProcess {
         drop(stdout_reader);
         drop(stderr_rx);
 
-        let leader_pid = handle.ownership().pid;
-        let group_id = handle.ownership().pgid;
+        let ownership = handle.ownership().clone();
+        let leader_pid = ownership.pid;
+        let group_id = ownership.pgid;
         let cleanup_result = tokio::task::spawn_blocking(move || {
             let termination = terminate_owned_group(&mut handle, grace);
             if let Err(error) = &termination {
@@ -253,7 +297,7 @@ impl LiveWarmProcess {
         .await;
 
         let (confirmed, status) = cleanup_result.unwrap_or((false, None));
-        (confirmed, status, ledger_key)
+        (confirmed, status, ownership, ledger_key)
     }
 }
 
@@ -285,7 +329,18 @@ struct WarmSessionSlot {
     session_key: String,
     isolation: WarmSessionIsolationKey,
     meta: Mutex<WarmSlotMeta>,
+    active_cancel: Mutex<Option<CancellationToken>>,
     turn_lock: Arc<tokio::sync::Mutex<Option<LiveWarmProcess>>>,
+}
+
+struct EvictedWarmSessionResume {
+    isolation: WarmSessionIsolationKey,
+    provider_session_id: String,
+}
+
+struct ReceiptPressureEviction {
+    slot: Arc<WarmSessionSlot>,
+    resume: Option<EvictedWarmSessionResume>,
 }
 
 impl WarmSessionSlot {
@@ -305,7 +360,28 @@ impl WarmSessionSlot {
                 usage_seq,
                 provider_session_id: None,
             }),
+            active_cancel: Mutex::new(None),
             turn_lock: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    fn set_active_cancel(&self, token: CancellationToken) {
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            *guard = Some(token);
+        }
+    }
+
+    fn clear_active_cancel(&self) {
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            *guard = None;
+        }
+    }
+
+    fn cancel_active(&self) {
+        if let Ok(mut guard) = self.active_cancel.lock()
+            && let Some(token) = guard.take()
+        {
+            token.cancel();
         }
     }
 
@@ -331,6 +407,30 @@ impl WarmSessionSlot {
             return false;
         }
         meta.phase = WarmSessionPhase::RunningTurn;
+        true
+    }
+
+    fn try_mark_draining_if_idle(&self) -> bool {
+        let Ok(mut meta) = self.meta.lock() else {
+            return false;
+        };
+        if meta.phase != WarmSessionPhase::Idle {
+            return false;
+        }
+        meta.phase = WarmSessionPhase::Draining;
+        true
+    }
+
+    fn try_mark_draining_if_expired(&self, now: Instant) -> bool {
+        let Ok(mut meta) = self.meta.lock() else {
+            return false;
+        };
+        if meta.phase != WarmSessionPhase::Idle
+            || now.saturating_duration_since(meta.last_used_at) < meta.idle_ttl
+        {
+            return false;
+        }
+        meta.phase = WarmSessionPhase::Draining;
         true
     }
 
@@ -368,6 +468,8 @@ struct WarmPoolInner {
     entries: HashMap<String, Arc<WarmSessionSlot>>,
     evicted_resume_ids: HashMap<String, (WarmSessionIsolationKey, String)>,
     evicted_fifo: VecDeque<String>,
+    highest_seen_epoch: HashMap<String, i64>,
+    epoch_fifo: VecDeque<String>,
     shutting_down: bool,
     next_usage_seq: u64,
 }
@@ -378,9 +480,32 @@ impl WarmPoolInner {
             entries: HashMap::new(),
             evicted_resume_ids: HashMap::new(),
             evicted_fifo: VecDeque::new(),
+            highest_seen_epoch: HashMap::new(),
+            epoch_fifo: VecDeque::new(),
             shutting_down: false,
             next_usage_seq: 0,
         }
+    }
+
+    fn record_or_check_epoch(&mut self, family: &str, req_epoch: i64) -> Result<(), i64> {
+        if let Some(&current) = self.highest_seen_epoch.get(family) {
+            if req_epoch < current {
+                return Err(current);
+            }
+            if req_epoch > current {
+                self.highest_seen_epoch.insert(family.to_owned(), req_epoch);
+            }
+            return Ok(());
+        }
+        while self.highest_seen_epoch.len() >= MAX_EPOCH_WATERMARKS {
+            let Some(oldest) = self.epoch_fifo.pop_front() else {
+                break;
+            };
+            self.highest_seen_epoch.remove(&oldest);
+        }
+        self.epoch_fifo.push_back(family.to_owned());
+        self.highest_seen_epoch.insert(family.to_owned(), req_epoch);
+        Ok(())
     }
 
     fn bump_seq(&mut self) -> u64 {
@@ -433,17 +558,12 @@ impl WarmPoolInner {
         let expired_keys: Vec<String> = self
             .entries
             .iter()
-            .filter_map(|(key, slot)| {
-                let meta = slot.meta.lock().ok()?;
-                (meta.phase == WarmSessionPhase::Idle
-                    && now.saturating_duration_since(meta.last_used_at) >= meta.idle_ttl)
-                    .then(|| key.clone())
-            })
+            .filter(|&(_, slot)| slot.try_mark_draining_if_expired(now))
+            .map(|(key, _)| key.clone())
             .collect();
         let mut drained = Vec::with_capacity(expired_keys.len());
         for key in expired_keys {
             if let Some(slot) = self.entries.remove(&key) {
-                slot.set_phase(WarmSessionPhase::Draining);
                 self.remember_evicted_resume(
                     &key,
                     slot.isolation.clone(),
@@ -456,23 +576,56 @@ impl WarmPoolInner {
     }
 
     fn evict_lru_idle(&mut self) -> Option<Arc<WarmSessionSlot>> {
-        let candidate_key = self
-            .entries
-            .iter()
-            .filter_map(|(key, slot)| {
-                let meta = slot.meta.lock().ok()?;
-                (meta.phase == WarmSessionPhase::Idle).then_some((meta.usage_seq, key.clone()))
-            })
-            .min_by_key(|(seq, _)| *seq)
-            .map(|(_, key)| key)?;
-        let slot = self.entries.remove(&candidate_key)?;
-        slot.set_phase(WarmSessionPhase::Draining);
-        self.remember_evicted_resume(
-            &candidate_key,
-            slot.isolation.clone(),
-            slot.cached_provider_session_id(),
+        loop {
+            let candidate_key = self
+                .entries
+                .iter()
+                .filter_map(|(key, slot)| {
+                    let meta = slot.meta.lock().ok()?;
+                    (meta.phase == WarmSessionPhase::Idle).then_some((meta.usage_seq, key.clone()))
+                })
+                .min_by_key(|(seq, _)| *seq)
+                .map(|(_, key)| key)?;
+            let slot = self.entries.get(&candidate_key)?.clone();
+            if !slot.try_mark_draining_if_idle() {
+                continue;
+            }
+            let removed = self.entries.remove(&candidate_key)?;
+            self.remember_evicted_resume(
+                &candidate_key,
+                removed.isolation.clone(),
+                removed.cached_provider_session_id(),
+            );
+            return Some(removed);
+        }
+    }
+
+    fn evict_lru_idle_for_receipt_pressure(&mut self) -> Option<ReceiptPressureEviction> {
+        let slot = self.evict_lru_idle()?;
+        let resume = self.remove_evicted_resume(&slot.session_key).map(
+            |(isolation, provider_session_id)| EvictedWarmSessionResume {
+                isolation,
+                provider_session_id,
+            },
         );
-        Some(slot)
+        Some(ReceiptPressureEviction { slot, resume })
+    }
+
+    fn remember_resume_after_reap(
+        &mut self,
+        session_key: &str,
+        resume: Option<EvictedWarmSessionResume>,
+    ) {
+        if self.entries.contains_key(session_key) {
+            return;
+        }
+        if let Some(resume) = resume {
+            self.remember_evicted_resume(
+                session_key,
+                resume.isolation,
+                Some(resume.provider_session_id),
+            );
+        }
     }
 }
 
@@ -501,7 +654,21 @@ enum SlotAcquisition {
     PoolBusyColdFallback {
         slots_to_drain: Vec<Arc<WarmSessionSlot>>,
     },
+    StaleEpoch {
+        requested: i64,
+        current: i64,
+    },
     ShuttingDown,
+}
+
+struct ActiveTurnCancelGuard<'a> {
+    slot: &'a WarmSessionSlot,
+}
+
+impl Drop for ActiveTurnCancelGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.clear_active_cancel();
+    }
 }
 
 struct ActiveSlotDropGuard {
@@ -594,9 +761,8 @@ impl WarmSessionPool {
         self.wakeup.notify_waiters();
     }
 
-    /// Evict and drain all idle warm sessions whose `idle_ttl` has elapsed, returning
-    /// their drained ledger keys so the caller can remove them from `active_processes.json`.
-    pub async fn drain_expired(&self, grace: Duration) -> Vec<String> {
+    /// Evict and drain all idle warm sessions whose `idle_ttl` has elapsed.
+    pub async fn drain_expired(&self, grace: Duration) -> Vec<WarmLedgerEvent> {
         let expired = {
             let Ok(mut pool) = self.inner.lock() else {
                 return Vec::new();
@@ -606,9 +772,30 @@ impl WarmSessionPool {
         drain_slots(expired, grace, None).await
     }
 
-    /// Drain and reap every warm session in the pool during graceful daemon shutdown,
-    /// returning all drained ledger keys.
-    pub async fn shutdown(&self, grace: Duration) -> Vec<String> {
+    /// Drain currently idle sessions when protected receipts need more reap evidence.
+    pub async fn drain_idle_for_receipt_pressure(&self, grace: Duration) -> Vec<WarmLedgerEvent> {
+        let ReceiptPressureEviction { slot, resume } = {
+            let Ok(mut pool) = self.inner.lock() else {
+                return Vec::new();
+            };
+            let Some(selected) = pool.evict_lru_idle_for_receipt_pressure() else {
+                return Vec::new();
+            };
+            selected
+        };
+        self.wakeup.notify_waiters();
+        let session_key = slot.session_key.clone();
+        let events = drain_slots(vec![slot], grace, None).await;
+        if !events.is_empty()
+            && let Ok(mut pool) = self.inner.lock()
+        {
+            pool.remember_resume_after_reap(&session_key, resume);
+        }
+        events
+    }
+
+    /// Drain and reap every warm session in the pool during graceful daemon shutdown.
+    pub async fn shutdown(&self, grace: Duration) -> Vec<WarmLedgerEvent> {
         let all_slots = {
             let Ok(mut pool) = self.inner.lock() else {
                 return Vec::new();
@@ -722,6 +909,18 @@ impl WarmSessionPool {
                         started_at,
                     );
                 }
+                SlotAcquisition::StaleEpoch { requested, current } => {
+                    return build_error_response(
+                        &request,
+                        spec.workspace_bound,
+                        ExecutionStatus::Failed,
+                        CliErrorCode::CliCancelled,
+                        Some(format!(
+                            "stale driver_epoch {requested} rejected (current {current})"
+                        )),
+                        started_at,
+                    );
+                }
                 SlotAcquisition::PoolBusyColdFallback { slots_to_drain } => {
                     let _ = drain_slots(
                         slots_to_drain,
@@ -823,8 +1022,14 @@ impl WarmSessionPool {
         };
 
         let existing_proc = proc_guard.take();
+        let previous_live_session_id = slot.cached_provider_session_id();
+        let resume_from_evicted_slot =
+            spec.explicit_resume_id.is_none() && remembered_resume_id.is_some();
         let resume_hint = spec.explicit_resume_id.clone().or(remembered_resume_id);
-        let (response, retained_proc) = self
+        let resume_hint_for_trace = resume_hint.clone();
+        slot.set_active_cancel(cancel_token.clone());
+        let _active_cancel_guard = ActiveTurnCancelGuard { slot: &slot };
+        let (mut response, retained_proc) = self
             .run_turn_on_slot(
                 existing_proc,
                 request,
@@ -838,6 +1043,14 @@ impl WarmSessionPool {
                 started_at,
             )
             .await;
+        response.session_trace = trace_provider_session(
+            request.provider,
+            response.warm_hit,
+            response.provider_session_id.as_deref(),
+            previous_live_session_id,
+            resume_hint_for_trace,
+            resume_from_evicted_slot,
+        );
 
         if let Some(proc) = retained_proc {
             let provider_sid = proc.provider_session_id.clone();
@@ -852,8 +1065,18 @@ impl WarmSessionPool {
                 // cleanly drain & reap off-thread so aborting the evictor can never leak `-pgid`.
                 drop_guard.disarmed = true;
                 drop(proc_guard);
-                let (_, _, key) = proc.drain_and_reap(spec.timing.termination_grace).await;
-                emit_ledger_event(ledger_tx, WarmLedgerEvent::Drained { ledger_key: key }).await;
+                let (confirmed, _, ownership, key) =
+                    proc.drain_and_reap(spec.timing.termination_grace).await;
+                if confirmed {
+                    emit_ledger_event(
+                        ledger_tx,
+                        WarmLedgerEvent::WarmSessionReaped {
+                            ledger_key: key,
+                            ownership,
+                        },
+                    )
+                    .await;
+                }
             }
         } else {
             slot.set_phase(WarmSessionPhase::Draining);
@@ -872,6 +1095,33 @@ impl WarmSessionPool {
             return SlotAcquisition::ShuttingDown;
         }
         let mut slots_to_drain = pool.collect_expired_idle(Instant::now());
+
+        if let Some(req_epoch) = spec.isolation.driver_epoch {
+            let family = logical_session_family(&spec.session_key);
+            if let Err(current) = pool.record_or_check_epoch(family, req_epoch) {
+                return SlotAcquisition::StaleEpoch {
+                    requested: req_epoch,
+                    current,
+                };
+            }
+            let lower_keys: Vec<String> = pool
+                .entries
+                .iter()
+                .filter(|&(key, slot)| {
+                    logical_session_family(key) == family
+                        && slot.isolation.driver_epoch.unwrap_or(0) < req_epoch
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for old_key in lower_keys {
+                if let Some(old_slot) = pool.entries.remove(&old_key) {
+                    old_slot.set_phase(WarmSessionPhase::Draining);
+                    old_slot.cancel_active();
+                    slots_to_drain.push(old_slot);
+                }
+                let _ = pool.remove_evicted_resume(&old_key);
+            }
+        }
 
         if let Some(existing) = pool.entries.get(&spec.session_key).cloned() {
             if existing.isolation == spec.isolation
@@ -933,7 +1183,7 @@ impl WarmSessionPool {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn run_turn_on_slot(
         &self,
         existing_proc: Option<LiveWarmProcess>,
@@ -947,7 +1197,7 @@ impl WarmSessionPool {
         ledger_tx: Option<&mpsc::Sender<WarmLedgerEvent>>,
         started_at: Instant,
     ) -> (CliRunResponse, Option<LiveWarmProcess>) {
-        let (mut proc, warm_hit) = match ensure_live_warm_process(
+        let (mut proc, warm_hit, mut mcp_turn_guard) = match ensure_live_warm_process(
             existing_proc,
             request,
             spec,
@@ -978,8 +1228,29 @@ impl WarmSessionPool {
         .await;
 
         if matches!(exec_outcome, WarmTurnExecution::WriteBrokenPipe(_)) && warm_hit {
-            let (_, _, key) = proc.drain_and_reap(spec.timing.termination_grace).await;
-            emit_ledger_event(ledger_tx, WarmLedgerEvent::Drained { ledger_key: key }).await;
+            drop(mcp_turn_guard.take());
+            drain_existing_warm_process(proc, spec.timing.termination_grace, ledger_tx).await;
+            let retry_mcp_turn_guard = match begin_mcp_turn_authorization(
+                options,
+                options.mcp_session_handle_id.as_deref().unwrap_or(""),
+            )
+            .await
+            {
+                Ok(guard) => guard,
+                Err(detail) => {
+                    return (
+                        build_error_response(
+                            request,
+                            spec.workspace_bound,
+                            ExecutionStatus::Failed,
+                            CliErrorCode::CliFailed,
+                            Some(detail.to_owned()),
+                            started_at,
+                        ),
+                        None,
+                    );
+                }
+            };
             let mut fresh = match spawn_warm_process(
                 request,
                 spec,
@@ -1005,7 +1276,8 @@ impl WarmSessionPool {
                 started_at,
             )
             .await;
-            return settle_warm_turn_outcome(
+            drop(retry_mcp_turn_guard);
+            let (response, retained_proc) = settle_warm_turn_outcome(
                 fresh,
                 retry_outcome,
                 request,
@@ -1015,9 +1287,13 @@ impl WarmSessionPool {
                 started_at,
             )
             .await;
+            emit_warm_session_turn_retained(request, &response, retained_proc.as_ref(), ledger_tx)
+                .await;
+            return (response, retained_proc);
         }
 
-        settle_warm_turn_outcome(
+        drop(mcp_turn_guard.take());
+        let (response, retained_proc) = settle_warm_turn_outcome(
             proc,
             exec_outcome,
             request,
@@ -1026,8 +1302,52 @@ impl WarmSessionPool {
             ledger_tx,
             started_at,
         )
-        .await
+        .await;
+        emit_warm_session_turn_retained(request, &response, retained_proc.as_ref(), ledger_tx)
+            .await;
+        (response, retained_proc)
     }
+}
+
+fn trace_provider_session(
+    provider: CliProvider,
+    warm_hit: bool,
+    current_session_id: Option<&str>,
+    previous_live_session_id: Option<String>,
+    resume_hint: Option<String>,
+    resume_from_evicted_slot: bool,
+) -> Option<ProviderSessionTrace> {
+    let current_session_id = current_session_id?;
+    let previous_provider_session_id = if warm_hit {
+        previous_live_session_id
+    } else {
+        resume_hint
+    };
+    let resume_attempted = !warm_hit && previous_provider_session_id.is_some();
+    let outcome = if warm_hit {
+        ProviderSessionTraceOutcome::WarmProcessReused
+    } else if let Some(previous_id) = previous_provider_session_id.as_deref() {
+        if previous_id == current_session_id {
+            ProviderSessionTraceOutcome::Resumed
+        } else {
+            ProviderSessionTraceOutcome::Replaced
+        }
+    } else {
+        ProviderSessionTraceOutcome::StartedNew
+    };
+    let replacement_reason = (outcome == ProviderSessionTraceOutcome::Replaced).then_some(
+        if provider == CliProvider::Codex && resume_from_evicted_slot {
+            ProviderSessionReplacementReason::EvictedIsolatedCodexHome
+        } else {
+            ProviderSessionReplacementReason::ProviderReturnedDifferentSession
+        },
+    );
+    Some(ProviderSessionTrace {
+        previous_provider_session_id,
+        resume_attempted,
+        outcome,
+        replacement_reason,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1041,16 +1361,82 @@ async fn ensure_live_warm_process(
     cancel_token: &CancellationToken,
     ledger_tx: Option<&mpsc::Sender<WarmLedgerEvent>>,
     started_at: Instant,
-) -> Result<(LiveWarmProcess, bool), Box<CliRunResponse>> {
-    if let Some(mut proc) = existing_proc {
-        if check_leader_exited_blocking(&mut proc.handle).await {
-            let (_, _, key) = proc.drain_and_reap(spec.timing.termination_grace).await;
-            emit_ledger_event(ledger_tx, WarmLedgerEvent::Drained { ledger_key: key }).await;
-        } else {
-            proc.drain_stale_stderr();
-            return Ok((proc, true));
-        }
+) -> Result<(LiveWarmProcess, bool, Option<McpTurnActivationGuard>), Box<CliRunResponse>> {
+    let current_token_expiry = options
+        .mcp_turn_authorization
+        .as_ref()
+        .map(|context| context.expires_at_epoch_sec);
+    if !warm_mcp_token_covers_turn(
+        current_token_expiry,
+        options.mcp_turn_authorization.is_some(),
+        warm_now_epoch_sec(),
+        request.effective_timeout_ms(),
+    ) {
+        return Err(warm_mcp_token_expiry_response(request, spec, started_at));
     }
+    if let Some(mut proc) = existing_proc {
+        let leader_exited = check_leader_exited_blocking(&mut proc.handle).await;
+        let bridge_token_needs_refresh = !warm_mcp_token_covers_turn(
+            proc.mcp_bridge_token_expires_at_epoch_sec,
+            options.mcp_turn_authorization.is_some(),
+            warm_now_epoch_sec(),
+            request.effective_timeout_ms(),
+        );
+        if leader_exited || bridge_token_needs_refresh {
+            let (confirmed, _, ownership, key) =
+                proc.drain_and_reap(spec.timing.termination_grace).await;
+            if confirmed {
+                emit_ledger_event(
+                    ledger_tx,
+                    WarmLedgerEvent::WarmSessionReaped {
+                        ledger_key: key,
+                        ownership,
+                    },
+                )
+                .await;
+            }
+            // The existing provider session is handed off to the new process,
+            // which receives only the current turn's freshly issued bridge token.
+            let mcp_turn_guard = begin_warm_turn_mcp_authorization(
+                options,
+                options.mcp_session_handle_id.as_deref().unwrap_or(""),
+                request,
+                spec,
+                started_at,
+            )
+            .await?;
+            let spawned = spawn_warm_process(
+                request,
+                spec,
+                validated_env_ctx,
+                options,
+                resume_hint,
+                cancel_token,
+                ledger_tx,
+                started_at,
+            )
+            .await?;
+            return Ok((spawned, false, mcp_turn_guard));
+        }
+        proc.drain_stale_stderr();
+        let mcp_turn_guard = begin_warm_turn_mcp_authorization(
+            options,
+            proc.mcp_session_handle_id.as_deref().unwrap_or(""),
+            request,
+            spec,
+            started_at,
+        )
+        .await?;
+        return Ok((proc, true, mcp_turn_guard));
+    }
+    let mcp_turn_guard = begin_warm_turn_mcp_authorization(
+        options,
+        options.mcp_session_handle_id.as_deref().unwrap_or(""),
+        request,
+        spec,
+        started_at,
+    )
+    .await?;
     let spawned = spawn_warm_process(
         request,
         spec,
@@ -1062,7 +1448,88 @@ async fn ensure_live_warm_process(
         started_at,
     )
     .await?;
-    Ok((spawned, false))
+    Ok((spawned, false, mcp_turn_guard))
+}
+
+async fn begin_warm_turn_mcp_authorization(
+    options: &CliRunSupervisionOptions,
+    session_handle_id: &str,
+    request: &CliRunRequest,
+    spec: &PreparedWarmSpec,
+    started_at: Instant,
+) -> Result<Option<McpTurnActivationGuard>, Box<CliRunResponse>> {
+    begin_mcp_turn_authorization(options, session_handle_id)
+        .await
+        .map_err(|detail| {
+            Box::new(build_error_response(
+                request,
+                spec.workspace_bound,
+                ExecutionStatus::Failed,
+                CliErrorCode::CliFailed,
+                Some(detail.to_owned()),
+                started_at,
+            ))
+        })
+}
+
+fn warm_mcp_token_covers_turn(
+    expires_at_epoch_sec: Option<u64>,
+    requires_bridge_auth: bool,
+    now_epoch_sec: u64,
+    timeout_ms: Option<u64>,
+) -> bool {
+    if !requires_bridge_auth {
+        return true;
+    }
+    let Some(expires_at_epoch_sec) = expires_at_epoch_sec else {
+        return false;
+    };
+    let turn_budget_sec = timeout_ms.map_or(DEFAULT_WARM_TURN_TOKEN_BUDGET_SEC, |timeout| {
+        timeout.saturating_add(999) / 1_000
+    });
+    let required_expiry = now_epoch_sec
+        .saturating_add(turn_budget_sec)
+        .saturating_add(MCP_TOKEN_EXPIRY_SAFETY_MARGIN_SEC);
+    expires_at_epoch_sec > required_expiry
+}
+
+fn warm_now_epoch_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(u64::MAX, |duration| duration.as_secs())
+}
+
+async fn drain_existing_warm_process(
+    proc: LiveWarmProcess,
+    termination_grace: Duration,
+    ledger_tx: Option<&mpsc::Sender<WarmLedgerEvent>>,
+) {
+    let (confirmed, _, ownership, key) = proc.drain_and_reap(termination_grace).await;
+    if confirmed {
+        emit_ledger_event(
+            ledger_tx,
+            WarmLedgerEvent::WarmSessionReaped {
+                ledger_key: key,
+                ownership,
+            },
+        )
+        .await;
+    }
+}
+
+fn warm_mcp_token_expiry_response(
+    request: &CliRunRequest,
+    spec: &PreparedWarmSpec,
+    started_at: Instant,
+) -> Box<CliRunResponse> {
+    Box::new(build_error_response(
+        request,
+        spec.workspace_bound,
+        ExecutionStatus::Failed,
+        CliErrorCode::CliFailed,
+        Some("MCP capability token does not cover the requested warm turn".to_owned()),
+        started_at,
+    ))
 }
 
 fn emit_started_event(
@@ -1153,7 +1620,7 @@ async fn settle_warm_turn_outcome(
                 drain_and_build_meta(proc, spec, ledger_tx, started_at).await;
             meta.stdout_truncated = stdout_truncated;
             meta.stderr_truncated = stderr_truncated;
-            let (code, diag) = poisoned_code_and_diag(reason, request.timeout_ms);
+            let (code, diag) = poisoned_code_and_diag(reason, request.effective_timeout_ms());
             let resp = build_child_response(
                 request,
                 &meta,
@@ -1179,10 +1646,19 @@ async fn drain_and_build_meta(
     ledger_tx: Option<&mpsc::Sender<WarmLedgerEvent>>,
     started_at: Instant,
 ) -> (ChildProcessMeta, Option<String>) {
-    let ownership = proc.handle.ownership().clone();
     let provider_sid = proc.provider_session_id.clone();
-    let (confirmed, status, key) = proc.drain_and_reap(spec.timing.termination_grace).await;
-    emit_ledger_event(ledger_tx, WarmLedgerEvent::Drained { ledger_key: key }).await;
+    let (confirmed, status, ownership, key) =
+        proc.drain_and_reap(spec.timing.termination_grace).await;
+    if confirmed {
+        emit_ledger_event(
+            ledger_tx,
+            WarmLedgerEvent::WarmSessionReaped {
+                ledger_key: key,
+                ownership: ownership.clone(),
+            },
+        )
+        .await;
+    }
     (
         reaped_meta(
             spec.workspace_bound,
@@ -1209,6 +1685,12 @@ fn poisoned_code_and_diag(
             format!(
                 "CLI warm session turn timed out after {}ms",
                 timeout_ms.unwrap_or(0)
+            ),
+        ),
+        TerminationReason::FirstEventTimedOut { timeout_ms } => (
+            CliErrorCode::CliTimeout,
+            format!(
+                "CLI startup stalled: no first event received within {timeout_ms}ms after prompt delivery"
             ),
         ),
         TerminationReason::AgyBackgroundIdleStall { idle_ms } => (
@@ -1266,6 +1748,7 @@ async fn execute_provider_turn(
                 &cwd,
                 &spec.validated_image_paths,
                 &spec.reasoning_effect,
+                spec.timing.first_event_timeout,
                 cancel_token,
                 live_tx,
                 warm_hit,
@@ -1329,8 +1812,12 @@ async fn run_stream_json_turn(
     let mut live_seq: u64 = 0;
 
     let mut timeout_sleep = request
-        .timeout_ms
+        .effective_timeout_ms()
         .map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+    let mut first_event_sleep = spec
+        .timing
+        .first_event_timeout
+        .map(|dur| Box::pin(tokio::time::sleep(dur)));
     let mut leader_poll_backoff = LEADER_POLL_INITIAL_INTERVAL;
     let mut leader_poll_sleep = Box::pin(tokio::time::sleep(leader_poll_backoff));
     let mut agy_watchdog = AgyIdleWatchdog::new(request.provider);
@@ -1354,6 +1841,23 @@ async fn run_stream_json_turn(
             () = cancel_token.cancelled() => {
                 return WarmTurnExecution::Poisoned {
                     reason: TerminationReason::Cancelled,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                };
+            }
+            () = async {
+                if let Some(sleep) = first_event_sleep.as_mut() {
+                    sleep.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if first_event_sleep.is_some() => {
+                let timeout_ms = spec
+                    .timing
+                    .first_event_timeout
+                    .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX));
+                return WarmTurnExecution::Poisoned {
+                    reason: TerminationReason::FirstEventTimedOut { timeout_ms },
                     stdout_truncated: false,
                     stderr_truncated: false,
                 };
@@ -1405,6 +1909,7 @@ async fn run_stream_json_turn(
             line = proc.stdout_reader.next_line(MAX_LINE_BUFFER_BYTES) => {
                 match line {
                     WarmLineRead::Line(bytes) => {
+                        first_event_sleep = None;
                         let needed = bytes.len().saturating_add(1);
                         if turn_stdout.len().saturating_add(needed) > MAX_CLI_STDOUT_BYTES {
                             return WarmTurnExecution::Poisoned {
@@ -1861,14 +2366,13 @@ async fn init_codex_warm_process(
     started_at: Instant,
 ) -> Result<LiveWarmProcess, Box<CliRunResponse>> {
     let cwd = proc.effective_cwd.clone();
-    let ownership = proc.handle.ownership().clone();
     match initialize_codex_app_server(
         &mut proc,
         &spec.canonical_model,
         &cwd,
         request.approval_mode,
         resume_hint,
-        request.timeout_ms,
+        request.effective_timeout_ms(),
         cancel_token,
     )
     .await
@@ -1879,8 +2383,18 @@ async fn init_codex_warm_process(
             Ok(proc)
         }
         Err(init_err) => {
-            let (confirmed, status, key) = proc.drain_and_reap(spec.timing.termination_grace).await;
-            emit_ledger_event(ledger_tx, WarmLedgerEvent::Drained { ledger_key: key }).await;
+            let (confirmed, status, ownership, key) =
+                proc.drain_and_reap(spec.timing.termination_grace).await;
+            if confirmed {
+                emit_ledger_event(
+                    ledger_tx,
+                    WarmLedgerEvent::WarmSessionReaped {
+                        ledger_key: key,
+                        ownership: ownership.clone(),
+                    },
+                )
+                .await;
+            }
             let meta = reaped_meta(
                 spec.workspace_bound,
                 &ownership,
@@ -2117,7 +2631,7 @@ async fn prepare_warm_spawn_resources(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn spawn_warm_process(
     request: &CliRunRequest,
     spec: &PreparedWarmSpec,
@@ -2211,6 +2725,14 @@ async fn spawn_warm_process(
         temp_codex_home_dir_guard,
         agy_home_dir,
         codex_thread_id: None,
+        codex_quota_update: None,
+        pending_quota_read: None,
+        quota_notification_revision: 0,
+        mcp_session_handle_id: options.mcp_session_handle_id.clone(),
+        mcp_bridge_token_expires_at_epoch_sec: options
+            .mcp_turn_authorization
+            .as_ref()
+            .map(|context| context.expires_at_epoch_sec),
         next_rpc_id: 1,
         provider_session_id: resume_hint.map(str::to_owned),
     };
@@ -2294,6 +2816,15 @@ async fn prepare_warm_spec(
         approval_mode: request.approval_mode,
         workspace_path: workspace_canonical.clone(),
         mcp_profile_hash,
+        driver_epoch: request.driver_epoch,
+        role: request
+            .mcp_mount_policy
+            .as_ref()
+            .and_then(|policy| policy.role.clone()),
+        tool_acl_digest: request
+            .mcp_mount_policy
+            .as_ref()
+            .and_then(|policy| policy.tool_acl_digest.clone()),
     };
     let idle_ttl = request
         .keep_alive_ttl_ms
@@ -2314,6 +2845,7 @@ async fn prepare_warm_spec(
                 .agy_idle_stall_ms
                 .unwrap_or(DEFAULT_AGY_IDLE_STALL_MS),
         ),
+        first_event_timeout: options.first_event_timeout_ms.map(Duration::from_millis),
     };
 
     Ok(PreparedWarmSpec {
@@ -2349,6 +2881,10 @@ fn compute_effective_mcp_profile_hash(
         hasher.update_field("mcp_url", &server.url);
         hasher.update_field("mcp_fp", &server.config_fingerprint);
         hasher.update_field("mcp_auth", if server.uses_bridge_auth { "1" } else { "0" });
+        for pin in &server.read_tool_pins {
+            hasher.update_field("mcp_read_tool", &pin.tool_name);
+            hasher.update_field("mcp_read_schema", &pin.input_schema_hash);
+        }
     }
     hasher.update_field("binary", &binary_path.to_string_lossy());
     hasher.update_field(
@@ -2402,24 +2938,24 @@ async fn drain_slots(
     slots: Vec<Arc<WarmSessionSlot>>,
     grace: Duration,
     ledger_tx: Option<&mpsc::Sender<WarmLedgerEvent>>,
-) -> Vec<String> {
-    let mut drained_keys = Vec::new();
+) -> Vec<WarmLedgerEvent> {
+    let mut reaped_events = Vec::new();
     for slot in slots {
         let mut guard = slot.turn_lock.lock().await;
         if let Some(proc) = guard.take() {
             drop(guard);
-            let (_, _, ledger_key) = proc.drain_and_reap(grace).await;
-            emit_ledger_event(
-                ledger_tx,
-                WarmLedgerEvent::Drained {
-                    ledger_key: ledger_key.clone(),
-                },
-            )
-            .await;
-            drained_keys.push(ledger_key);
+            let (confirmed, _, ownership, ledger_key) = proc.drain_and_reap(grace).await;
+            if confirmed {
+                let event = WarmLedgerEvent::WarmSessionReaped {
+                    ledger_key,
+                    ownership,
+                };
+                emit_ledger_event(ledger_tx, event.clone()).await;
+                reaped_events.push(event);
+            }
         }
     }
-    drained_keys
+    reaped_events
 }
 
 async fn emit_ledger_event(
@@ -2429,6 +2965,31 @@ async fn emit_ledger_event(
     if let Some(tx) = ledger_tx {
         let _ = tx.send(event).await;
     }
+}
+
+async fn emit_warm_session_turn_retained(
+    request: &CliRunRequest,
+    response: &CliRunResponse,
+    retained_proc: Option<&LiveWarmProcess>,
+    ledger_tx: Option<&mpsc::Sender<WarmLedgerEvent>>,
+) {
+    if request.target_runner_instance_id.is_none()
+        || response.process_reclamation != ProcessReclamationOutcome::WarmRetained
+    {
+        return;
+    }
+    let Some(proc) = retained_proc else {
+        return;
+    };
+    emit_ledger_event(
+        ledger_tx,
+        WarmLedgerEvent::WarmSessionTurnRetained {
+            run_id: request.run_id.clone(),
+            ledger_key: proc.ledger_key.clone(),
+            ownership: proc.handle.ownership().clone(),
+        },
+    )
+    .await;
 }
 
 async fn execute_cold_fallback_with_ledger(
@@ -2487,7 +3048,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evicted_resume_fifo_stays_bounded_and_slot_begin_turn_rejects_draining_atomically() {
+    fn warm_mcp_token_must_cover_the_turn_budget_and_expiry_margin() {
+        assert!(warm_mcp_token_covers_turn(None, false, 1_000, None));
+        assert!(!warm_mcp_token_covers_turn(None, true, 1_000, None));
+        assert!(warm_mcp_token_covers_turn(
+            Some(1_066),
+            true,
+            1_000,
+            Some(5_000)
+        ));
+        assert!(!warm_mcp_token_covers_turn(
+            Some(1_065),
+            true,
+            1_000,
+            Some(5_000)
+        ));
+        assert!(warm_mcp_token_covers_turn(Some(1_361), true, 1_000, None));
+        assert!(!warm_mcp_token_covers_turn(Some(1_360), true, 1_000, None));
+    }
+
+    #[test]
+    fn evicted_resume_fifo_stays_bounded_and_slot_begin_turn_rejects_draining_atomically()
+    -> Result<(), std::io::Error> {
         let mut inner = WarmPoolInner::new();
         let iso = WarmSessionIsolationKey {
             provider: CliProvider::Agy,
@@ -2496,6 +3078,9 @@ mod tests {
             approval_mode: ApprovalMode::ReadOnly,
             workspace_path: None,
             mcp_profile_hash: "hash-a".to_owned(),
+            driver_epoch: None,
+            role: None,
+            tool_acl_digest: None,
         };
 
         // Repeated evict + resume cycles across a few keys must never grow `evicted_fifo`.
@@ -2509,6 +3094,8 @@ mod tests {
         }
         assert!(inner.evicted_fifo.is_empty());
 
+        receipt_pressure_evicts_only_idle_and_defers_resume_until_reap(&mut inner, &iso)?;
+
         // Atomic `try_begin_turn` rejects a `Draining` slot without overwriting its phase.
         let slot = WarmSessionSlot::new("room-atomic".to_owned(), iso, Duration::from_secs(60), 1);
         assert!(slot.mark_idle_if_active(Duration::from_secs(60), 2, None));
@@ -2517,5 +3104,96 @@ mod tests {
         slot.set_phase(WarmSessionPhase::Draining);
         assert!(!slot.try_begin_turn());
         assert_eq!(slot.phase(), WarmSessionPhase::Draining);
+        Ok(())
+    }
+
+    fn receipt_pressure_evicts_only_idle_and_defers_resume_until_reap(
+        inner: &mut WarmPoolInner,
+        iso: &WarmSessionIsolationKey,
+    ) -> Result<(), std::io::Error> {
+        let idle_slot = Arc::new(WarmSessionSlot::new(
+            "room-pressure-idle".to_owned(),
+            iso.clone(),
+            Duration::from_secs(60),
+            1,
+        ));
+        assert!(idle_slot.mark_idle_if_active(
+            Duration::from_secs(60),
+            2,
+            Some("resume-pressure-idle".to_owned()),
+        ));
+        let active_slot = Arc::new(WarmSessionSlot::new(
+            "room-pressure-active".to_owned(),
+            iso.clone(),
+            Duration::from_secs(60),
+            3,
+        ));
+        assert!(active_slot.try_begin_turn());
+        inner
+            .entries
+            .insert(idle_slot.session_key.clone(), Arc::clone(&idle_slot));
+        inner
+            .entries
+            .insert(active_slot.session_key.clone(), Arc::clone(&active_slot));
+
+        let Some(ReceiptPressureEviction {
+            slot: pressure_slot,
+            resume: pending_resume,
+        }) = inner.evict_lru_idle_for_receipt_pressure()
+        else {
+            return Err(std::io::Error::other(
+                "expected the idle warm slot to be selected",
+            ));
+        };
+        assert!(Arc::ptr_eq(&pressure_slot, &idle_slot));
+        assert_eq!(idle_slot.phase(), WarmSessionPhase::Draining);
+        assert_eq!(active_slot.phase(), WarmSessionPhase::RunningTurn);
+        assert!(!inner.entries.contains_key("room-pressure-idle"));
+        assert!(inner.entries.contains_key("room-pressure-active"));
+        assert!(
+            inner
+                .take_matching_resume("room-pressure-idle", iso)
+                .is_none()
+        );
+        inner.remember_resume_after_reap("room-pressure-idle", pending_resume);
+        assert_eq!(
+            inner
+                .take_matching_resume("room-pressure-idle", iso)
+                .as_deref(),
+            Some("resume-pressure-idle")
+        );
+
+        let unconfirmed_slot = Arc::new(WarmSessionSlot::new(
+            "room-pressure-unconfirmed".to_owned(),
+            iso.clone(),
+            Duration::from_secs(60),
+            4,
+        ));
+        assert!(unconfirmed_slot.mark_idle_if_active(
+            Duration::from_secs(60),
+            5,
+            Some("resume-pressure-unconfirmed".to_owned()),
+        ));
+        inner.entries.insert(
+            unconfirmed_slot.session_key.clone(),
+            Arc::clone(&unconfirmed_slot),
+        );
+        let Some(ReceiptPressureEviction {
+            slot: unconfirmed_slot,
+            resume: pending_resume,
+        }) = inner.evict_lru_idle_for_receipt_pressure()
+        else {
+            return Err(std::io::Error::other(
+                "expected the unconfirmed slot to be selected",
+            ));
+        };
+        assert_eq!(unconfirmed_slot.phase(), WarmSessionPhase::Draining);
+        assert!(pending_resume.is_some());
+        assert!(
+            inner
+                .take_matching_resume("room-pressure-unconfirmed", iso)
+                .is_none()
+        );
+        Ok(())
     }
 }

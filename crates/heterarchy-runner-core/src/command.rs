@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -841,7 +842,62 @@ fn append_codex_mounted_mcp_args(
                 server.server_id
             )));
         }
+        if server.uses_bridge_auth
+            && !server.read_tool_pins.is_empty()
+            && is_codex_bare_key(&server.server_id)
+        {
+            let read_tool_table = server
+                .read_tool_pins
+                .iter()
+                .map(|pin| {
+                    format!(
+                        "{}={{approval_mode=\"approve\"}}",
+                        codex_toml_basic_string(&pin.tool_name)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            args.push(OsString::from("-c"));
+            args.push(OsString::from(format!(
+                "mcp_servers.{}.tools={{{read_tool_table}}}",
+                server.server_id
+            )));
+        }
     }
+}
+
+fn is_codex_bare_key(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn codex_toml_basic_string(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len().saturating_add(2));
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\u{0008}' => quoted.push_str("\\b"),
+            '\t' => quoted.push_str("\\t"),
+            '\n' => quoted.push_str("\\n"),
+            '\u{000C}' => quoted.push_str("\\f"),
+            '\r' => quoted.push_str("\\r"),
+            control if control.is_control() => {
+                let codepoint = u32::from(control);
+                if codepoint <= 0xffff {
+                    let _ = write!(&mut quoted, "\\u{codepoint:04X}");
+                } else {
+                    let _ = write!(&mut quoted, "\\U{codepoint:08X}");
+                }
+            }
+            ordinary => quoted.push(ordinary),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Build the Claude Code `--mcp-config` JSON payload for approved Streamable HTTP
@@ -1645,32 +1701,6 @@ fn format_prompt_with_attached_images(
     out.push('\n');
     out.push_str(prompt);
     out
-}
-
-/// Build the scrubbed child environment from ambient host variables.
-#[must_use]
-pub fn build_scrubbed_env(
-    context: &ValidatedEnvContext,
-    bound_workspace: Option<(&Path, &Path)>,
-    home_override: Option<&Path>,
-) -> BTreeMap<String, OsString> {
-    build_scrubbed_env_from(std::env::vars_os(), context, bound_workspace, home_override)
-}
-
-/// Build the scrubbed child environment from an explicit host environment iterator.
-#[must_use]
-pub fn build_scrubbed_env_from<I, K, V>(
-    host_env: I,
-    context: &ValidatedEnvContext,
-    bound_workspace: Option<(&Path, &Path)>,
-    home_override: Option<&Path>,
-) -> BTreeMap<String, OsString>
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<OsStr>,
-    V: Into<OsString>,
-{
-    build_scrubbed_env_from_with_excluded(host_env, context, bound_workspace, home_override, None)
 }
 
 /// Build the scrubbed child environment while enforcing an optional runtime
@@ -3081,6 +3111,16 @@ mod tests {
                 access_class: crate::types::McpAccessClass::ReadOnly,
                 uses_bridge_auth: true,
                 config_fingerprint: "fp-alex".to_owned(),
+                read_tool_pins: vec![
+                    crate::types::MountedMcpReadToolPin {
+                        tool_name: "scope-probe-ro/read_scope".to_owned(),
+                        input_schema_hash: "a".repeat(64),
+                    },
+                    crate::types::MountedMcpReadToolPin {
+                        tool_name: "scope.probe\"ro/read_scope".to_owned(),
+                        input_schema_hash: "b".repeat(64),
+                    },
+                ],
             },
             MountedMcpServer {
                 server_id: "docs_http".to_owned(),
@@ -3088,6 +3128,7 @@ mod tests {
                 access_class: crate::types::McpAccessClass::ReadOnly,
                 uses_bridge_auth: false,
                 config_fingerprint: "fp-docs".to_owned(),
+                read_tool_pins: Vec::new(),
             },
         ]
     }
@@ -3123,11 +3164,18 @@ mod tests {
             ]
         }));
         assert!(codex_args.windows(2).any(|w| {
+w == [
+"-c",
+                "mcp_servers.alexandria.tools={\"scope-probe-ro/read_scope\"={approval_mode=\"approve\"},\"scope.probe\\\"ro/read_scope\"={approval_mode=\"approve\"}}",
+]
+}));
+        assert!(codex_args.windows(2).any(|w| {
             w == [
                 "-c",
                 "mcp_servers.docs_http.url=\"https://mcp.example.com/rpc\"",
             ]
         }));
+        assert!(!codex_args.iter().any(|arg| arg.contains("docs_http.tools")));
         assert!(
             !codex_args
                 .iter()
@@ -3150,6 +3198,12 @@ mod tests {
                 "mcp_servers.alexandria.bearer_token_env_var=\"HETERARCHY_MCP_BRIDGE_TOKEN\"",
             ]
         }));
+        assert!(codex_warm.windows(2).any(|w| {
+w == [
+"-c",
+                "mcp_servers.alexandria.tools={\"scope-probe-ro/read_scope\"={approval_mode=\"approve\"},\"scope.probe\\\"ro/read_scope\"={approval_mode=\"approve\"}}",
+]
+}));
     }
 
     fn assert_r2_agy_mcp_flags(opts: &CliLaunchOptions<'_>, mounted: &[MountedMcpServer]) {

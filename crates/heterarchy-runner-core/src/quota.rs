@@ -1,52 +1,33 @@
-//! Codex (`app-server --listen stdio://`), Antigravity (`agy --print=/usage`),
-//! and Claude Code (`claude -p --safe-mode --no-session-persistence --output-format json "/usage"`)
-//! quota probing with isolated process groups and pure-Rust UTC timestamp parsing.
+//! Pure-passive CLI quota telemetry coordinator and RFC 3339 timestamp parser.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+#[cfg(test)]
+use std::collections::HashMap;
+
+#[cfg(test)]
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::unix::pipe;
-use tokio::sync::Semaphore;
 
-use crate::discovery::{
-    build_probe_env, epoch_ms, resolve_effective_cli_binary_with_excluded,
-    resolve_explicit_query_path,
-};
-use crate::path_guard::TempIsolatedCwd;
-use crate::process::{
-    current_system_boot_id, poll_leader_exited, run_isolated_probe_command,
-    spawn_group_isolated_with_stdio, terminate_owned_group,
+use crate::discovery::epoch_ms;
+#[cfg(test)]
+use crate::types::{
+    AntigravityQuotaGroup, AntigravityQuotaWindow, ClaudeQuotaBucket, ClaudeQuotaWindow,
+    CliExecutionUsageReceipt, CodexQuotaUpdate, QUOTA_NEARING_EXHAUSTION_REMAINING_FRACTION,
 };
 use crate::types::{
-    AntigravityQuotaGroup, AntigravityQuotaWindow, AntigravityQuotas, ClaudeQuotaBucket,
-    ClaudeQuotaWindow, ClaudeQuotas, CliProvider, CliQuotaState, CliQuotasResponse,
-    CodexQuotaWindow, QUOTA_NEARING_EXHAUSTION_REMAINING_FRACTION,
+    AntigravityQuotas, ClaudeQuotas, CliErrorCode, CliProvider, CliQuotaState, CliQuotasResponse,
+    CliRateLimitDetail, CliRunResponse, CodexQuotaWindow, ExecutionStatus,
     QUOTA_NEARING_EXHAUSTION_USED_PERCENT,
 };
 
-/// Default Stale-While-Revalidate TTL for cached `/v1/cli/quotas` snapshots.
+/// Default TTL retained for API compatibility with [`QuotaProber::with_cache_ttl`].
 pub const DEFAULT_QUOTA_CACHE_TTL: Duration = Duration::from_secs(45);
 
-const MAX_QUOTA_CACHE_ENTRIES: usize = 16;
-
-const QUOTA_TIMEOUT: Duration = Duration::from_millis(8_000);
-const QUOTA_CLOSE_GRACE: Duration = Duration::from_millis(250);
-const QUOTA_LINE_MAX_BYTES: usize = 65_536;
-const QUOTA_MAX_REPLY_LINES: usize = 32;
-const QUOTA_MAX_AGY_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_RESET_TIMESTAMP_SEC: i64 = 253_402_300_799;
 
-const CODEX_INITIALIZE_MSG: &[u8] =
-    b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"heterarchy\",\"version\":\"1\"}}}\n";
-const CODEX_READ_LIMITS_MSG: &[u8] =
-    b"{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n";
-
+#[cfg(test)]
 const AGY_BUCKET_SPECS: [(&str, AntigravityQuotaGroup, u32); 4] = [
     ("gemini-5h", AntigravityQuotaGroup::Gemini, 300),
     ("gemini-weekly", AntigravityQuotaGroup::Gemini, 10_080),
@@ -54,6 +35,7 @@ const AGY_BUCKET_SPECS: [(&str, AntigravityQuotaGroup, u32); 4] = [
     ("3p-weekly", AntigravityQuotaGroup::ClaudeGptOss, 10_080),
 ];
 
+#[cfg(test)]
 const CLAUDE_WINDOW_ORDER: [(ClaudeQuotaBucket, u32); 5] = [
     (ClaudeQuotaBucket::AllModels, 300),
     (ClaudeQuotaBucket::AllModels, 10_080),
@@ -62,33 +44,32 @@ const CLAUDE_WINDOW_ORDER: [(ClaudeQuotaBucket, u32); 5] = [
     (ClaudeQuotaBucket::Opus, 10_080),
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct QuotaCacheKey {
-    codex_override: Option<String>,
-    agy_override: Option<String>,
-    claude_override: Option<String>,
-    configured_codex: Option<String>,
-    configured_agy: Option<String>,
-    configured_claude: Option<String>,
-    configured_excluded_root: Option<PathBuf>,
-}
-
 #[derive(Debug, Clone)]
-struct CachedQuotaEntry {
-    response: CliQuotasResponse,
-    cached_at: Instant,
-    revalidating: bool,
+struct PassiveProviderSnapshot {
+    observed_at_ms: u64,
+    state: CliQuotaState,
+    rate_limit: Option<CliRateLimitDetail>,
+    error_code: Option<CliErrorCode>,
+    codex_primary: Option<CodexQuotaWindow>,
+    codex_secondary: Option<CodexQuotaWindow>,
+    codex_account_observed_at_ms: Option<u64>,
 }
 
-/// Bounded quota probe coordinator ensuring at most one concurrent probe per CLI
-/// with Stale-While-Revalidate (SWR) TTL caching.
+#[derive(Debug, Default)]
+struct PassiveQuotaTelemetry {
+    codex: Option<PassiveProviderSnapshot>,
+    agy: Option<PassiveProviderSnapshot>,
+    claude: Option<PassiveProviderSnapshot>,
+    codex_invalidated_at_ms: Option<u64>,
+    codex_config_epoch: u64,
+}
+
+/// Zero-subprocess passive CLI quota telemetry coordinator populated solely
+/// from completed or rate-limited CLI run responses.
 #[derive(Debug, Clone)]
 pub struct QuotaProber {
-    codex: Arc<Semaphore>,
-    agy: Arc<Semaphore>,
-    claude: Arc<Semaphore>,
-    cache: Arc<Mutex<HashMap<QuotaCacheKey, CachedQuotaEntry>>>,
-    cache_ttl: Duration,
+    passive: Arc<Mutex<PassiveQuotaTelemetry>>,
+    _cache_ttl: Duration,
 }
 
 impl Default for QuotaProber {
@@ -98,557 +79,168 @@ impl Default for QuotaProber {
 }
 
 impl QuotaProber {
-    /// Create a fresh quota prober with 1 slot per provider and the default 45s SWR TTL.
+    /// Create a fresh passive quota coordinator.
     #[must_use]
     pub fn new() -> Self {
         Self::with_cache_ttl(DEFAULT_QUOTA_CACHE_TTL)
     }
 
-    /// Create a fresh quota prober with an explicit SWR cache TTL.
-    /// Passing [`Duration::ZERO`] disables caching.
+    /// Create a fresh passive quota coordinator accepting a TTL for API compatibility.
     #[must_use]
     pub fn with_cache_ttl(cache_ttl: Duration) -> Self {
         Self {
-            codex: Arc::new(Semaphore::new(1)),
-            agy: Arc::new(Semaphore::new(1)),
-            claude: Arc::new(Semaphore::new(1)),
-            cache: Arc::new(Mutex::new(HashMap::new())),
-            cache_ttl,
+            passive: Arc::new(Mutex::new(PassiveQuotaTelemetry::default())),
+            _cache_ttl: cache_ttl,
         }
     }
 
-    /// Clear all cached quota snapshots (for example after `PUT /v1/cli/config`).
-    pub fn invalidate_cache(&self) {
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.clear();
+    /// Record passive rate-limit / quota telemetry observed directly from a finished CLI run.
+    pub fn observe_run_response(&self, response: &CliRunResponse) {
+        self.observe_run_response_with_epoch(response, None);
+    }
+
+    /// Capture the Codex configuration identity associated with a run before launch.
+    #[must_use]
+    pub fn begin_run_epoch(&self) -> u64 {
+        self.passive
+            .lock()
+            .map_or(u64::MAX, |guard| guard.codex_config_epoch)
+    }
+
+    /// Record run telemetry only if it belongs to the current Codex configuration.
+    pub fn observe_run_response_for_epoch(&self, response: &CliRunResponse, run_epoch: u64) {
+        self.observe_run_response_with_epoch(response, Some(run_epoch));
+    }
+
+    fn observe_run_response_with_epoch(&self, response: &CliRunResponse, run_epoch: Option<u64>) {
+        let limited = matches!(
+            response.error_code,
+            Some(CliErrorCode::CliQuotaExhausted | CliErrorCode::CliRateLimited)
+        ) || (response.execution_status != ExecutionStatus::Completed
+            && response.rate_limit.is_some());
+        if response.execution_status != ExecutionStatus::Completed
+            && response.pid.is_none()
+            && !limited
+        {
+            return;
         }
-    }
-
-    /// Probe Codex, Antigravity, and Claude Code quotas concurrently.
-    ///
-    /// When `codex_override`, `agy_override`, or `claude_override` is `Some(...)`,
-    /// only that explicit path is checked (never falling back to host discovery).
-    /// When `None`, the configured path or auto-discovered effective binary is probed.
-    pub async fn probe_quotas(
-        &self,
-        codex_override: Option<&str>,
-        agy_override: Option<&str>,
-        claude_override: Option<&str>,
-        configured_codex: Option<String>,
-        configured_agy: Option<String>,
-        configured_claude: Option<String>,
-    ) -> CliQuotasResponse {
-        self.probe_quotas_cached(
-            codex_override,
-            agy_override,
-            claude_override,
-            configured_codex,
-            configured_agy,
-            configured_claude,
-            None,
-            false,
-        )
-        .await
-    }
-
-    /// Probe Codex, Antigravity, and Claude Code quotas concurrently while
-    /// enforcing an optional runtime `configured_excluded_root`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn probe_quotas_with_excluded(
-        &self,
-        codex_override: Option<&str>,
-        agy_override: Option<&str>,
-        claude_override: Option<&str>,
-        configured_codex: Option<String>,
-        configured_agy: Option<String>,
-        configured_claude: Option<String>,
-        configured_excluded_root: Option<PathBuf>,
-    ) -> CliQuotasResponse {
-        self.probe_quotas_cached(
-            codex_override,
-            agy_override,
-            claude_override,
-            configured_codex,
-            configured_agy,
-            configured_claude,
-            configured_excluded_root,
-            false,
-        )
-        .await
-    }
-
-    /// Probe Codex, Antigravity, and Claude Code quotas using Stale-While-Revalidate
-    /// TTL caching unless `force_refresh` is `true`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn probe_quotas_cached(
-        &self,
-        codex_override: Option<&str>,
-        agy_override: Option<&str>,
-        claude_override: Option<&str>,
-        configured_codex: Option<String>,
-        configured_agy: Option<String>,
-        configured_claude: Option<String>,
-        configured_excluded_root: Option<PathBuf>,
-        force_refresh: bool,
-    ) -> CliQuotasResponse {
-        let key = QuotaCacheKey {
-            codex_override: codex_override.map(str::to_owned),
-            agy_override: agy_override.map(str::to_owned),
-            claude_override: claude_override.map(str::to_owned),
-            configured_codex,
-            configured_agy,
-            configured_claude,
-            configured_excluded_root,
-        };
-
-        if !self.cache_ttl.is_zero() && !force_refresh {
-            let cached_decision = self.cache.lock().ok().and_then(|mut guard| {
-                let entry = guard.get_mut(&key)?;
-                let response = entry.response.clone();
-                if entry.cached_at.elapsed() < self.cache_ttl {
-                    Some((response, false))
-                } else {
-                    let trigger_revalidate = !entry.revalidating;
-                    if trigger_revalidate {
-                        entry.revalidating = true;
-                    }
-                    Some((response, trigger_revalidate))
-                }
-            });
-
-            if let Some((response, trigger_revalidate)) = cached_decision {
-                if trigger_revalidate {
-                    let prober = self.clone();
-                    let key_for_bg = key.clone();
-                    tokio::spawn(async move {
-                        let fresh = prober.probe_live(&key_for_bg).await;
-                        prober.store_cache_entry(key_for_bg, fresh);
-                    });
-                }
-                return response;
-            }
-        }
-
-        let fresh = self.probe_live(&key).await;
-        if !self.cache_ttl.is_zero() {
-            self.store_cache_entry(key, fresh.clone());
-        }
-        fresh
-    }
-
-    fn store_cache_entry(&self, key: QuotaCacheKey, response: CliQuotasResponse) {
-        let Ok(mut guard) = self.cache.lock() else {
+        let Ok(mut guard) = self.passive.lock() else {
             return;
         };
-        if !guard.contains_key(&key)
-            && guard.len() >= MAX_QUOTA_CACHE_ENTRIES
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, entry)| entry.cached_at)
-                .map(|(k, _)| k.clone())
+        if response.provider == CliProvider::Codex
+            && run_epoch.is_some_and(|epoch| epoch != guard.codex_config_epoch)
         {
-            guard.remove(&oldest_key);
+            return;
         }
-        guard.insert(
-            key,
-            CachedQuotaEntry {
-                response,
-                cached_at: Instant::now(),
-                revalidating: false,
-            },
-        );
-    }
-
-    async fn probe_live(&self, key: &QuotaCacheKey) -> CliQuotasResponse {
-        let codex_override_owned = key.codex_override.clone();
-        let agy_override_owned = key.agy_override.clone();
-        let claude_override_owned = key.claude_override.clone();
-        let configured_codex = key.configured_codex.clone();
-        let configured_agy = key.configured_agy.clone();
-        let configured_claude = key.configured_claude.clone();
-        let excluded_for_target = key.configured_excluded_root.clone();
-        let (codex_target, agy_target, claude_target) = tokio::task::spawn_blocking(move || {
-            let excluded_ref = excluded_for_target.as_deref();
-            let codex = resolve_quota_target(
-                CliProvider::Codex,
-                codex_override_owned,
-                configured_codex.as_deref(),
-                excluded_ref,
-            );
-            let agy = resolve_quota_target(
-                CliProvider::Agy,
-                agy_override_owned,
-                configured_agy.as_deref(),
-                excluded_ref,
-            );
-            let claude = resolve_quota_target(
-                CliProvider::Claude,
-                claude_override_owned,
-                configured_claude.as_deref(),
-                excluded_ref,
-            );
-            (codex, agy, claude)
-        })
-        .await
-        .unwrap_or((
-            QuotaTarget::Unavailable,
-            QuotaTarget::Unavailable,
-            QuotaTarget::Unavailable,
-        ));
-
-        let excluded_ref = key.configured_excluded_root.as_deref();
-        let ((codex_state, primary, secondary), antigravity, claude) = tokio::join!(
-            self.read_codex_quota(codex_target, excluded_ref),
-            self.read_agy_quota(agy_target, excluded_ref),
-            self.read_claude_quota(claude_target, excluded_ref),
-        );
-
-        CliQuotasResponse {
-            codex_state,
-            primary,
-            secondary,
-            antigravity,
-            claude,
+        let codex_invalidated_at_ms = guard.codex_invalidated_at_ms.unwrap_or(0);
+        let slot = match response.provider {
+            CliProvider::Codex => &mut guard.codex,
+            CliProvider::Agy => &mut guard.agy,
+            CliProvider::Claude => &mut guard.claude,
+        };
+        let previous = slot.as_ref();
+        let now_sec = i64::try_from(epoch_ms() / 1_000).unwrap_or(i64::MAX);
+        let mut codex_primary = previous
+            .and_then(|snapshot| current_codex_window(snapshot.codex_primary.as_ref(), now_sec));
+        let mut codex_secondary = previous
+            .and_then(|snapshot| current_codex_window(snapshot.codex_secondary.as_ref(), now_sec));
+        let mut codex_account_observed_at_ms =
+            previous.and_then(|snapshot| snapshot.codex_account_observed_at_ms);
+        if response.provider == CliProvider::Codex
+            && let Some(update) = response
+                .usage_receipt
+                .as_ref()
+                .and_then(|receipt| receipt.codex_quota_update.as_ref())
+        {
+            let prior_observation_ms = codex_account_observed_at_ms.unwrap_or(0);
+            let update_is_fresh = update.observed_at_ms > codex_invalidated_at_ms;
+            let update_is_not_older = update.observed_at_ms >= prior_observation_ms;
+            if update_is_fresh && update_is_not_older {
+                if update.clear_previous {
+                    codex_primary = None;
+                    codex_secondary = None;
+                }
+                if update.primary.is_some() {
+                    codex_primary.clone_from(&update.primary);
+                }
+                if update.secondary.is_some() {
+                    codex_secondary.clone_from(&update.secondary);
+                }
+                if update.clear_previous || update.primary.is_some() || update.secondary.is_some() {
+                    codex_account_observed_at_ms = Some(update.observed_at_ms);
+                }
+            }
+        }
+        *slot = Some(PassiveProviderSnapshot {
             observed_at_ms: epoch_ms(),
-        }
+            state: if limited {
+                CliQuotaState::Limited
+            } else if response.execution_status == ExecutionStatus::Completed {
+                CliQuotaState::Unreported
+            } else {
+                CliQuotaState::Error
+            },
+            rate_limit: response.rate_limit.clone(),
+            error_code: response.error_code,
+            codex_primary,
+            codex_secondary,
+            codex_account_observed_at_ms,
+        });
     }
 
-    async fn read_codex_quota(
+    /// Read the latest passive quota snapshot without spawning any CLI subprocesses.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn read_quotas_passive(
         &self,
-        target: QuotaTarget,
-        configured_excluded_root: Option<&Path>,
+        _codex_override: Option<&str>,
+        _agy_override: Option<&str>,
+        _claude_override: Option<&str>,
+        _configured_codex: Option<String>,
+        _configured_agy: Option<String>,
+        _configured_claude: Option<String>,
+        _configured_excluded_root: Option<PathBuf>,
+        _force_refresh: bool,
+    ) -> CliQuotasResponse {
+        build_passive_only_quotas(&self.snapshot_passive())
+    }
+
+    fn snapshot_passive(
+        &self,
     ) -> (
-        CliQuotaState,
-        Option<CodexQuotaWindow>,
-        Option<CodexQuotaWindow>,
+        Option<PassiveProviderSnapshot>,
+        Option<PassiveProviderSnapshot>,
+        Option<PassiveProviderSnapshot>,
     ) {
-        let bin = match target {
-            QuotaTarget::NotConfigured => return (CliQuotaState::NotConfigured, None, None),
-            QuotaTarget::Unavailable => return (CliQuotaState::Unavailable, None, None),
-            QuotaTarget::Executable(path) => path,
-        };
-        let Ok(Ok(_permit)) =
-            tokio::time::timeout(QUOTA_TIMEOUT, self.codex.clone().acquire_owned()).await
-        else {
-            return (CliQuotaState::Unavailable, None, None);
-        };
-        let Ok(Ok(result)) = tokio::time::timeout(
-            QUOTA_TIMEOUT,
-            query_codex_stdio(bin, configured_excluded_root),
-        )
-        .await
-        else {
-            return (CliQuotaState::Unavailable, None, None);
-        };
-        let Some(limits) = result.get("rateLimits").and_then(Value::as_object) else {
-            return (CliQuotaState::Unavailable, None, None);
-        };
-        let primary = limits.get("primary").and_then(parse_codex_window);
-        let secondary = limits.get("secondary").and_then(parse_codex_window);
-        let state = if primary.is_some() || secondary.is_some() {
-            CliQuotaState::Available
-        } else {
-            CliQuotaState::Unavailable
-        };
-        (state, primary, secondary)
+        self.passive.lock().map_or((None, None, None), |guard| {
+            (guard.codex.clone(), guard.agy.clone(), guard.claude.clone())
+        })
     }
 
-    async fn read_agy_quota(
-        &self,
-        target: QuotaTarget,
-        configured_excluded_root: Option<&Path>,
-    ) -> AntigravityQuotas {
-        let bin = match target {
-            QuotaTarget::NotConfigured => {
-                return AntigravityQuotas {
-                    state: CliQuotaState::NotConfigured,
-                    windows: Vec::new(),
-                };
-            }
-            QuotaTarget::Unavailable => {
-                return AntigravityQuotas {
-                    state: CliQuotaState::Unavailable,
-                    windows: Vec::new(),
-                };
-            }
-            QuotaTarget::Executable(path) => path,
-        };
-        let Ok(Ok(_permit)) =
-            tokio::time::timeout(QUOTA_TIMEOUT, self.agy.clone().acquire_owned()).await
-        else {
-            return AntigravityQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
-        };
-        let Ok(cwd_guard) = TempIsolatedCwd::new("heterarchy-agy-quota-") else {
-            return AntigravityQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
-        };
-
-        let args = vec![
-            OsString::from("--print=/usage"),
-            OsString::from("--output-format=json"),
-            OsString::from("--print-timeout=8s"),
-        ];
-        let env = build_probe_env(configured_excluded_root);
-        let probe_res = run_isolated_probe_command(
-            bin,
-            args,
-            cwd_guard.path().to_path_buf(),
-            env,
-            QUOTA_TIMEOUT,
-            QUOTA_MAX_AGY_OUTPUT_BYTES,
-        )
-        .await;
-        drop(cwd_guard);
-
-        let Ok((exit_code, stdout, _stderr)) = probe_res else {
-            return AntigravityQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
-        };
-        if exit_code != 0 {
-            return AntigravityQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
+    /// Clear Codex account windows after CLI configuration changes may alter identity.
+    pub fn invalidate_cache(&self) {
+        if let Ok(mut guard) = self.passive.lock() {
+            guard.codex = None;
+            guard.codex_config_epoch = guard.codex_config_epoch.wrapping_add(1);
+            guard.codex_invalidated_at_ms = Some(epoch_ms());
         }
-        let Ok(decoded) = serde_json::from_slice::<Value>(&stdout) else {
-            return AntigravityQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
-        };
-        let windows = parse_agy_windows(&decoded);
-        let state = if windows.is_empty() {
-            CliQuotaState::Unavailable
-        } else {
-            CliQuotaState::Available
-        };
-        AntigravityQuotas { state, windows }
-    }
-
-    async fn read_claude_quota(
-        &self,
-        target: QuotaTarget,
-        configured_excluded_root: Option<&Path>,
-    ) -> ClaudeQuotas {
-        let bin = match target {
-            QuotaTarget::NotConfigured => {
-                return ClaudeQuotas {
-                    state: CliQuotaState::NotConfigured,
-                    windows: Vec::new(),
-                };
-            }
-            QuotaTarget::Unavailable => {
-                return ClaudeQuotas {
-                    state: CliQuotaState::Unavailable,
-                    windows: Vec::new(),
-                };
-            }
-            QuotaTarget::Executable(path) => path,
-        };
-        let Ok(Ok(_permit)) =
-            tokio::time::timeout(QUOTA_TIMEOUT, self.claude.clone().acquire_owned()).await
-        else {
-            return ClaudeQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
-        };
-        let Ok(cwd_guard) = TempIsolatedCwd::new("heterarchy-claude-quota-") else {
-            return ClaudeQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
-        };
-
-        let args = vec![
-            OsString::from("-p"),
-            OsString::from("--safe-mode"),
-            OsString::from("--no-session-persistence"),
-            OsString::from("--output-format"),
-            OsString::from("json"),
-            OsString::from("/usage"),
-        ];
-        let mut env = build_probe_env(configured_excluded_root);
-        env.insert("TZ".to_owned(), OsString::from("UTC"));
-        let probe_res = run_isolated_probe_command(
-            bin,
-            args,
-            cwd_guard.path().to_path_buf(),
-            env,
-            QUOTA_TIMEOUT,
-            QUOTA_MAX_AGY_OUTPUT_BYTES,
-        )
-        .await;
-        drop(cwd_guard);
-
-        let Ok((exit_code, stdout, _stderr)) = probe_res else {
-            return ClaudeQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
-        };
-        if exit_code != 0 {
-            return ClaudeQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
-        }
-        let Ok(decoded) = serde_json::from_slice::<Value>(&stdout) else {
-            return ClaudeQuotas {
-                state: CliQuotaState::Unavailable,
-                windows: Vec::new(),
-            };
-        };
-        let windows = parse_claude_usage_response(&decoded, current_utc_epoch_sec());
-        let state = if windows.is_empty() {
-            CliQuotaState::Unavailable
-        } else {
-            CliQuotaState::Available
-        };
-        ClaudeQuotas { state, windows }
     }
 }
 
-enum QuotaTarget {
-    NotConfigured,
-    Unavailable,
-    Executable(PathBuf),
-}
-
-fn resolve_quota_target(
-    provider: CliProvider,
-    explicit_override: Option<String>,
-    configured: Option<&str>,
-    configured_excluded_root: Option<&Path>,
-) -> QuotaTarget {
-    if let Some(raw) = explicit_override {
-        return match resolve_explicit_query_path(&raw, configured_excluded_root) {
-            Ok(Some(path)) => QuotaTarget::Executable(path),
-            Ok(None) => QuotaTarget::NotConfigured,
-            Err(_) => QuotaTarget::Unavailable,
-        };
-    }
-    match resolve_effective_cli_binary_with_excluded(provider, configured, configured_excluded_root)
-    {
-        Some(path) => QuotaTarget::Executable(path),
-        None => QuotaTarget::NotConfigured,
-    }
-}
-
-async fn query_codex_stdio(
-    executable: PathBuf,
-    configured_excluded_root: Option<&Path>,
-) -> Result<Value, ()> {
-    let (mut stdin_tx, stdin_rx) = pipe::pipe().map_err(|_| ())?;
-    let (stdout_tx, stdout_rx) = pipe::pipe().map_err(|_| ())?;
-    let stdin_fd = stdin_rx.into_blocking_fd().map_err(|_| ())?;
-    let stdout_fd = stdout_tx.into_blocking_fd().map_err(|_| ())?;
-    let boot_id = current_system_boot_id().map_err(|_| ())?;
-    let env = build_probe_env(configured_excluded_root);
-
-    let mut handle = tokio::task::spawn_blocking(move || {
-        let args = vec![
-            OsString::from("app-server"),
-            OsString::from("--listen"),
-            OsString::from("stdio://"),
-        ];
-        spawn_group_isolated_with_stdio(
-            &executable,
-            &args,
-            PathBuf::from("/tmp").as_path(),
-            &env,
-            Stdio::from(stdin_fd),
-            Stdio::from(stdout_fd),
-            Stdio::null(),
-            boot_id,
-        )
-    })
-    .await
-    .map_err(|_| ())?
-    .map_err(|_| ())?;
-
-    let mut reader = BufReader::new(stdout_rx);
-    let rpc_result = async {
-        stdin_tx.write_all(CODEX_INITIALIZE_MSG).await.ok()?;
-        stdin_tx.flush().await.ok()?;
-        let _ = read_jsonrpc_result(&mut reader, 1).await?;
-
-        stdin_tx.write_all(CODEX_READ_LIMITS_MSG).await.ok()?;
-        stdin_tx.flush().await.ok()?;
-        read_jsonrpc_result(&mut reader, 2).await
-    }
-    .await;
-
-    drop(stdin_tx);
-
-    // Wait briefly for clean exit, then terminate entire -pgid and reap.
-    let _ = tokio::task::spawn_blocking(move || {
-        let deadline = std::time::Instant::now() + QUOTA_CLOSE_GRACE;
-        while std::time::Instant::now() < deadline {
-            if poll_leader_exited(&mut handle).unwrap_or(true) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = terminate_owned_group(&mut handle, QUOTA_CLOSE_GRACE);
-        let _ = handle.reap();
-    })
-    .await;
-
-    rpc_result.ok_or(())
-}
-
-async fn read_jsonrpc_result<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    request_id: i64,
-) -> Option<Value> {
-    let mut line_buf = Vec::new();
-    for _ in 0..QUOTA_MAX_REPLY_LINES {
-        line_buf.clear();
-        let bytes_read = {
-            let mut limited = reader.take(u64::try_from(QUOTA_LINE_MAX_BYTES + 1).ok()?);
-            limited.read_until(b'\n', &mut line_buf).await.ok()?
-        };
-        if bytes_read == 0 || line_buf.len() > QUOTA_LINE_MAX_BYTES {
-            return None;
-        }
-        let Ok(Value::Object(msg)) = serde_json::from_slice::<Value>(&line_buf) else {
-            continue;
-        };
-        if msg.get("id").and_then(Value::as_i64) != Some(request_id) {
-            continue;
-        }
-        if let Some(result @ Value::Object(_)) = msg.get("result") {
-            return Some(result.clone());
-        }
+pub(crate) fn codex_quota_window_from_protocol(
+    used_percent: i32,
+    window_duration_mins: Option<i64>,
+    resets_at: Option<i64>,
+) -> Option<CodexQuotaWindow> {
+    if !(0..=100).contains(&used_percent) {
         return None;
     }
-    None
-}
-
-fn parse_codex_window(val: &Value) -> Option<CodexQuotaWindow> {
-    let obj = val.as_object()?;
-    let used_i64 = obj.get("usedPercent")?.as_i64()?;
-    if !(0..=100).contains(&used_i64) {
-        return None;
-    }
-    let used_percent = u8::try_from(used_i64).ok()?;
-    let duration_minutes = obj
-        .get("windowDurationMins")
-        .and_then(Value::as_i64)
-        .filter(|&mins| mins > 0 && mins <= 525_600)
+    let used_percent = u8::try_from(used_percent).ok()?;
+    let duration_minutes = window_duration_mins
+        .filter(|mins| (1..=525_600).contains(mins))
         .and_then(|mins| u32::try_from(mins).ok());
-    let resets_at_sec = obj
-        .get("resetsAt")
-        .and_then(Value::as_i64)
-        .filter(|&ts| (1..=MAX_RESET_TIMESTAMP_SEC).contains(&ts));
+    let resets_at_sec =
+        resets_at.filter(|timestamp| (1..=MAX_RESET_TIMESTAMP_SEC).contains(timestamp));
     Some(CodexQuotaWindow {
         used_percent,
         duration_minutes,
@@ -657,6 +249,107 @@ fn parse_codex_window(val: &Value) -> Option<CodexQuotaWindow> {
     })
 }
 
+fn build_passive_only_quotas(
+    passive: &(
+        Option<PassiveProviderSnapshot>,
+        Option<PassiveProviderSnapshot>,
+        Option<PassiveProviderSnapshot>,
+    ),
+) -> CliQuotasResponse {
+    let observed_at_ms = [
+        passive.0.as_ref().map(|s| s.observed_at_ms),
+        passive.1.as_ref().map(|s| s.observed_at_ms),
+        passive.2.as_ref().map(|s| s.observed_at_ms),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let mut response = CliQuotasResponse {
+        codex_state: CliQuotaState::Unavailable,
+        primary: None,
+        secondary: None,
+        codex_observed_at_ms: None,
+        codex_account_observed_at_ms: None,
+        codex_rate_limit: None,
+        codex_error_code: None,
+        antigravity: AntigravityQuotas {
+            state: CliQuotaState::Unavailable,
+            windows: Vec::new(),
+            observed_at_ms: None,
+            rate_limit: None,
+            error_code: None,
+        },
+        claude: ClaudeQuotas {
+            state: CliQuotaState::Unavailable,
+            windows: Vec::new(),
+            observed_at_ms: None,
+            rate_limit: None,
+            error_code: None,
+        },
+        observed_at_ms,
+    };
+    apply_passive_telemetry(&mut response, passive);
+    response
+}
+
+fn apply_passive_telemetry(
+    response: &mut CliQuotasResponse,
+    passive: &(
+        Option<PassiveProviderSnapshot>,
+        Option<PassiveProviderSnapshot>,
+        Option<PassiveProviderSnapshot>,
+    ),
+) {
+    let (codex_opt, agy_opt, claude_opt) = passive;
+    if let Some(snap) = codex_opt {
+        response.codex_state = snap.state;
+        response.codex_observed_at_ms = Some(snap.observed_at_ms);
+        response.codex_rate_limit.clone_from(&snap.rate_limit);
+        response.codex_error_code = snap.error_code;
+        let now_sec = i64::try_from(epoch_ms() / 1_000).unwrap_or(i64::MAX);
+        response.primary = current_codex_window(snap.codex_primary.as_ref(), now_sec);
+        response.secondary = current_codex_window(snap.codex_secondary.as_ref(), now_sec);
+        if response.primary.is_some() || response.secondary.is_some() {
+            response.codex_account_observed_at_ms = snap.codex_account_observed_at_ms;
+            if !matches!(snap.state, CliQuotaState::Limited | CliQuotaState::Error) {
+                response.codex_state = CliQuotaState::Available;
+            }
+        }
+    }
+    if let Some(snap) = agy_opt {
+        response.antigravity.state = snap.state;
+        response.antigravity.observed_at_ms = Some(snap.observed_at_ms);
+        response.antigravity.rate_limit.clone_from(&snap.rate_limit);
+        response.antigravity.error_code = snap.error_code;
+    }
+    if let Some(snap) = claude_opt {
+        response.claude.state = snap.state;
+        response.claude.observed_at_ms = Some(snap.observed_at_ms);
+        response.claude.rate_limit.clone_from(&snap.rate_limit);
+        response.claude.error_code = snap.error_code;
+    }
+}
+
+fn current_codex_window(
+    window: Option<&CodexQuotaWindow>,
+    now_sec: i64,
+) -> Option<CodexQuotaWindow> {
+    window
+        .filter(|window| window.resets_at_sec.is_none_or(|reset| reset > now_sec))
+        .cloned()
+}
+
+#[cfg(test)]
+fn parse_codex_window(val: &Value) -> Option<CodexQuotaWindow> {
+    let obj = val.as_object()?;
+    let used_i64 = obj.get("usedPercent")?.as_i64()?;
+    let used_percent = i32::try_from(used_i64).ok()?;
+    let window_duration_mins = obj.get("windowDurationMins").and_then(Value::as_i64);
+    let resets_at = obj.get("resetsAt").and_then(Value::as_i64);
+    codex_quota_window_from_protocol(used_percent, window_duration_mins, resets_at)
+}
+
+#[cfg(test)]
 fn parse_agy_windows(reply: &Value) -> Vec<AntigravityQuotaWindow> {
     let Some(root) = reply.as_object() else {
         return Vec::new();
@@ -698,6 +391,7 @@ fn parse_agy_windows(reply: &Value) -> Vec<AntigravityQuotaWindow> {
         .collect()
 }
 
+#[cfg(test)]
 fn parse_agy_bucket(bucket: &Value, windows: &mut HashMap<&'static str, AntigravityQuotaWindow>) {
     let Some(obj) = bucket.as_object() else {
         return;
@@ -830,13 +524,7 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Option<i64> {
         .then_some(unix_sec)
 }
 
-fn current_utc_epoch_sec() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |dur| dur.as_secs());
-    i64::try_from(secs).unwrap_or(0)
-}
-
+#[cfg(test)]
 fn parse_claude_usage_response(reply: &Value, now_utc_sec: i64) -> Vec<ClaudeQuotaWindow> {
     let Some(root) = reply.as_object() else {
         return Vec::new();
@@ -860,6 +548,7 @@ fn parse_claude_usage_response(reply: &Value, now_utc_sec: i64) -> Vec<ClaudeQuo
     parse_claude_usage_text(result_text, now_utc_sec)
 }
 
+#[cfg(test)]
 fn parse_claude_usage_text(text: &str, now_utc_sec: i64) -> Vec<ClaudeQuotaWindow> {
     let mut by_key: HashMap<(ClaudeQuotaBucket, u32), ClaudeQuotaWindow> = HashMap::new();
     for line in text.lines() {
@@ -875,6 +564,7 @@ fn parse_claude_usage_text(text: &str, now_utc_sec: i64) -> Vec<ClaudeQuotaWindo
         .collect()
 }
 
+#[cfg(test)]
 fn parse_claude_usage_line(line: &str, now_utc_sec: i64) -> Option<ClaudeQuotaWindow> {
     let (label, rest) = line.split_once(':')?;
     let (bucket, duration_minutes) = match label.trim().to_ascii_lowercase().as_str() {
@@ -897,6 +587,7 @@ fn parse_claude_usage_line(line: &str, now_utc_sec: i64) -> Option<ClaudeQuotaWi
     })
 }
 
+#[cfg(test)]
 fn parse_percent_used(rest: &str) -> Option<u8> {
     let (before_pct, _) = rest.split_once('%')?;
     let digits = before_pct.trim();
@@ -907,6 +598,7 @@ fn parse_percent_used(rest: &str) -> Option<u8> {
     (pct <= 100).then_some(pct)
 }
 
+#[cfg(test)]
 fn extract_reset_clause(rest: &str) -> Option<&str> {
     let lowered = rest.to_ascii_lowercase();
     let idx = lowered.find("resets ")?;
@@ -914,6 +606,7 @@ fn extract_reset_clause(rest: &str) -> Option<&str> {
     if after.is_empty() { None } else { Some(after) }
 }
 
+#[cfg(test)]
 fn parse_claude_reset_utc(raw: &str, now_utc_sec: i64) -> Option<i64> {
     let mut cleaned = raw.trim().trim_end_matches('.').trim();
     if cleaned.len() >= 5 && cleaned[cleaned.len() - 5..].eq_ignore_ascii_case("(utc)") {
@@ -968,6 +661,7 @@ fn parse_claude_reset_utc(raw: &str, now_utc_sec: i64) -> Option<i64> {
         .then_some(candidate)
 }
 
+#[cfg(test)]
 fn build_valid_utc_timestamp(year: i64, month: i64, day: i64, time_of_day: i64) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
         return None;
@@ -978,6 +672,7 @@ fn build_valid_utc_timestamp(year: i64, month: i64, day: i64, time_of_day: i64) 
     (1..=MAX_RESET_TIMESTAMP_SEC).contains(&ts).then_some(ts)
 }
 
+#[cfg(test)]
 fn parse_ampm_time(raw: &str) -> Option<(i64, i64)> {
     let trimmed = raw.trim().to_ascii_lowercase();
     let (clock, is_pm) = if let Some(prefix) = trimmed.strip_suffix("am") {
@@ -1006,6 +701,7 @@ fn parse_ampm_time(raw: &str) -> Option<(i64, i64)> {
     Some((hour_24, minute))
 }
 
+#[cfg(test)]
 fn parse_month_day_optional_year(raw: &str) -> Option<(i64, i64, Option<i64>)> {
     let tokens: Vec<&str> = raw
         .split(|c: char| c.is_ascii_whitespace() || c == ',')
@@ -1028,6 +724,7 @@ fn parse_month_day_optional_year(raw: &str) -> Option<(i64, i64, Option<i64>)> {
     Some((month, day, year))
 }
 
+#[cfg(test)]
 fn parse_english_month(token: &str) -> Option<i64> {
     match token.to_ascii_lowercase().as_str() {
         "jan" | "january" => Some(1),
@@ -1046,6 +743,7 @@ fn parse_english_month(token: &str) -> Option<i64> {
     }
 }
 
+#[cfg(test)]
 const fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -1090,9 +788,6 @@ const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1178,78 +873,404 @@ mod tests {
         assert_eq!(codex_pos.and_then(|w| w.resets_at_sec), Some(1_795_305_600));
     }
 
-    #[tokio::test]
-    async fn quota_prober_queries_mock_codex_stdio_and_mock_agy_usage() -> TestResult {
-        let dir = TempIsolatedCwd::new("heterarchy-quota-test-")?;
-        let mock_codex = dir.path().join("mock-codex");
-        fs::write(
-            &mock_codex,
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *initialize\\\"*)\n      echo '{\"id\":1,\"result\":{\"userAgent\":\"mock\"}}'\n      ;;\n    *rateLimits/read*)\n      echo '{\"id\":2,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":24,\"windowDurationMins\":300,\"resetsAt\":1800000000},\"secondary\":{\"usedPercent\":12,\"windowDurationMins\":10080,\"resetsAt\":1800500000}}}}'\n      exit 0\n      ;;\n  esac\ndone\n",
-        )?;
-        let mut p1 = fs::metadata(&mock_codex)?.permissions();
-        p1.set_mode(0o755);
-        fs::set_permissions(&mock_codex, p1)?;
-
-        let mock_agy = dir.path().join("mock-agy");
-        fs::write(
-            &mock_agy,
-            "#!/bin/sh\necho '{\"status\":\"SUCCESS\",\"num_turns\":0,\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"buckets\":[{\"id\":\"gemini-5h\",\"remaining_fraction\":0.85,\"reset_time\":\"2026-11-22T12:00:00Z\"},{\"id\":\"3p-weekly\",\"disabled\":true,\"reset_time\":\"2026-11-29T00:00:00Z\"}]}]}}}'\n",
-        )?;
-        let mut p2 = fs::metadata(&mock_agy)?.permissions();
-        p2.set_mode(0o755);
-        fs::set_permissions(&mock_agy, p2)?;
-
-        let mock_claude = dir.path().join("mock-claude");
-        fs::write(
-            &mock_claude,
-            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":0,\"result\":\"Current session: 2% used · resets Dec 1, 2026 at 8:10pm (UTC)\\nCurrent week (all models): 7% used · resets Dec 7, 2026 at 7pm (UTC)\\nCurrent week (Fable): 14% used · resets Dec 7, 2026 at 7pm (UTC)\"}'\n",
-        )?;
-        let mut p3 = fs::metadata(&mock_claude)?.permissions();
-        p3.set_mode(0o755);
-        fs::set_permissions(&mock_claude, p3)?;
-
+    #[test]
+    fn passive_quotas_report_only_observed_limit_data_without_inventing_windows() {
         let prober = QuotaProber::new();
-        let resp = prober
-            .probe_quotas(
-                Some(mock_codex.to_str().ok_or("utf8")?),
-                Some(mock_agy.to_str().ok_or("utf8")?),
-                Some(mock_claude.to_str().ok_or("utf8")?),
-                None,
-                None,
-                None,
-            )
-            .await;
+        let aged_ms = epoch_ms().saturating_sub(250);
+        if let Ok(mut guard) = prober.passive.lock() {
+            guard.codex = Some(PassiveProviderSnapshot {
+                observed_at_ms: aged_ms,
+                state: CliQuotaState::Limited,
+                rate_limit: Some(CliRateLimitDetail {
+                    resets_at_sec: Some(1_795_309_200),
+                    retry_after_sec: None,
+                    window_kind: Some("five_hour".to_owned()),
+                }),
+                error_code: Some(CliErrorCode::CliQuotaExhausted),
+                codex_primary: None,
+                codex_secondary: None,
+                codex_account_observed_at_ms: None,
+            });
+            guard.agy = Some(PassiveProviderSnapshot {
+                observed_at_ms: aged_ms.saturating_add(50),
+                state: CliQuotaState::Limited,
+                rate_limit: Some(CliRateLimitDetail {
+                    resets_at_sec: None,
+                    retry_after_sec: Some(15),
+                    window_kind: Some("five_hour".to_owned()),
+                }),
+                error_code: Some(CliErrorCode::CliRateLimited),
+                codex_primary: None,
+                codex_secondary: None,
+                codex_account_observed_at_ms: None,
+            });
+            guard.claude = Some(PassiveProviderSnapshot {
+                observed_at_ms: aged_ms.saturating_sub(50),
+                state: CliQuotaState::Unreported,
+                rate_limit: None,
+                error_code: None,
+                codex_primary: None,
+                codex_secondary: None,
+                codex_account_observed_at_ms: None,
+            });
+        }
 
-        assert_eq!(resp.codex_state, CliQuotaState::Available);
-        assert_eq!(resp.primary.as_ref().map(|w| w.used_percent), Some(24));
-        assert_eq!(
-            resp.secondary.as_ref().and_then(|w| w.duration_minutes),
-            Some(10_080)
+        let resp = prober.read_quotas_passive(
+            Some("/nonexistent/mock-codex"),
+            Some("/nonexistent/mock-agy"),
+            Some("/nonexistent/mock-claude"),
+            None,
+            None,
+            None,
+            None,
+            true,
         );
-        assert_eq!(resp.antigravity.state, CliQuotaState::Available);
-        assert_eq!(resp.antigravity.windows.len(), 2);
+
+        assert_eq!(resp.observed_at_ms, Some(aged_ms.saturating_add(50)));
+        assert_eq!(resp.codex_state, CliQuotaState::Limited);
+        assert!(resp.primary.is_none());
+        assert!(resp.secondary.is_none());
+        assert_eq!(resp.codex_observed_at_ms, Some(aged_ms));
         assert_eq!(
-            resp.antigravity.windows[0].group,
-            AntigravityQuotaGroup::Gemini
+            resp.codex_rate_limit
+                .as_ref()
+                .and_then(|detail| detail.window_kind.as_deref()),
+            Some("five_hour")
         );
-        assert_eq!(resp.antigravity.windows[0].remaining_fraction, Some(0.85));
+
+        assert_eq!(resp.antigravity.state, CliQuotaState::Limited);
+        assert!(resp.antigravity.windows.is_empty());
         assert_eq!(
-            resp.antigravity.windows[1].group,
-            AntigravityQuotaGroup::ClaudeGptOss
+            resp.antigravity.observed_at_ms,
+            Some(aged_ms.saturating_add(50))
         );
-        assert_eq!(resp.antigravity.windows[1].remaining_fraction, None);
-        assert_eq!(resp.claude.state, CliQuotaState::Available);
-        assert_eq!(resp.claude.windows.len(), 3);
-        assert_eq!(resp.claude.windows[0].bucket, ClaudeQuotaBucket::AllModels);
-        assert_eq!(resp.claude.windows[0].duration_minutes, 300);
-        assert_eq!(resp.claude.windows[0].used_percent, 2);
         assert_eq!(
-            resp.claude.windows[0].resets_at_sec,
-            parse_rfc3339_timestamp("2026-12-01T20:10:00Z")
+            resp.antigravity
+                .rate_limit
+                .as_ref()
+                .and_then(|detail| detail.retry_after_sec),
+            Some(15)
         );
-        assert_eq!(resp.claude.windows[2].bucket, ClaudeQuotaBucket::Fable);
-        assert_eq!(resp.claude.windows[2].used_percent, 14);
-        Ok(())
+
+        assert_eq!(resp.claude.state, CliQuotaState::Unreported);
+        assert!(resp.claude.windows.is_empty());
+        assert_eq!(resp.claude.observed_at_ms, Some(aged_ms.saturating_sub(50)));
+    }
+
+    #[test]
+    fn codex_account_windows_merge_sparse_updates_and_survive_unreported_runs() {
+        let prober = QuotaProber::new();
+        let now_sec = i64::try_from(epoch_ms() / 1_000).unwrap_or(i64::MAX);
+        let first_update = observed_codex_quota_windows(now_sec, epoch_ms().saturating_sub(10_000));
+        let mut response = run_response(CliProvider::Codex, ExecutionStatus::Completed, None, None);
+        response.usage_receipt = Some(CliExecutionUsageReceipt {
+            codex_quota_update: Some(first_update),
+            ..CliExecutionUsageReceipt::default()
+        });
+        prober.observe_run_response(&response);
+
+        let sparse_update = CodexQuotaUpdate {
+            secondary: Some(CodexQuotaWindow {
+                used_percent: 19,
+                duration_minutes: Some(10_080),
+                resets_at_sec: Some(now_sec.saturating_add(900)),
+                nearing_exhaustion: false,
+            }),
+            observed_at_ms: epoch_ms().saturating_add(1),
+            ..CodexQuotaUpdate::default()
+        };
+        let mut unreported =
+            run_response(CliProvider::Codex, ExecutionStatus::Completed, None, None);
+        unreported.usage_receipt = Some(CliExecutionUsageReceipt {
+            codex_quota_update: Some(sparse_update),
+            ..CliExecutionUsageReceipt::default()
+        });
+        prober.observe_run_response(&unreported);
+        prober.observe_run_response(&run_response(
+            CliProvider::Codex,
+            ExecutionStatus::Completed,
+            None,
+            None,
+        ));
+        prober.observe_run_response(&run_response(
+            CliProvider::Agy,
+            ExecutionStatus::Completed,
+            None,
+            None,
+        ));
+
+        let response = prober.read_quotas_passive(None, None, None, None, None, None, None, true);
+        assert_eq!(response.codex_state, CliQuotaState::Available);
+        assert_eq!(
+            response.primary.as_ref().map(|window| window.used_percent),
+            Some(31)
+        );
+        assert_eq!(
+            response
+                .secondary
+                .as_ref()
+                .map(|window| window.used_percent),
+            Some(19)
+        );
+        assert!(response.codex_account_observed_at_ms.is_some());
+    }
+
+    #[test]
+    fn codex_account_windows_expire_and_stale_updates_cannot_restore_after_switch() {
+        let prober = QuotaProber::new();
+        let now_sec = i64::try_from(epoch_ms() / 1_000).unwrap_or(i64::MAX);
+        let first_update = observed_codex_quota_windows(now_sec, epoch_ms().saturating_sub(10_000));
+        let mut initial = run_response(CliProvider::Codex, ExecutionStatus::Completed, None, None);
+        initial.usage_receipt = Some(CliExecutionUsageReceipt {
+            codex_quota_update: Some(first_update.clone()),
+            ..CliExecutionUsageReceipt::default()
+        });
+        prober.observe_run_response(&initial);
+
+        let expired_update = CodexQuotaUpdate {
+            primary: Some(CodexQuotaWindow {
+                used_percent: 99,
+                duration_minutes: Some(300),
+                resets_at_sec: Some(now_sec.saturating_sub(1)),
+                nearing_exhaustion: true,
+            }),
+            observed_at_ms: epoch_ms().saturating_add(2),
+            ..CodexQuotaUpdate::default()
+        };
+        let mut expired = run_response(CliProvider::Codex, ExecutionStatus::Completed, None, None);
+        expired.usage_receipt = Some(CliExecutionUsageReceipt {
+            codex_quota_update: Some(expired_update),
+            ..CliExecutionUsageReceipt::default()
+        });
+        prober.observe_run_response(&expired);
+        let after_expiry =
+            prober.read_quotas_passive(None, None, None, None, None, None, None, false);
+        assert!(after_expiry.primary.is_none());
+        assert_eq!(
+            after_expiry
+                .secondary
+                .as_ref()
+                .map(|window| window.used_percent),
+            Some(12)
+        );
+
+        prober.invalidate_cache();
+        let mut stale = run_response(CliProvider::Codex, ExecutionStatus::Completed, None, None);
+        stale.usage_receipt = Some(CliExecutionUsageReceipt {
+            codex_quota_update: Some(first_update),
+            ..CliExecutionUsageReceipt::default()
+        });
+        prober.observe_run_response(&stale);
+        let after_switch =
+            prober.read_quotas_passive(None, None, None, None, None, None, None, false);
+        assert!(after_switch.primary.is_none());
+        assert!(after_switch.secondary.is_none());
+    }
+
+    #[test]
+    fn older_full_codex_quota_update_cannot_clear_a_newer_observation() {
+        let prober = QuotaProber::new();
+        let now_sec = i64::try_from(epoch_ms() / 1_000).unwrap_or(i64::MAX);
+        let mut newer_update = observed_codex_quota_windows(now_sec, 200);
+        if let Some(primary) = newer_update.primary.as_mut() {
+            primary.used_percent = 74;
+        }
+        if let Some(secondary) = newer_update.secondary.as_mut() {
+            secondary.used_percent = 64;
+        }
+        let mut older_update = observed_codex_quota_windows(now_sec, 100);
+        if let Some(primary) = older_update.primary.as_mut() {
+            primary.used_percent = 14;
+        }
+        if let Some(secondary) = older_update.secondary.as_mut() {
+            secondary.used_percent = 24;
+        }
+
+        for update in [newer_update, older_update] {
+            let mut response =
+                run_response(CliProvider::Codex, ExecutionStatus::Completed, None, None);
+            response.usage_receipt = Some(CliExecutionUsageReceipt {
+                codex_quota_update: Some(update),
+                ..CliExecutionUsageReceipt::default()
+            });
+            prober.observe_run_response(&response);
+        }
+
+        let response = prober.read_quotas_passive(None, None, None, None, None, None, None, false);
+        assert_eq!(
+            response.primary.as_ref().map(|window| window.used_percent),
+            Some(74)
+        );
+        assert_eq!(
+            response
+                .secondary
+                .as_ref()
+                .map(|window| window.used_percent),
+            Some(64)
+        );
+        assert_eq!(response.codex_account_observed_at_ms, Some(200));
+    }
+
+    #[test]
+    fn in_flight_response_from_invalidated_codex_config_is_ignored() {
+        let prober = QuotaProber::new();
+        let prior_epoch = prober.begin_run_epoch();
+        prober.invalidate_cache();
+        let current_epoch = prober.begin_run_epoch();
+        let now_sec = i64::try_from(epoch_ms() / 1_000).unwrap_or(i64::MAX);
+
+        let mut current_update =
+            observed_codex_quota_windows(now_sec, epoch_ms().saturating_add(100));
+        if let Some(primary) = current_update.primary.as_mut() {
+            primary.used_percent = 51;
+        }
+        let mut current_response =
+            run_response(CliProvider::Codex, ExecutionStatus::Completed, None, None);
+        current_response.usage_receipt = Some(CliExecutionUsageReceipt {
+            codex_quota_update: Some(current_update),
+            ..CliExecutionUsageReceipt::default()
+        });
+        prober.observe_run_response_for_epoch(&current_response, current_epoch);
+
+        let mut stale_update =
+            observed_codex_quota_windows(now_sec, epoch_ms().saturating_add(200));
+        if let Some(primary) = stale_update.primary.as_mut() {
+            primary.used_percent = 99;
+        }
+        let mut stale_response = run_response(
+            CliProvider::Codex,
+            ExecutionStatus::Failed,
+            Some(CliErrorCode::CliRateLimited),
+            None,
+        );
+        stale_response.usage_receipt = Some(CliExecutionUsageReceipt {
+            codex_quota_update: Some(stale_update),
+            ..CliExecutionUsageReceipt::default()
+        });
+        prober.observe_run_response_for_epoch(&stale_response, prior_epoch);
+
+        let response = prober.read_quotas_passive(None, None, None, None, None, None, None, false);
+        assert_eq!(response.codex_state, CliQuotaState::Available);
+        assert_eq!(
+            response.primary.as_ref().map(|window| window.used_percent),
+            Some(51)
+        );
+    }
+
+    fn observed_codex_quota_windows(now_sec: i64, observed_at_ms: u64) -> CodexQuotaUpdate {
+        CodexQuotaUpdate {
+            clear_previous: true,
+            primary: Some(CodexQuotaWindow {
+                used_percent: 31,
+                duration_minutes: Some(300),
+                resets_at_sec: Some(now_sec.saturating_add(300)),
+                nearing_exhaustion: false,
+            }),
+            secondary: Some(CodexQuotaWindow {
+                used_percent: 12,
+                duration_minutes: Some(10_080),
+                resets_at_sec: Some(now_sec.saturating_add(600)),
+                nearing_exhaustion: false,
+            }),
+            observed_at_ms,
+        }
+    }
+
+    fn run_response(
+        provider: CliProvider,
+        execution_status: ExecutionStatus,
+        error_code: Option<CliErrorCode>,
+        rate_limit: Option<CliRateLimitDetail>,
+    ) -> CliRunResponse {
+        CliRunResponse {
+            run_id: "quota-observation".to_owned(),
+            provider,
+            model_id: "test-model".to_owned(),
+            effect: "high".to_owned(),
+            workspace_bound: false,
+            execution_status,
+            process_reclamation: crate::types::ProcessReclamationOutcome::Reaped,
+            error_code,
+            rate_limit,
+            diagnostic: None,
+            exit_code: None,
+            reply: None,
+            reasoning_summary: None,
+            usage_receipt: None,
+            events: Vec::new(),
+            pid: Some(42),
+            pgid: Some(42),
+            boot_id: None,
+            process_start_time: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            latency_ms: 0,
+            provider_session_id: None,
+            warm_hit: false,
+            session_trace: None,
+        }
+    }
+
+    #[test]
+    fn provider_runs_report_unreported_error_and_limit_states_independently() {
+        let prober = QuotaProber::new();
+        prober.observe_run_response(&run_response(
+            CliProvider::Codex,
+            ExecutionStatus::Completed,
+            None,
+            None,
+        ));
+        prober.observe_run_response(&run_response(
+            CliProvider::Agy,
+            ExecutionStatus::Failed,
+            Some(CliErrorCode::CliAuthRequired),
+            None,
+        ));
+        prober.observe_run_response(&run_response(
+            CliProvider::Claude,
+            ExecutionStatus::Unavailable,
+            Some(CliErrorCode::CliQuotaExhausted),
+            Some(CliRateLimitDetail {
+                retry_after_sec: Some(30),
+                resets_at_sec: Some(1_795_309_200),
+                window_kind: Some("five_hour".to_owned()),
+            }),
+        ));
+
+        let read = |prober: &QuotaProber| {
+            prober.read_quotas_passive(None, None, None, None, None, None, None, true)
+        };
+        let first = read(&prober);
+        assert_eq!(first.codex_state, CliQuotaState::Unreported);
+        assert_eq!(first.antigravity.state, CliQuotaState::Error);
+        assert_eq!(
+            first.antigravity.error_code,
+            Some(CliErrorCode::CliAuthRequired)
+        );
+        assert_eq!(first.claude.state, CliQuotaState::Limited);
+        assert_eq!(
+            first
+                .claude
+                .rate_limit
+                .as_ref()
+                .and_then(|detail| detail.retry_after_sec),
+            Some(30)
+        );
+        assert!(first.primary.is_none() && first.secondary.is_none());
+        assert!(first.antigravity.windows.is_empty());
+        assert!(first.claude.windows.is_empty());
+        assert!(first.codex_observed_at_ms.is_some());
+        assert!(first.antigravity.observed_at_ms.is_some());
+        assert!(first.claude.observed_at_ms.is_some());
+
+        let second = read(&prober);
+        assert_eq!(second.observed_at_ms, first.observed_at_ms);
+        assert_eq!(second.codex_observed_at_ms, first.codex_observed_at_ms);
+        assert_eq!(
+            second.antigravity.observed_at_ms,
+            first.antigravity.observed_at_ms
+        );
+        assert_eq!(second.claude.observed_at_ms, first.claude.observed_at_ms);
     }
 
     #[test]
@@ -1350,71 +1371,6 @@ mod tests {
         assert_eq!(claude_windows.len(), 2);
         assert!(!claude_windows[0].nearing_exhaustion);
         assert!(claude_windows[1].nearing_exhaustion);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn quota_prober_swr_cache_revalidates_stale_and_honors_force_refresh() -> TestResult {
-        let dir = TempIsolatedCwd::new("heterarchy-quota-swr-")?;
-        let count_file = dir.path().join("invocations.txt");
-        let mock_agy = dir.path().join("mock-agy-swr");
-        fs::write(
-            &mock_agy,
-            format!(
-                "#!/bin/sh\ncount=0\nif [ -f \"{cf}\" ]; then count=$(cat \"{cf}\"); fi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"{cf}\"\nfrac=\"0.04\"\nif [ \"$count\" -ge 2 ]; then frac=\"0.50\"; fi\nif [ \"$count\" -ge 3 ]; then frac=\"0.02\"; fi\nprintf '{{\"status\":\"SUCCESS\",\"num_turns\":0,\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"buckets\":[{{\"id\":\"gemini-5h\",\"remaining_fraction\":%s,\"reset_time\":\"2026-11-22T12:00:00Z\"}}]}}]}}}}}}\\n' \"$frac\"\n",
-                cf = count_file.display()
-            ),
-        )?;
-        let mut perms = fs::metadata(&mock_agy)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_agy, perms)?;
-        let mock_agy_str = mock_agy.to_str().ok_or("utf8")?;
-
-        let prober = QuotaProber::with_cache_ttl(Duration::from_millis(80));
-        let query = |force: bool| {
-            prober.probe_quotas_cached(
-                Some(""),
-                Some(mock_agy_str),
-                Some(""),
-                None,
-                None,
-                None,
-                None,
-                force,
-            )
-        };
-
-        let first = query(false).await;
-        assert_eq!(first.antigravity.windows[0].remaining_fraction, Some(0.04));
-        assert!(first.antigravity.windows[0].nearing_exhaustion);
-        assert_eq!(fs::read_to_string(&count_file)?, "1");
-
-        let second = query(false).await;
-        assert_eq!(second.antigravity.windows[0].remaining_fraction, Some(0.04));
-        assert_eq!(fs::read_to_string(&count_file)?, "1");
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let stale = query(false).await;
-        assert_eq!(stale.antigravity.windows[0].remaining_fraction, Some(0.04));
-
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if fs::read_to_string(&count_file).ok().as_deref() == Some("2") {
-                    let refreshed = query(false).await;
-                    if refreshed.antigravity.windows[0].remaining_fraction == Some(0.50) {
-                        assert!(!refreshed.antigravity.windows[0].nearing_exhaustion);
-                        return;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await?;
-
-        let forced = query(true).await;
-        assert_eq!(fs::read_to_string(&count_file)?, "3");
-        assert_eq!(forced.antigravity.windows[0].remaining_fraction, Some(0.02));
-        assert!(forced.antigravity.windows[0].nearing_exhaustion);
         Ok(())
     }
 }

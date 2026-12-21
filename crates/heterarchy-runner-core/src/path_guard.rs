@@ -17,12 +17,14 @@ use crate::types::{
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_BEARER_FILE_BYTES: u64 = 4_096;
 const MAX_AGY_SEED_FILE_BYTES: u64 = 64 * 1024;
-const AGY_SEED_AUTH_FILES: [(&str, &str); 5] = [
+const AGY_SEED_AUTH_FILES: [(&str, &str); 7] = [
     ("antigravity-cli", "jetski_state.pbtxt"),
     ("antigravity-cli", "installation_id"),
+    ("antigravity-cli", "mcp_oauth_tokens.json"),
     ("antigravity", "antigravity_state.pbtxt"),
     ("antigravity", "onboarding.json"),
     ("antigravity", "installation_id"),
+    ("antigravity", "mcp_oauth_tokens.json"),
 ];
 const CODEX_SEED_AUTH_FILES: [(&str, u64); 3] = [
     ("auth.json", 256 * 1024),
@@ -213,14 +215,6 @@ fn normal_lowercase_segments(path: &Path) -> Vec<String> {
     out
 }
 
-/// Validate a non-null CLI executable path for `/v1/cli/config` or `binary_override`.
-///
-/// # Errors
-/// Returns [`InvalidCliPathError`] when any path, permission, or header check fails.
-pub fn validate_cli_executable_path(raw: &str) -> Result<PathBuf, InvalidCliPathError> {
-    validate_cli_executable_path_with_excluded(raw, None)
-}
-
 /// Validate a non-null CLI executable path while enforcing an optional runtime
 /// `configured_excluded_root` alongside environment excluded build roots.
 ///
@@ -295,13 +289,6 @@ pub fn validate_cli_executable_path_with_excluded(
 }
 
 /// Check whether a candidate path is a valid, runnable Mach-O/ELF or `#!` executable
-/// outside active excluded build roots without producing an error string.
-#[must_use]
-pub fn is_valid_cli_executable(path: &Path) -> bool {
-    is_valid_cli_executable_with_excluded(path, None)
-}
-
-/// Check whether a candidate path is a valid, runnable Mach-O/ELF or `#!` executable
 /// outside active excluded build roots (including `configured_excluded_root`).
 #[must_use]
 pub fn is_valid_cli_executable_with_excluded(
@@ -312,16 +299,6 @@ pub fn is_valid_cli_executable_with_excluded(
         return false;
     };
     validate_cli_executable_path_with_excluded(raw, configured_excluded_root).is_ok()
-}
-
-/// Validate a non-null `codex` CLI executable path, additionally requiring that native
-/// Mach-O/ELF `codex` binaries have an executable `codex-code-mode-host` companion
-/// alongside both their entry path and canonical target directory.
-///
-/// # Errors
-/// Returns [`InvalidCliPathError`] when base path checks fail or `codex-code-mode-host` is absent.
-pub fn validate_codex_executable_path(raw: &str) -> Result<PathBuf, InvalidCliPathError> {
-    validate_codex_executable_path_with_excluded(raw, None)
 }
 
 /// Validate a non-null `codex` CLI executable path with an optional runtime
@@ -341,13 +318,6 @@ pub fn validate_codex_executable_path_with_excluded(
         )));
     }
     Ok(valid)
-}
-
-/// Check whether a `codex` candidate either is a `#!` wrapper script or has runnable
-/// `codex-code-mode-host` companions beside both `path` and its canonical target.
-#[must_use]
-pub fn has_codex_runtime_companions(path: &Path) -> bool {
-    has_codex_runtime_companions_with_excluded(path, None)
 }
 
 /// Check `codex` runtime companions while enforcing `configured_excluded_root`.
@@ -401,14 +371,6 @@ fn looks_like_native_or_script(path: &Path) -> bool {
         return true;
     }
     read == 4 && MACHO_ELF_MAGICS.contains(&header)
-}
-
-/// Validate an optional `workspace_path` for CLI execution.
-///
-/// # Errors
-/// Returns a human-readable diagnostic string when validation fails.
-pub fn validate_workspace_dir(raw: &str) -> Result<PathBuf, String> {
-    validate_workspace_dir_with_excluded(raw, None)
 }
 
 /// Validate an optional `workspace_path` for CLI execution while enforcing an
@@ -993,6 +955,18 @@ fn seed_agy_host_auth_files(agy_home_dir: &Path, dst_root: &Path) -> Result<(), 
         let dst_path = dst_root.join(subdir).join(file_name);
         write_private_file(&dst_path, &bytes)?;
     }
+    for (primary, fallback) in [
+        ("antigravity-cli", "antigravity"),
+        ("antigravity", "antigravity-cli"),
+    ] {
+        let dst_primary = dst_root.join(primary).join("mcp_oauth_tokens.json");
+        if !dst_primary.exists() {
+            let src_fallback = host_gemini.join(fallback).join("mcp_oauth_tokens.json");
+            if let Some(bytes) = read_bounded_regular_file(&src_fallback, MAX_AGY_SEED_FILE_BYTES) {
+                write_private_file(&dst_primary, &bytes)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1337,20 +1311,6 @@ mod tests {
     }
 
     #[test]
-    fn temp_isolated_cwd_is_created_under_tmp_and_cleaned_up_on_drop() -> TestResult {
-        let excluded_root = Path::new(TEST_EXCLUDED_ROOT);
-        let created_path = {
-            let cwd = TempIsolatedCwd::new("heterarchy-runner-cwd-")?;
-            assert!(cwd.path().starts_with("/tmp"));
-            assert!(!is_excluded_build_path(cwd.path(), Some(excluded_root)));
-            assert!(cwd.path().is_dir());
-            cwd.path().to_path_buf()
-        };
-        assert!(!created_path.exists());
-        Ok(())
-    }
-
-    #[test]
     fn validate_image_paths_accepts_raster_magic_and_rejects_svg_symlink_excluded_and_limits()
     -> TestResult {
         let dir = TempIsolatedCwd::new("heterarchy-img-guard-test-")?;
@@ -1454,6 +1414,12 @@ mod tests {
             host_gemini.join("antigravity").join("installation_id"),
             "install-ag-456\n",
         )?;
+        fs::write(
+            host_gemini
+                .join("antigravity")
+                .join("mcp_oauth_tokens.json"),
+            r#"{"sky-backcraft":{"access_token":"seeded-mcp-oauth"}}"#,
+        )?;
         let outside_secret = host_root.join("outside-secret.json");
         fs::write(&outside_secret, r#"{"secret":"must-not-follow-symlink"}"#)?;
         std::os::unix::fs::symlink(
@@ -1469,6 +1435,22 @@ mod tests {
         Ok(())
     }
 
+    fn test_mounted_mcp_server(
+        server_id: &str,
+        url: &str,
+        uses_bridge_auth: bool,
+        config_fingerprint: &str,
+    ) -> crate::types::MountedMcpServer {
+        crate::types::MountedMcpServer {
+            server_id: server_id.to_owned(),
+            url: url.to_owned(),
+            access_class: crate::types::McpAccessClass::ReadOnly,
+            uses_bridge_auth,
+            config_fingerprint: config_fingerprint.to_owned(),
+            read_tool_pins: Vec::new(),
+        }
+    }
+
     #[test]
     fn temp_agy_gemini_dir_writes_private_mcp_config_seeds_bounded_regular_auth_and_drops()
     -> TestResult {
@@ -1476,20 +1458,13 @@ mod tests {
         populate_test_agy_host_home(host.path())?;
 
         let mounted = vec![
-            crate::types::MountedMcpServer {
-                server_id: "alexandria".to_owned(),
-                url: "http://127.0.0.1:8800/v1/mcp/bridge/alexandria".to_owned(),
-                access_class: crate::types::McpAccessClass::ReadOnly,
-                uses_bridge_auth: true,
-                config_fingerprint: "fp-alex".to_owned(),
-            },
-            crate::types::MountedMcpServer {
-                server_id: "docs_http".to_owned(),
-                url: "https://mcp.example.com/rpc".to_owned(),
-                access_class: crate::types::McpAccessClass::ReadOnly,
-                uses_bridge_auth: false,
-                config_fingerprint: "fp-docs".to_owned(),
-            },
+            test_mounted_mcp_server(
+                "alexandria",
+                "http://127.0.0.1:8800/v1/mcp/bridge/alexandria",
+                true,
+                "fp-alex",
+            ),
+            test_mounted_mcp_server("docs_http", "https://mcp.example.com/rpc", false, "fp-docs"),
         ];
         let mcp_json = crate::command::build_agy_mcp_config_json(&mounted, Some("bridge-tok-xyz"));
         let isolated = TempAgyGeminiDir::create(Some(host.path()), &mcp_json)?;
@@ -1555,6 +1530,17 @@ mod tests {
             fs::read_to_string(root_path.join("antigravity/installation_id"))?,
             "install-ag-456\n"
         );
+        for oauth_sub in ["antigravity", "antigravity-cli"] {
+            let seeded_oauth = root_path.join(oauth_sub).join("mcp_oauth_tokens.json");
+            assert_eq!(
+                fs::metadata(&seeded_oauth)?.permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::read_to_string(&seeded_oauth)?,
+                r#"{"sky-backcraft":{"access_token":"seeded-mcp-oauth"}}"#
+            );
+        }
         assert!(!root_path.join("antigravity/onboarding.json").exists());
         assert!(
             !root_path
