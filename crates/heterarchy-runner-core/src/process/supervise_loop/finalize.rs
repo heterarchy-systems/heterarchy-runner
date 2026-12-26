@@ -4,8 +4,8 @@ use std::process::ExitStatus;
 use std::time::Instant;
 
 use crate::parser::{
-    AgyDirs, CliParsedOutput, ReplyLimitExceeded, is_timeout_diagnostic, parse_agy_output,
-    parse_agy_recovery_output, parse_claude_output, parse_codex_output, resolve_cli_failure,
+    AgyDirs, CliParsedOutput, ReplyLimitExceeded, parse_agy_output, parse_agy_recovery_output,
+    parse_claude_output, parse_codex_output, resolve_cli_failure,
 };
 use crate::process::pgid::{IMMEDIATE_EXIT_START_TIME, exit_code_from_status};
 use crate::process::{ProcessOwnershipIdentity, TerminationReason, elapsed_ms, failure_response};
@@ -117,7 +117,7 @@ impl TurnOutput<'_> {
             CliProvider::Agy => parse_agy_output(self.stdout, &self.agy_dirs).await,
             CliProvider::Claude => parse_claude_output(self.stdout),
         };
-        settle_parsed_turn(request, meta, parsed, self).await
+        settle_parsed_turn(request, meta, parsed, self.stderr, self.live_reasoning)
     }
 
     /// Recover an AGY reply that was already complete when the turn was cut short.
@@ -137,7 +137,7 @@ impl TurnOutput<'_> {
                 self.live_reasoning.clone(),
             ));
         };
-        if parsed.has_error_event && !is_timeout_diagnostic(parsed.diagnostic.as_deref()) {
+        if parsed.has_error_event {
             return None;
         }
         Some(CliRunResponse {
@@ -154,37 +154,34 @@ impl TurnOutput<'_> {
 }
 
 /// Settle a finished turn: reply overflow, provider failure, missing reply, or success.
-pub(crate) async fn settle_parsed_turn(
+pub(crate) fn settle_parsed_turn(
     request: &CliRunRequest,
     meta: &ChildProcessMeta,
     parsed: Result<CliParsedOutput, ReplyLimitExceeded>,
-    mut output: TurnOutput<'_>,
+    stderr: &[u8],
+    live_reasoning: Option<String>,
 ) -> CliRunResponse {
     let Ok(parsed) = parsed else {
-        return reply_limit_response(request, meta, output.live_reasoning);
+        return reply_limit_response(request, meta, live_reasoning);
     };
-    output.live_reasoning = parsed.reasoning_summary.or(output.live_reasoning);
-    let failure_text =
-        bounded_stderr_diagnostic(output.stderr).or_else(|| parsed.diagnostic.clone());
+    let failure_text = bounded_stderr_diagnostic(stderr).or_else(|| parsed.diagnostic.clone());
     let retained = meta.reclamation == ProcessReclamationOutcome::WarmRetained;
 
     let settled = if parsed.has_error_event || !(retained || meta.exit_code == Some(0)) {
-        if is_timeout_diagnostic(failure_text.as_deref())
-            && let Some(recovered) = output
-                .recover_agy(
-                    request,
-                    meta,
-                    "agy root turn completed prior to --print-timeout".to_owned(),
-                )
-                .await
-        {
-            return recovered;
-        }
-        let (status, code, rate_limit) = resolve_cli_failure(
+        let (mut status, mut code, rate_limit) = resolve_cli_failure(
             failure_text.as_deref(),
             parsed.rate_limit_kind,
             parsed.rate_limit,
         );
+        // A rate limit still matters more: failover depends on it.
+        if parsed.print_timeout
+            && !matches!(
+                code,
+                CliErrorCode::CliRateLimited | CliErrorCode::CliQuotaExhausted
+            )
+        {
+            (status, code) = (ExecutionStatus::Failed, CliErrorCode::CliTimeout);
+        }
         let failure_text = failure_text.or_else(|| {
             meta.exit_code
                 .map(|code| format!("CLI exited with non-zero code {code}"))
@@ -215,7 +212,7 @@ pub(crate) async fn settle_parsed_turn(
         )
     };
     CliRunResponse {
-        reasoning_summary: output.live_reasoning,
+        reasoning_summary: parsed.reasoning_summary.or(live_reasoning),
         usage_receipt: parsed.usage_receipt,
         events: parsed.events,
         provider_session_id: parsed.provider_session_id,
@@ -230,18 +227,7 @@ pub(crate) async fn settle_terminated_turn(
     reason: TerminationReason,
     output: TurnOutput<'_>,
 ) -> CliRunResponse {
-    let note = match reason {
-        TerminationReason::AgyBackgroundIdleStall { idle_ms } => Some(format!(
-            "agy root turn completed; terminated stalled background task(s) after {idle_ms}ms idle grace"
-        )),
-        TerminationReason::TimedOut { .. } => {
-            Some("agy root turn completed prior to runner timeout".to_owned())
-        }
-        TerminationReason::Cancelled
-        | TerminationReason::FirstEventTimedOut { .. }
-        | TerminationReason::OutputLimit => None,
-    };
-    if let Some(note) = note
+    if let Some(note) = reason.agy_recovery_note()
         && let Some(recovered) = output.recover_agy(request, meta, note).await
     {
         return recovered;

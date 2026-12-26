@@ -69,22 +69,17 @@ impl<'a> LiveFeed<'a> {
         }
     }
 
-    /// Poll the AGY transcript; returns whether an event was projected and whether it advanced.
-    pub(super) async fn poll_transcript(&mut self) -> (bool, bool) {
+    /// Poll the AGY transcript; returns whether it or a task log advanced.
+    pub(super) async fn poll_transcript(&mut self) -> bool {
         let (event, advanced) = self
             .projector
             .poll_transcript_with_progress(self.sequence + 1)
             .await;
-        let Some(event) = event else {
-            return (false, advanced);
-        };
-        self.sequence += 1;
-        self.send(event);
-        (true, advanced)
-    }
-
-    pub(super) async fn agy_reply_ready(&mut self) -> bool {
-        self.projector.check_agy_reply_ready().await
+        if let Some(event) = event {
+            self.sequence += 1;
+            self.send(event);
+        }
+        advanced
     }
 
     pub(crate) fn reasoning_summary(&self) -> Option<String> {

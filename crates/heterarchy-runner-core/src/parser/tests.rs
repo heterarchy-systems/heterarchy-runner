@@ -201,35 +201,80 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
         .join(".system_generated")
         .join("logs");
     fs::create_dir_all(&logs_dir)?;
-    let transcript = logs_dir.join("transcript.jsonl");
+    let transcript = logs_dir.join("transcript_full.jsonl");
     let init_line = format!(r#"{{"event":"init","conversation_id":"{cid}"}}"#);
+    let interim = format!(
+        "{init_line}\n{}\n",
+        r#"{"event":"step_update","step_update":{"step_type":"agent_response","response":"Waiting for the build"}}"#
+    );
+    let ended_by = |reason: &str| {
+        format!(
+            "{init_line}\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Built\",\"finished_reason\":\"{reason}\"}}}}\n"
+        )
+    };
+    let event_level_cut = format!(
+        "{init_line}\n{}\n",
+        r#"{"event":"result","finished_reason":"print_timeout","result":{"status":"SUCCESS","response":"Built"}}"#
+    );
+    let dirs = home_dirs(&home);
+    let recover = async |stdout: &str| {
+        parse_agy_recovery_output(stdout.as_bytes(), &dirs)
+            .await
+            .map_err(|_| "reply limit")
+    };
 
+    // The clipped twin feeds thinking only; it is never proof of a final reply.
     fs::write(
-        &transcript,
+        logs_dir.join("transcript.jsonl"),
         concat!(
-            r#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"Interim preamble","tool_calls":[{"name":"run_command"}]}"#,
+            r#"{"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Final synthesis","content":"Recovered <clipped> answer"}"#,
             "\n",
         ),
     )?;
-    let no_reply = parse_agy_recovery_output(init_line.as_bytes(), &home_dirs(&home))
-        .await
-        .map_err(|_| "reply limit")?;
-    assert_eq!(no_reply.reply, None);
+    assert_eq!(recover(&interim).await?.reply, None);
 
-    let mut content = fs::read_to_string(&transcript)?;
+    let mut content = concat!(
+        r#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"Interim preamble","tool_calls":[{"name":"run_command"}]}"#,
+        "\n",
+    )
+    .to_owned();
+    fs::write(&transcript, &content)?;
+    for stdout in [
+        &interim,
+        &ended_by("PRINT_TIMEOUT"),
+        &ended_by("interrupted"),
+        &ended_by("error"),
+        &event_level_cut,
+    ] {
+        assert_eq!(recover(stdout).await?.reply, None, "{stdout}");
+    }
+    let finished = recover(&ended_by("stop")).await?;
+    assert!(finished.terminal_success && !finished.has_error_event);
+    assert_eq!(finished.reply.as_deref(), Some("Built"));
+
     content.push_str(
         r#"{"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Final synthesis","content":"Recovered final answer"}"#,
     );
     content.push('\n');
-    fs::write(&transcript, content)?;
-    let recovered = parse_agy_recovery_output(init_line.as_bytes(), &home_dirs(&home))
-        .await
-        .map_err(|_| "reply limit")?;
+    fs::write(&transcript, &content)?;
+    let recovered = recover(&interim).await?;
     assert_eq!(recovered.reply.as_deref(), Some("Recovered final answer"));
     assert_eq!(
         recovered.reasoning_summary.as_deref(),
         Some("Final synthesis")
     );
+    // Without agent text from this turn, the final step may belong to the previous one.
+    assert_eq!(recover(&init_line).await?.reply, None);
+
+    // A kill can tear the message that woke the agent; the step before it is then no proof.
+    content.push_str(r#"{"type":"SYSTEM_MESSAGE","#);
+    fs::write(&transcript, &content)?;
+    assert_eq!(recover(&interim).await?.reply, None);
+
+    content.push_str(r#""content":"Background task finished"}"#);
+    content.push('\n');
+    fs::write(&transcript, &content)?;
+    assert_eq!(recover(&interim).await?.reply, None);
     Ok(())
 }
 

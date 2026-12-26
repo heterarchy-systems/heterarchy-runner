@@ -317,7 +317,7 @@ async fn pump_and_reclaim_child(
                 break;
             }
             () = sleep_until_some(agy_idle_deadline) => {
-                if let Some(idle_ms) = agy_watchdog.on_idle_deadline(&mut feed).await {
+                if let Some(idle_ms) = agy_watchdog.on_idle_deadline(timing, &mut feed).await {
                     termination = Some(TerminationReason::AgyBackgroundIdleStall { idle_ms });
                     break;
                 }
@@ -346,7 +346,7 @@ async fn pump_and_reclaim_child(
                 Ok(n) => {
                     let accepted = append_capped(&mut stderr, &err_chunk[..n], MAX_CLI_STDERR_BYTES);
                     leader_poll.restart(LEADER_POLL_INITIAL_INTERVAL);
-                    agy_watchdog.on_stderr_bytes(accepted, &mut feed).await;
+                    agy_watchdog.on_stderr_bytes(accepted);
                     if accepted.len() < n {
                         stderr_truncated = true;
                         termination = Some(TerminationReason::OutputLimit);

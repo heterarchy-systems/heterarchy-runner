@@ -26,7 +26,7 @@ pub(super) enum WarmTurnFailure {
         stdout_truncated: bool,
         stderr_truncated: bool,
     },
-    /// AGY had already finished the reply when the turn timed out. The child still owes that
+    /// AGY had already finished the reply when Runner stopped the turn. The child still owes that
     /// turn's `result`, which would end the next turn early.
     Recovered(Box<CliRunResponse>),
 }
@@ -104,11 +104,9 @@ async fn run_stream_json_turn(
             stdout_truncated,
             stderr_truncated,
         }) => {
-            let recovered = if matches!(reason, TerminationReason::TimedOut { .. }) {
-                let note = "agy root turn completed prior to runner timeout".to_owned();
-                output.recover_agy(request, &meta, note).await
-            } else {
-                None
+            let recovered = match reason.agy_recovery_note() {
+                Some(note) => output.recover_agy(request, &meta, note).await,
+                None => None,
             };
             Err(recovered.map_or(
                 WarmTurnFailure::Terminated {

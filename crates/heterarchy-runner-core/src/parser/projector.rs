@@ -5,8 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value};
 
 use super::agy_transcript::{
-    AgyDirs, measure_agy_task_log_bytes, read_agy_conversation_thinking,
-    read_agy_terminal_planner_reply, read_conversation,
+    AgyDirs, measure_agy_task_log_bytes, read_agy_conversation_thinking, read_conversation,
 };
 use super::providers::claude_content_blocks;
 use super::{ReasoningLog, contains_any, extract_reasoning_summary, into_object, string_field};
@@ -108,7 +107,6 @@ struct AgyProjectorState {
     seen_tool_steps: HashSet<i64>,
     /// Trailing window of the streamed reply; empty until the first delta arrives.
     streamed_reply: String,
-    has_reply: bool,
 }
 
 #[derive(Debug)]
@@ -203,24 +201,6 @@ impl LiveCliStreamProjector {
             ..live_event("step_update", THINKING_ACTION, &self.reasoning)
         });
         (event, advanced)
-    }
-
-    /// Return whether an `agy` run already produced a substantive assistant reply
-    /// via stdout events or a terminal `PLANNER_RESPONSE` in `transcript.jsonl`.
-    pub(crate) async fn check_agy_reply_ready(&mut self) -> bool {
-        let ProviderProjectorState::Agy(agy) = &mut self.state else {
-            return false;
-        };
-        agy.has_reply = agy.has_reply
-            || read_conversation(
-                agy.conversation_id.as_deref(),
-                &agy.dirs,
-                read_agy_terminal_planner_reply,
-            )
-            .await
-            .flatten()
-            .is_some();
-        agy.has_reply
     }
 
     /// Return the accumulated reasoning summary collected during live streaming.
@@ -354,8 +334,6 @@ async fn project_agy_event(
 
     let mut text_preview = None;
     if action.0 == CliActionKind::Writing {
-        agy.has_reply |=
-            string_field(nested, &["response", "text", "content", "text_delta"]).is_some();
         text_preview = accumulate_agy_writing_text(nested, agy);
         if text_preview.is_none() {
             action = THINKING_ACTION;
@@ -665,7 +643,6 @@ fn accumulate_agy_writing_text(
     if let Some(delta) = nested.get("text_delta").and_then(Value::as_str)
         && !delta.is_empty()
     {
-        agy.has_reply = true;
         agy.streamed_reply.push_str(delta);
         if agy.streamed_reply.len() > 8 * MAX_STREAM_TEXT_PREVIEW_CHARS {
             agy.streamed_reply =

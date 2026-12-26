@@ -305,6 +305,27 @@ pub fn read_process_ledger(state_dir: &Path) -> TestResult<Vec<ActiveProcessLedg
     Ok(serde_json::from_slice(&raw)?)
 }
 
+/// Create the AGY state directory of one conversation with one planner step.
+pub fn write_agy_transcript(
+    home: &Path,
+    conversation: &str,
+    planner: &Value,
+) -> TestResult<PathBuf> {
+    let base = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(conversation)
+        .join(".system_generated");
+    for sub in ["logs", "tasks"] {
+        fs::create_dir_all(base.join(sub))?;
+    }
+    let input = json!({"type": "USER_INPUT", "content": "go"});
+    fs::write(
+        base.join("logs/transcript_full.jsonl"),
+        format!("{input}\n{planner}\n"),
+    )?;
+    Ok(base)
+}
+
 /// CLI mock whose leader and background grandchild both outlive any test unless killed.
 pub struct HangingCli {
     pub bin: PathBuf,

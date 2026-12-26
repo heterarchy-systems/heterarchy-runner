@@ -4,10 +4,9 @@ use serde_json::Value;
 
 use super::state::CodexTurnState;
 use super::{decline_server_request, rpc_error_message, send_rpc};
-use crate::parser::{AgyDirs, CliParsedOutput};
+use crate::parser::CliParsedOutput;
 use crate::process::{
-    ChildProcessMeta, TurnOutput, bounded_stderr_diagnostic, reply_limit_response,
-    settle_parsed_turn,
+    ChildProcessMeta, bounded_stderr_diagnostic, reply_limit_response, settle_parsed_turn,
 };
 use crate::types::{CliRunResponse, MAX_CLI_REPLY_CHARS};
 use crate::warm_session::TurnContext;
@@ -125,10 +124,10 @@ pub(in crate::warm_session) async fn run_codex_rpc_turn(
     }
 
     state.usage.codex_quota_update = proc.codex.take_quota_update();
-    Ok(settle_codex_turn(proc, turn, state, &pump.stderr).await)
+    Ok(settle_codex_turn(proc, turn, state, &pump.stderr))
 }
 
-async fn settle_codex_turn(
+fn settle_codex_turn(
     proc: &LiveWarmProcess,
     turn: TurnContext<'_>,
     state: CodexTurnState,
@@ -157,17 +156,12 @@ async fn settle_codex_turn(
             .diagnostic
             .or_else(|| bounded_stderr_diagnostic(stderr)),
         has_error_event: state.has_error,
+        print_timeout: false,
         terminal_success: state.terminal_success,
         rate_limit: None,
         rate_limit_kind: state.rate_limit_kind,
         usage_receipt,
         provider_session_id: proc.provider_session_id.clone(),
     };
-    let output = TurnOutput {
-        stdout: &[],
-        stderr: &[],
-        agy_dirs: AgyDirs::default(),
-        live_reasoning: None,
-    };
-    settle_parsed_turn(turn.request, &meta, Ok(parsed), output).await
+    settle_parsed_turn(turn.request, &meta, Ok(parsed), &[], None)
 }

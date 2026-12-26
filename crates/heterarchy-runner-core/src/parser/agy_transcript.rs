@@ -1,6 +1,6 @@
 //! Antigravity (`agy`) `transcript.jsonl` thinking tailing, task-log byte
-//! progress sensing, and terminal planner reply recovery. The readers block; async code goes
-//! through [`read_conversation`].
+//! progress sensing, and terminal planner reply recovery from `transcript_full.jsonl`. The
+//! readers block; async code goes through [`read_conversation`].
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -57,10 +57,10 @@ fn conversation_system_dirs(id: Uuid, dirs: &AgyDirs) -> Vec<PathBuf> {
         .collect()
 }
 
-fn open_transcript(id: Uuid, dirs: &AgyDirs) -> Option<File> {
+fn open_transcript(id: Uuid, dirs: &AgyDirs, file_name: &str) -> Option<File> {
     conversation_system_dirs(id, dirs)
         .into_iter()
-        .map(|dir| dir.join("logs").join("transcript.jsonl"))
+        .map(|dir| dir.join("logs").join(file_name))
         .find(|candidate| candidate.is_file())
         .and_then(|path| File::open(path).ok())
 }
@@ -80,7 +80,7 @@ pub(super) fn read_agy_conversation_thinking(
     byte_offset: u64,
     dirs: &AgyDirs,
 ) -> (Vec<String>, u64) {
-    let complete = open_transcript(id, dirs)
+    let complete = open_transcript(id, dirs, "transcript.jsonl")
         .and_then(|file| read_bounded_from(file, byte_offset))
         .and_then(|mut chunk| {
             let last_newline = chunk.iter().rposition(|byte| *byte == b'\n')?;
@@ -114,12 +114,17 @@ pub(super) fn measure_agy_task_log_bytes(id: Uuid, dirs: &AgyDirs) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// Return the reply of the last `PLANNER_RESPONSE` when it is done and awaits no tool call.
+/// Return the reply of the last `PLANNER_RESPONSE` when it is done, awaits no tool call and no
+/// later message woke the agent again. `transcript.jsonl` cuts long replies, so only the full
+/// file counts, and only when its last line is whole: a torn step may be that later message.
 pub(super) fn read_agy_terminal_planner_reply(id: Uuid, dirs: &AgyDirs) -> Option<String> {
-    let file = open_transcript(id, dirs)?;
+    let file = open_transcript(id, dirs, "transcript_full.jsonl")?;
     let len = file.metadata().map_or(0, |meta| meta.len());
     let offset = len.saturating_sub(MAX_TRANSCRIPT_READ_BYTES);
     let chunk = read_bounded_from(file, offset)?;
+    if !chunk.ends_with(b"\n") {
+        return None;
+    }
     let complete = if offset > 0 {
         &chunk[chunk.iter().position(|byte| *byte == b'\n')? + 1..]
     } else {
@@ -129,7 +134,7 @@ pub(super) fn read_agy_terminal_planner_reply(id: Uuid, dirs: &AgyDirs) -> Optio
     let mut latest_reply = None;
     for obj in json_objects(complete) {
         match obj.get("type").and_then(Value::as_str) {
-            Some("USER_INPUT") => latest_reply = None,
+            Some("USER_INPUT" | "SYSTEM_MESSAGE") => latest_reply = None,
             Some("PLANNER_RESPONSE") => {
                 let done = obj
                     .get("status")

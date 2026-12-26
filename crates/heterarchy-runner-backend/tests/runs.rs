@@ -19,7 +19,7 @@ use support::sse::stream_run;
 use support::{
     HangingCli, TestResult, TestServer, assert_all_die, assert_refused, cancel_run,
     loopback_test_config, post_run_json, put_cli_config, read_pid_file, read_process_ledger,
-    run_body, wait_for_files, wait_for_pid_death,
+    run_body, wait_for_files, wait_for_pid_death, write_agy_transcript,
 };
 
 fn status_and_code(response: &CliRunResponse) -> (ExecutionStatus, Option<CliErrorCode>) {
@@ -537,31 +537,14 @@ async fn prompts_over_100_kib_go_through_stdin_without_pipe_deadlock() -> TestRe
 
 async fn start_agy_idle_server(
     home: &Path,
-    idle_after_response_ms: u64,
     idle_stall_ms: u64,
+    idle_cap_ms: u64,
 ) -> TestResult<TestServer> {
     let mut config = loopback_test_config(2)?;
     config.home_override = Some(home.to_path_buf());
-    config.timing.idle_after_response = Duration::from_millis(idle_after_response_ms);
     config.timing.idle_stall = Duration::from_millis(idle_stall_ms);
+    config.timing.idle_cap = Duration::from_millis(idle_cap_ms);
     TestServer::start_with_config(config).await
-}
-
-/// Create the AGY state directory of one conversation with a finished planner step.
-fn write_agy_transcript(home: &Path, conversation: &str, planner: &Value) -> TestResult<PathBuf> {
-    let base = home
-        .join(".gemini/antigravity-cli/brain")
-        .join(conversation)
-        .join(".system_generated");
-    for sub in ["logs", "tasks"] {
-        fs::create_dir_all(base.join(sub))?;
-    }
-    let input = json!({"type": "USER_INPUT", "content": "go"});
-    fs::write(
-        base.join("logs/transcript.jsonl"),
-        format!("{input}\n{planner}\n"),
-    )?;
-    Ok(base)
 }
 
 async fn agy_idle_run(
@@ -596,7 +579,7 @@ async fn agy_idle_watchdog_recovers_a_finished_reply_or_times_out_a_stall() -> T
         &format!(
             r#"#!/bin/sh
 idle() {{
-  printf '{{"event":"init","conversation_id":"%s"}}\n' "$1"
+  printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_type":"agent_response","response":"Interim text"}}}}\n' "$1"
   printf 'root agent idle; waiting for 1 background task(s) to finish\n' >&2
 }}
 case "$*" in
@@ -610,7 +593,7 @@ printf '{{"event":"result","conversation_id":"{stalled}","result":{{"status":"SU
             dir = dir.path().display()
         ),
     )?;
-    let server = start_agy_idle_server(dir.path(), 150, 450).await?;
+    let server = start_agy_idle_server(dir.path(), 450, 3_000).await?;
 
     for (prompt, expected, reply, diagnostic) in [
         (
@@ -646,12 +629,82 @@ printf '{{"event":"result","conversation_id":"{stalled}","result":{{"status":"SU
 }
 
 #[tokio::test]
-async fn agy_idle_deadline_extends_only_while_task_logs_grow() -> TestResult {
-    let dir = TempIsolatedCwd::new("heterarchy-http-agy-build-")?;
-    let conversation = "55555555-6666-4777-8888-999999999999";
-    let base = write_agy_transcript(
+async fn agy_reporting_its_own_timeout_never_finishes_a_text_only_turn() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-http-agy-print-timeout-")?;
+    let conversation = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    write_agy_transcript(
         dir.path(),
         conversation,
+        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Waiting for the build"}),
+    )?;
+    let agy = write_executable(
+        dir.path(),
+        "mock-agy-print-timeout",
+        &format!(
+            r#"#!/bin/sh
+printf '{{"event":"init","conversation_id":"{conversation}"}}\n'
+case "$*" in
+  *STDERR*) printf 'print timeout: turn in progress, 1 background task(s) still running\n' >&2; exit 3 ;;
+  *RESULT*)
+    printf 'network notice\n' >&2
+    printf '{{"event":"result","conversation_id":"{conversation}","result":{{"status":"SUCCESS","response":"Waiting for the build","finished_reason":"print_timeout"}}}}\n'
+    exit 0 ;;
+  *QUOTA*)
+    printf '{{"event":"result","conversation_id":"{conversation}","result":{{"status":"ERROR","error_code":"QUOTA_EXHAUSTED","error":"Model quota exhausted","retry_after_seconds":90,"finished_reason":"print_timeout"}}}}\n'
+    exit 0 ;;
+esac
+printf '{{"event":"error","message":"print timeout: turn in progress"}}\n'
+sleep 30
+"#
+        ),
+    )?;
+    let mut config = loopback_test_config(2)?;
+    config.home_override = Some(dir.path().to_path_buf());
+    let server = TestServer::start_with_config(config).await?;
+    let timed_out = (ExecutionStatus::Failed, Some(CliErrorCode::CliTimeout));
+    let quota = (
+        ExecutionStatus::Unavailable,
+        Some(CliErrorCode::CliQuotaExhausted),
+    );
+    for (prompt, expected, retry_after_sec, exit_code) in [
+        ("STDERR", timed_out, None, 3),
+        ("RESULT", timed_out, None, 0),
+        ("QUOTA", quota, Some(90), 0),
+        ("HANG", timed_out, None, 128 + 15),
+    ] {
+        let mut body = run_body(&format!("agy-{prompt}"), "agy", &agy, prompt);
+        body["timeout_ms"] = json!(2_000);
+        let response = post_run_json(server.addr, body).await?;
+        assert_eq!(status_and_code(&response), expected, "{prompt}");
+        assert_eq!(
+            response
+                .rate_limit
+                .and_then(|detail| detail.retry_after_sec),
+            retry_after_sec
+        );
+        assert_eq!(
+            (response.exit_code, response.reply),
+            (Some(exit_code), None)
+        );
+    }
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_idle_deadline_extends_only_while_task_logs_grow() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-http-agy-build-")?;
+    let building = "55555555-6666-4777-8888-999999999999";
+    let hanging = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    // A text-only step is no reason to stop early: the background task may wake the agent.
+    let build_state = write_agy_transcript(
+        dir.path(),
+        building,
+        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Waiting for the build"}),
+    )?;
+    let hang_state = write_agy_transcript(
+        dir.path(),
+        hanging,
         &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Running build", "tool_calls": [{"name": "run_command"}]}),
     )?;
     let agy = write_executable(
@@ -659,26 +712,42 @@ async fn agy_idle_deadline_extends_only_while_task_logs_grow() -> TestResult {
         "mock-agy-build",
         &format!(
             r#"#!/bin/sh
-log="{}"
-printf '{{"event":"init","conversation_id":"{conversation}"}}\n'
+case "$*" in
+  *HANG* | *CHATTY* | *THINKING*) id={hanging}; log="{}" ;;
+  *) id={building}; log="{}" ;;
+esac
+printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_type":"agent_response","response":"Waiting for the build"}}}}\n' "$id"
 printf 'root agent idle; waiting for 1 background task(s) to finish\n' >&2
+case "$*" in *CHATTY*) for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.3; printf 'GET / 200\n' >> "$log"; done ;; esac
+case "$*" in *THINKING*) sleep 0.2; printf '%s\n' '{{"type":"PLANNER_RESPONSE","thinking":"Late thinking"}}' > "{}"; sleep 6 ;; esac
 sleep 0.65; printf 'Compiling crate 1/3...\n' >> "$log"
 case "$*" in *HANG*) sleep 10; exit 0 ;; esac
 sleep 0.65; printf 'Signing app bundle...\n' >> "$log"
 sleep 0.45
-printf '{{"event":"result","conversation_id":"{conversation}","result":{{"status":"SUCCESS","response":"Packaged"}}}}\n'
+printf '{{"event":"result","conversation_id":"{building}","result":{{"status":"SUCCESS","response":"Packaged"}}}}\n'
 "#,
-            base.join("tasks/task-1.log").display()
+            hang_state.join("tasks/task-1.log").display(),
+            build_state.join("tasks/task-1.log").display(),
+            hang_state.join("logs/transcript.jsonl").display()
         ),
     )?;
-    let server = start_agy_idle_server(dir.path(), 150, 1_150).await?;
+    let server = start_agy_idle_server(dir.path(), 1_150, 3_000).await?;
     let (built, _) = agy_idle_run(server.addr, &agy, "BUILD").await?;
     assert_eq!(built.reply.as_deref(), Some("Packaged"));
-    let (hung, _) = agy_idle_run(server.addr, &agy, "HANG").await?;
-    assert_eq!(
-        status_and_code(&hung),
-        (ExecutionStatus::Failed, Some(CliErrorCode::CliTimeout))
-    );
+    // CHATTY logs for 6 s and would then finish: only the cap can stop it before that. THINKING
+    // writes its thinking after the idle marker and finishes too, unless the wait is still armed.
+    for prompt in ["HANG", "CHATTY", "THINKING"] {
+        let (stopped, _) = agy_idle_run(server.addr, &agy, prompt).await?;
+        assert_eq!(
+            status_and_code(&stopped),
+            (ExecutionStatus::Failed, Some(CliErrorCode::CliTimeout)),
+            "{prompt}"
+        );
+        assert_contains_all(
+            stopped.diagnostic.as_deref().unwrap_or_default(),
+            &["agy halted on stalled background task(s)"],
+        );
+    }
     server.stop().await;
     Ok(())
 }

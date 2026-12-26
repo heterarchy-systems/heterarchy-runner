@@ -102,7 +102,8 @@ impl<'a> TurnPump<'a> {
         proc: &mut LiveWarmProcess,
     ) -> Result<Vec<u8>, TurnStop> {
         loop {
-            let agy_idle_deadline = self.agy_watchdog.idle_deadline(self.turn.options.timing);
+            let timing = self.turn.options.timing;
+            let agy_idle_deadline = self.agy_watchdog.idle_deadline(timing);
             tokio::select! {
                 biased;
                 () = self.turn.cancel_token.cancelled() => {
@@ -110,7 +111,7 @@ impl<'a> TurnPump<'a> {
                 }
                 reason = self.deadlines.expired() => return Err(TurnStop::terminated(reason)),
                 () = sleep_until_some(agy_idle_deadline) => {
-                    if let Some(idle_ms) = self.agy_watchdog.on_idle_deadline(&mut self.feed).await {
+                    if let Some(idle_ms) = self.agy_watchdog.on_idle_deadline(timing, &mut self.feed).await {
                         return Err(TurnStop::terminated(
                             TerminationReason::AgyBackgroundIdleStall { idle_ms },
                         ));
@@ -136,7 +137,7 @@ impl<'a> TurnPump<'a> {
                     Ok(n) => {
                         let accepted =
                             append_capped(&mut self.stderr, &self.err_chunk[..n], MAX_CLI_STDERR_BYTES);
-                        self.agy_watchdog.on_stderr_bytes(accepted, &mut self.feed).await;
+                        self.agy_watchdog.on_stderr_bytes(accepted);
                         if accepted.len() < n {
                             return Err(TurnStop::STDERR_LIMIT);
                         }

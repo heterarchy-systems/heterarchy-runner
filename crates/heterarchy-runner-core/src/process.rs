@@ -55,8 +55,8 @@ pub(crate) const LEADER_POLL_INITIAL_INTERVAL: Duration = Duration::from_millis(
 pub(crate) const LEADER_POLL_MAX_INTERVAL: Duration = Duration::from_millis(2_000);
 const AGY_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(800);
 const DEFAULT_TERMINATION_GRACE: Duration = Duration::from_millis(500);
-const DEFAULT_AGY_IDLE_AFTER_RESPONSE: Duration = Duration::from_secs(10);
 const DEFAULT_AGY_IDLE_STALL: Duration = Duration::from_mins(15);
+const DEFAULT_AGY_IDLE_CAP: Duration = Duration::from_mins(60);
 pub(crate) const READ_CHUNK_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_LINE_BUFFER_BYTES: usize = 256 * 1024;
 
@@ -88,8 +88,10 @@ impl ProcessLedgerSink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChildTimingConfig {
     pub termination_grace: Duration,
-    pub idle_after_response: Duration,
+    /// How long an idle AGY turn may go without progress.
     pub idle_stall: Duration,
+    /// How long log or transcript growth may keep an AGY turn waiting, counted from when it went idle.
+    pub idle_cap: Duration,
     pub first_event_timeout: Option<Duration>,
 }
 
@@ -97,8 +99,8 @@ impl Default for ChildTimingConfig {
     fn default() -> Self {
         Self {
             termination_grace: DEFAULT_TERMINATION_GRACE,
-            idle_after_response: DEFAULT_AGY_IDLE_AFTER_RESPONSE,
             idle_stall: DEFAULT_AGY_IDLE_STALL,
+            idle_cap: DEFAULT_AGY_IDLE_CAP,
             first_event_timeout: None,
         }
     }
@@ -151,6 +153,20 @@ pub(crate) enum TerminationReason {
 }
 
 impl TerminationReason {
+    /// Diagnostic of an AGY reply that was already final at this stop; `None` when the stop
+    /// allows no recovery.
+    pub(crate) fn agy_recovery_note(self) -> Option<String> {
+        match self {
+            Self::AgyBackgroundIdleStall { idle_ms } => Some(format!(
+                "agy root turn completed; terminated stalled background task(s) after {idle_ms}ms idle grace"
+            )),
+            Self::TimedOut { .. } => {
+                Some("agy root turn completed prior to runner timeout".to_owned())
+            }
+            Self::Cancelled | Self::FirstEventTimedOut { .. } | Self::OutputLimit => None,
+        }
+    }
+
     /// Map to the terminal error code and diagnostic, preferring captured `stderr` text.
     pub(crate) fn failure(self, stderr: Option<String>) -> (CliErrorCode, String) {
         match self {

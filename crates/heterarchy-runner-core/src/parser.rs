@@ -65,6 +65,8 @@ pub struct CliParsedOutput {
     pub events: Vec<CliEventMetadata>,
     pub diagnostic: Option<String>,
     pub has_error_event: bool,
+    /// The CLI reported that its own time limit cut the answer off.
+    pub print_timeout: bool,
     pub terminal_success: bool,
     pub rate_limit: Option<CliRateLimitDetail>,
     pub rate_limit_kind: Option<ObservedRateLimitKind>,
@@ -74,7 +76,7 @@ pub struct CliParsedOutput {
 
 /// Identify CLI timeout errors (e.g. `agy --print-timeout`) from diagnostic output.
 #[must_use]
-pub(crate) fn is_timeout_diagnostic(diagnostic: Option<&str>) -> bool {
+fn is_timeout_diagnostic(diagnostic: Option<&str>) -> bool {
     diagnostic.is_some_and(|text| contains_any(&text.to_ascii_lowercase(), &TIMEOUT_MARKERS))
 }
 

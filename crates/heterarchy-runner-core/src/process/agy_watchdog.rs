@@ -9,11 +9,16 @@ use crate::types::CliProvider;
 
 const AGY_BACKGROUND_IDLE_MARKER: &[u8] = b"root agent idle; waiting ";
 
+/// One idle period of the root agent.
+struct IdleWait {
+    since: Instant,
+    last_progress: Instant,
+}
+
 pub(crate) struct AgyIdleWatchdog {
     poll_interval: Option<Interval>,
     stderr_pending_line: Vec<u8>,
-    idle_since: Option<Instant>,
-    reply_ready: bool,
+    idle: Option<IdleWait>,
 }
 
 impl AgyIdleWatchdog {
@@ -27,8 +32,7 @@ impl AgyIdleWatchdog {
         Self {
             poll_interval,
             stderr_pending_line: Vec::new(),
-            idle_since: None,
-            reply_ready: false,
+            idle: None,
         }
     }
 
@@ -43,68 +47,53 @@ impl AgyIdleWatchdog {
     }
 
     pub(crate) fn idle_deadline(&self, timing: ChildTimingConfig) -> Option<Instant> {
-        let budget = if self.reply_ready {
-            timing.idle_after_response
-        } else {
-            timing.idle_stall
-        };
-        self.idle_since.map(|since| since + budget)
+        self.idle
+            .as_ref()
+            .map(|idle| (idle.last_progress + timing.idle_stall).min(idle.since + timing.idle_cap))
     }
 
     pub(crate) fn on_stdout_bytes(&mut self, bytes: &[u8]) {
         if !bytes.trim_ascii().is_empty() {
-            self.mark_active();
+            self.idle = None;
         }
     }
 
-    pub(crate) async fn on_stderr_bytes(&mut self, accepted: &[u8], feed: &mut LiveFeed<'_>) {
+    pub(crate) fn on_stderr_bytes(&mut self, accepted: &[u8]) {
         let Some(poll_interval) = self.poll_interval.as_mut() else {
             return;
         };
-        if scan_stderr_for_agy_idle(accepted, &mut self.stderr_pending_line)
-            && self.idle_since.is_none()
+        if scan_stderr_for_agy_idle(accepted, &mut self.stderr_pending_line) && self.idle.is_none()
         {
-            self.idle_since = Some(Instant::now());
-            self.reply_ready = feed.agy_reply_ready().await;
+            let now = Instant::now();
+            self.idle = Some(IdleWait {
+                since: now,
+                last_progress: now,
+            });
             poll_interval.reset();
         }
     }
 
     pub(crate) async fn on_poll_tick(&mut self, feed: &mut LiveFeed<'_>) {
-        let (projected, advanced) = feed.poll_transcript().await;
-        if projected {
-            self.mark_active();
-        } else if advanced && self.idle_since.is_some() {
-            self.refresh_idle(feed).await;
+        // The final step's thinking is often read only after the idle marker, so it must not
+        // clear the wait: no second marker would arm it again.
+        if feed.poll_transcript().await
+            && let Some(idle) = self.idle.as_mut()
+        {
+            idle.last_progress = Instant::now();
         }
     }
 
-    /// Re-check progress at the idle deadline; returns the idle milliseconds on a real stall.
-    pub(crate) async fn on_idle_deadline(&mut self, feed: &mut LiveFeed<'_>) -> Option<u64> {
-        let (projected, advanced) = feed.poll_transcript().await;
-        if projected {
-            self.mark_active();
-            return None;
-        }
-        if advanced && !self.reply_ready {
-            self.refresh_idle(feed).await;
-            return None;
-        }
-        Some(self.idle_since.map_or(0, |since| {
-            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
-        }))
-    }
-
-    fn mark_active(&mut self) {
-        self.idle_since = None;
-        self.reply_ready = false;
-    }
-
-    async fn refresh_idle(&mut self, feed: &mut LiveFeed<'_>) {
-        self.reply_ready = feed.agy_reply_ready().await;
-        if !self.reply_ready {
-            self.idle_since = Some(Instant::now());
-        }
+    /// Re-check progress at the idle deadline; returns the idle milliseconds when the wait is
+    /// really over.
+    pub(crate) async fn on_idle_deadline(
+        &mut self,
+        timing: ChildTimingConfig,
+        feed: &mut LiveFeed<'_>,
+    ) -> Option<u64> {
+        self.on_poll_tick(feed).await;
+        let expired = self.idle_deadline(timing)? <= Instant::now();
+        let idle_for = self.idle.as_ref()?.since.elapsed();
+        expired.then(|| u64::try_from(idle_for.as_millis()).unwrap_or(u64::MAX))
     }
 }
 

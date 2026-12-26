@@ -4,6 +4,7 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use heterarchy_runner_backend::RuntimeStateMode;
 use heterarchy_runner_core::{
@@ -16,7 +17,8 @@ use support::scripts::{AGY_WARM, write_executable};
 use support::sse::SseClient;
 use support::{
     TestResult, TestServer, assert_all_die, cancel_run, get_ok, is_pid_alive, loopback_test_config,
-    post_run_json, read_process_ledger, run_body, wait_for_pid_death,
+    post_run_json, read_pid_file, read_process_ledger, run_body, wait_for_pid_death,
+    write_agy_transcript,
 };
 
 const CLAUDE_WARM: &str = r#"#!/bin/sh
@@ -213,20 +215,28 @@ async fn second_turn_reuses_the_live_process_for_every_provider() -> TestResult 
     Ok(())
 }
 
-/// Shows its reply first; after a `LATE_RESULT` prompt it owes the `result` for a long time.
+/// Shows interim text first; after a `LATE_RESULT` prompt it owes the `result` for a long time.
 const AGY_LATE_RESULT: &str = r#"#!/bin/sh
 while IFS= read -r line; do
-  printf '{"event":"step_update","conversation_id":"conv-late","step_update":{"step_type":"agent_response","response":"agy-pid=%s"}}\n' "$$"
+  printf '{"event":"step_update","conversation_id":"88888888-9999-4aaa-8bbb-cccccccccccc","step_update":{"step_type":"agent_response","response":"agy-pid=%s"}}\n' "$$"
   case "$line" in *LATE_RESULT*) sleep 60 ;; esac
-  printf '{"event":"result","conversation_id":"conv-late","result":{"status":"SUCCESS"}}\n'
+  printf '{"event":"result","conversation_id":"88888888-9999-4aaa-8bbb-cccccccccccc","result":{"status":"SUCCESS"}}\n'
 done
 "#;
 
 #[tokio::test]
 async fn recovered_agy_timeout_reclaims_the_child_that_still_owes_a_result() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-warm-recovered-")?;
+    let conversation = "88888888-9999-4aaa-8bbb-cccccccccccc";
+    write_agy_transcript(
+        dir.path(),
+        conversation,
+        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Final answer"}),
+    )?;
     let agy = write_executable(dir.path(), "mock-agy", AGY_LATE_RESULT)?;
-    let server = TestServer::start(2).await?;
+    let mut config = loopback_test_config(2)?;
+    config.home_override = Some(dir.path().to_path_buf());
+    let server = TestServer::start_with_config(config).await?;
 
     let mut late = warm_body("late-1", "agy", &agy, "late");
     late["prompt"] = json!("LATE_RESULT");
@@ -234,8 +244,8 @@ async fn recovered_agy_timeout_reclaims_the_child_that_still_owes_a_result() -> 
     let recovered = post_run_json(server.addr, late).await?;
     let first_pid = pid_of(&recovered)?;
     assert_eq!(recovered.execution_status, ExecutionStatus::Completed);
-    assert_eq!(recovered.reply, Some(format!("agy-pid={first_pid}")));
-    assert_eq!(recovered.provider_session_id.as_deref(), Some("conv-late"));
+    assert_eq!(recovered.reply.as_deref(), Some("Final answer"));
+    assert_eq!(recovered.provider_session_id.as_deref(), Some(conversation));
     assert_eq!(
         recovered.process_reclamation,
         ProcessReclamationOutcome::Reaped
@@ -246,6 +256,80 @@ async fn recovered_agy_timeout_reclaims_the_child_that_still_owes_a_result() -> 
     let next_pid = pid_of(&next)?;
     assert!(!next.warm_hit && next_pid != first_pid);
     assert_eq!(next.reply, Some(format!("agy-pid={next_pid}")));
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_agy_idle_stall_recovers_only_a_final_reply() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-warm-idle-")?;
+    let finished = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+    let pending = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
+    write_agy_transcript(
+        dir.path(),
+        finished,
+        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Final answer"}),
+    )?;
+    write_agy_transcript(
+        dir.path(),
+        pending,
+        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Running build", "tool_calls": [{"name": "run_command"}]}),
+    )?;
+    let agy = write_executable(
+        dir.path(),
+        "mock-agy",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in *FINISHED*) id={finished} ;; *) id={pending} ;; esac
+  sleep 60 & echo $! > "{}/$id.pid"
+  printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_type":"agent_response","response":"Interim text"}}}}\n' "$id"
+  printf 'root agent idle; waiting for 1 background task(s) to finish\n' >&2
+done
+"#,
+            dir.path().display()
+        ),
+    )?;
+    let mut config = loopback_test_config(2)?;
+    config.home_override = Some(dir.path().to_path_buf());
+    config.timing.idle_stall = Duration::from_millis(450);
+    let server = TestServer::start_with_config(config).await?;
+
+    for (prompt, conversation, status, code, reply) in [
+        (
+            "FINISHED",
+            finished,
+            ExecutionStatus::Completed,
+            None,
+            Some("Final answer"),
+        ),
+        (
+            "PENDING",
+            pending,
+            ExecutionStatus::Failed,
+            Some(CliErrorCode::CliTimeout),
+            None,
+        ),
+    ] {
+        let mut body = warm_body(prompt, "agy", &agy, prompt);
+        body["prompt"] = json!(prompt);
+        body["timeout_ms"] = json!(15_000);
+        let response = post_run_json(server.addr, body).await?;
+        assert_eq!(
+            (response.execution_status, response.error_code),
+            (status, code),
+            "{prompt}"
+        );
+        assert_eq!(response.reply.as_deref(), reply);
+        let diagnostic = response.diagnostic.as_deref().unwrap_or_default();
+        assert!(diagnostic.contains("stalled background task(s)"));
+        assert_eq!(
+            response.process_reclamation,
+            ProcessReclamationOutcome::Reaped
+        );
+        let task = read_pid_file(&dir.path().join(format!("{conversation}.pid")))?;
+        assert_all_die(&[pid_of(&response)?, task]).await;
+    }
     server.stop().await;
     Ok(())
 }

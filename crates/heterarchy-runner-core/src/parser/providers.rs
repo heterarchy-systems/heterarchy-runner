@@ -121,6 +121,7 @@ pub(crate) fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, Reply
         events,
         diagnostic,
         has_error_event,
+        print_timeout: false,
         terminal_success,
         rate_limit: rate_limit_signal.detail,
         rate_limit_kind: rate_limit_signal.kind,
@@ -139,6 +140,7 @@ struct AgyParseState {
     diagnostic: Option<String>,
     events: Vec<CliEventMetadata>,
     has_error_event: bool,
+    print_timeout: bool,
     terminal_success: bool,
     rate_limit_signal: ObservedRateLimitSignal,
     usage: UsageReceiptAccumulator,
@@ -205,15 +207,38 @@ impl AgyParseState {
         let result_status = string_field(result_obj, &["status"])
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let finished_reasons = [result_obj, event].map(|obj| {
+            string_field(obj, &["finished_reason"])
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        });
+        // The reasons `agy` gives for cutting an answer off; any other one is a normal end.
+        self.print_timeout |= finished_reasons
+            .iter()
+            .any(|reason| reason == "print_timeout");
+        let cut_off = finished_reasons
+            .iter()
+            .find(|reason| matches!(reason.as_str(), "print_timeout" | "interrupted" | "error"))
+            .map(|reason| format!("agy cut the answer off: {reason}"));
+        if cut_off.is_none()
+            && let Some(reason) = finished_reasons.iter().find(|reason| !reason.is_empty())
+        {
+            let finished_reason = truncate_prefix_chars(reason, 80);
+            tracing::warn!(
+                ?finished_reason,
+                "agy result has an unknown finished_reason; treating it as a normal end"
+            );
+        }
         let error_text = extract_diagnostic_str(result_obj);
         if error_text.is_some()
+            || cut_off.is_some()
             || matches!(
                 result_status.as_str(),
                 "failed" | "error" | "cancelled" | "incomplete"
             )
         {
             self.has_error_event = true;
-            self.diagnostic = error_text.or_else(|| self.diagnostic.take());
+            self.diagnostic = error_text.or_else(|| self.diagnostic.take()).or(cut_off);
             self.rate_limit_signal.merge(observe_rate_limit_json(event));
         } else if self.reply.is_some()
             || (result_status == "success"
@@ -239,8 +264,10 @@ pub(crate) async fn parse_agy_output(
     parse_agy_output_inner(stdout, dirs, false).await
 }
 
-/// Extract `agy` output after timeout or idle interruption, recovering any
-/// terminal `PLANNER_RESPONSE.content` from `transcript.jsonl`.
+/// Extract `agy` output after timeout or idle interruption. Without a successful `result`,
+/// stdout text may be interim, so the reply is the terminal `PLANNER_RESPONSE.content` of
+/// `transcript_full.jsonl`. It counts only when this turn's stdout carried agent text: a resumed
+/// conversation still ends with the previous turn's reply until the new input is recorded.
 ///
 /// # Errors
 /// Returns [`ReplyLimitExceeded`] if the recovered assistant reply exceeds
@@ -273,12 +300,16 @@ async fn parse_agy_output_inner(
     }
 
     let delta_reply = Some(state.delta_reply).filter(|text| !text.trim().is_empty());
-    let mut reply = state.reply.or(state.step_reply).or(delta_reply);
-    if recover_transcript_reply && reply.is_none() {
-        reply = read_conversation(conversation_id, dirs, read_agy_terminal_planner_reply)
+    let agent_text = state.step_reply.or(delta_reply);
+    let reply = if !recover_transcript_reply || state.terminal_success {
+        state.reply.or(agent_text)
+    } else if agent_text.is_some() {
+        read_conversation(conversation_id, dirs, read_agy_terminal_planner_reply)
             .await
-            .flatten();
-    }
+            .flatten()
+    } else {
+        None
+    };
 
     Ok(CliParsedOutput {
         reply: bounded_reply(reply)?,
@@ -286,6 +317,7 @@ async fn parse_agy_output_inner(
         events: state.events,
         diagnostic: state.diagnostic,
         has_error_event: state.has_error_event,
+        print_timeout: state.print_timeout,
         terminal_success: state.terminal_success,
         rate_limit: state.rate_limit_signal.detail,
         rate_limit_kind: state.rate_limit_signal.kind,
@@ -438,6 +470,7 @@ pub(crate) fn parse_claude_output(stdout: &[u8]) -> Result<CliParsedOutput, Repl
         events: state.events,
         diagnostic: state.diagnostic,
         has_error_event,
+        print_timeout: false,
         terminal_success: state.terminal_success,
         rate_limit: state.rate_limit_signal.detail,
         rate_limit_kind: state.rate_limit_signal.kind,
