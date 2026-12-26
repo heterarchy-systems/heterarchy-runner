@@ -3,6 +3,9 @@
 //! Decouples child CLI execution lifetime from individual HTTP SSE connections
 //! so reconnecting clients can resume cleanly from `since_seq`.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +14,8 @@ use heterarchy_runner_core::{
 };
 use tokio::sync::watch;
 
+use crate::sync::lock_or_recover;
+
 const MAX_RETAINED_COMPLETED_RUN_STREAMS: usize = 128;
 
 /// Next frame yielded by [`RunStreamJournal::poll_next_frame`].
@@ -18,7 +23,7 @@ const MAX_RETAINED_COMPLETED_RUN_STREAMS: usize = 128;
 pub(crate) enum ReplayStep {
     Started(CliRunStartedEvent),
     Live(CliLiveEvent),
-    Final(Box<CliRunResponse>),
+    Final(Arc<CliRunResponse>),
     Closed,
     Pending,
 }
@@ -26,148 +31,105 @@ pub(crate) enum ReplayStep {
 #[derive(Debug, Default)]
 struct RunStreamBuffer {
     started: Option<CliRunStartedEvent>,
+    /// Sequences are contiguous, so a cursor maps to an index without a scan.
     events: VecDeque<CliLiveEvent>,
     next_seq: u64,
-    final_response: Option<CliRunResponse>,
+    final_response: Option<Arc<CliRunResponse>>,
     closed: bool,
 }
 
-/// Per-run bounded event ring buffer + `watch` version notifier shared by the
+/// Per-run bounded event ring buffer and change notifier shared by the
 /// supervising task and any initial or reconnecting SSE subscribers.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct RunStreamJournal {
     inner: Mutex<RunStreamBuffer>,
-    version_tx: watch::Sender<u64>,
+    changed: watch::Sender<()>,
 }
 
 impl RunStreamJournal {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        let (version_tx, _rx) = watch::channel(0_u64);
-        Self {
-            inner: Mutex::new(RunStreamBuffer::default()),
-            version_tx,
-        }
+    fn update(&self, change: impl FnOnce(&mut RunStreamBuffer)) {
+        change(&mut lock_or_recover(&self.inner));
+        self.changed.send_replace(());
     }
 
     pub(crate) fn record_started(&self, started: CliRunStartedEvent) {
-        {
-            let mut buf = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.started = Some(started);
-        }
-        self.bump_version();
+        self.update(|buf| buf.started = Some(started));
     }
 
     pub(crate) fn record_live(&self, mut event: CliLiveEvent) {
-        {
-            let mut buf = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.next_seq = buf.next_seq.saturating_add(1);
+        self.update(|buf| {
+            buf.next_seq += 1;
             event.sequence = buf.next_seq;
             if buf.events.len() >= MAX_REPLAY_EVENTS_PER_RUN {
                 buf.events.pop_front();
             }
             buf.events.push_back(event);
-        }
-        self.bump_version();
+        });
     }
 
     pub(crate) fn record_final(&self, response: CliRunResponse) {
-        {
-            let mut buf = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.final_response = Some(response);
+        self.update(|buf| {
+            buf.final_response = Some(Arc::new(response));
             buf.closed = true;
-        }
-        self.bump_version();
-    }
-
-    pub(crate) fn close_without_final(&self) {
-        let should_notify = {
-            let mut buf = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if buf.closed {
-                false
-            } else {
-                buf.closed = true;
-                true
-            }
-        };
-        if should_notify {
-            self.bump_version();
-        }
+        });
     }
 
     #[must_use]
-    pub(crate) fn close_guard(self: &Arc<Self>) -> RunStreamCloseGuard {
-        RunStreamCloseGuard {
-            journal: Arc::clone(self),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
-        self.version_tx.subscribe()
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
     }
 
     /// Return the next frame after `cursor_seq` without blocking.
     pub(crate) fn poll_next_frame(
         &self,
-        sent_started: &mut bool,
-        include_started: bool,
+        awaiting_started: &mut bool,
         cursor_seq: &mut u64,
     ) -> ReplayStep {
         let Ok(buf) = self.inner.lock() else {
             return ReplayStep::Closed;
         };
 
-        if include_started
-            && !*sent_started
-            && let Some(started) = &buf.started
-        {
-            *sent_started = true;
+        if *awaiting_started && let Some(started) = &buf.started {
+            *awaiting_started = false;
             return ReplayStep::Started(started.clone());
         }
 
-        if let Some(next_event) = buf.events.iter().find(|evt| evt.sequence > *cursor_seq) {
-            *cursor_seq = next_event.sequence;
-            return ReplayStep::Live(next_event.clone());
+        let first_seq = buf.events.front().map_or(0, |event| event.sequence);
+        let next_index = cursor_seq.saturating_add(1).saturating_sub(first_seq);
+        if let Some(event) = usize::try_from(next_index)
+            .ok()
+            .and_then(|index| buf.events.get(index))
+        {
+            *cursor_seq = event.sequence;
+            return ReplayStep::Live(event.clone());
         }
 
-        if let Some(final_response) = &buf.final_response {
-            return ReplayStep::Final(Box::new(final_response.clone()));
+        match &buf.final_response {
+            Some(response) => ReplayStep::Final(Arc::clone(response)),
+            None if buf.closed => ReplayStep::Closed,
+            None => ReplayStep::Pending,
         }
-
-        if buf.closed {
-            return ReplayStep::Closed;
-        }
-
-        ReplayStep::Pending
-    }
-
-    fn bump_version(&self) {
-        self.version_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 }
 
-/// RAII guard ensuring any attached SSE replay subscribers are woken and closed
-/// if the supervising task exits without calling [`RunStreamJournal::record_final`].
-pub(crate) struct RunStreamCloseGuard {
+/// Ends a run's stream when its supervising task exits, even by panic: subscribers are closed and
+/// the journal joins the bounded retention ring.
+pub(crate) struct RunStreamGuard {
+    run_id: String,
     journal: Arc<RunStreamJournal>,
+    streams: Arc<Mutex<RunStreamRegistry>>,
 }
 
-impl Drop for RunStreamCloseGuard {
+impl RunStreamGuard {
+    pub(crate) const fn journal(&self) -> &Arc<RunStreamJournal> {
+        &self.journal
+    }
+}
+
+impl Drop for RunStreamGuard {
     fn drop(&mut self) {
-        self.journal.close_without_final();
+        self.journal.update(|buf| buf.closed = true);
+        lock_or_recover(&self.streams).retain_completed(&self.run_id, &self.journal);
     }
 }
 
@@ -179,23 +141,34 @@ pub(crate) struct RunStreamRegistry {
 }
 
 impl RunStreamRegistry {
-    pub(crate) fn register(&mut self, run_id: &str) -> Arc<RunStreamJournal> {
-        let journal = Arc::new(RunStreamJournal::new());
-        self.streams.insert(run_id.to_owned(), Arc::clone(&journal));
-        self.completed_order.retain(|id| id != run_id);
-        journal
+    pub(crate) fn register(registry: &Arc<Mutex<Self>>, run_id: &str) -> RunStreamGuard {
+        let journal = Arc::new(RunStreamJournal::default());
+        let mut this = lock_or_recover(registry);
+        this.streams.insert(run_id.to_owned(), Arc::clone(&journal));
+        this.completed_order.retain(|id| id != run_id);
+        RunStreamGuard {
+            run_id: run_id.to_owned(),
+            journal,
+            streams: Arc::clone(registry),
+        }
     }
 
-    pub(crate) fn mark_completed(&mut self, run_id: &str) {
-        if !self.streams.contains_key(run_id) {
+    /// Queue a finished journal for eviction, unless a retry already registered its own under
+    /// the same run id.
+    fn retain_completed(&mut self, run_id: &str, journal: &Arc<RunStreamJournal>) {
+        if !self
+            .streams
+            .get(run_id)
+            .is_some_and(|registered| Arc::ptr_eq(registered, journal))
+        {
             return;
         }
         self.completed_order.retain(|id| id != run_id);
         self.completed_order.push_back(run_id.to_owned());
-        while self.completed_order.len() > MAX_RETAINED_COMPLETED_RUN_STREAMS {
-            if let Some(oldest) = self.completed_order.pop_front() {
-                self.streams.remove(&oldest);
-            }
+        if self.completed_order.len() > MAX_RETAINED_COMPLETED_RUN_STREAMS
+            && let Some(oldest) = self.completed_order.pop_front()
+        {
+            self.streams.remove(&oldest);
         }
     }
 

@@ -140,32 +140,23 @@ impl ModelCatalogPolicy {
         provider: CliProvider,
         model_id: &str,
     ) -> Option<&CatalogModelPolicyEntry> {
-        let stripped = strip_provider_namespace(model_id.trim()).to_ascii_lowercase();
-        let base_no_tag = stripped.split(':').next().unwrap_or(&stripped);
-        let matches_provider =
-            |entry: &CatalogModelPolicyEntry| entry.provider.is_none_or(|p| p == provider);
-
-        if let Some(exact) = self.models.iter().find(|entry| {
-            matches_provider(entry)
-                && strip_provider_namespace(entry.id.trim()).eq_ignore_ascii_case(base_no_tag)
-        }) {
-            return Some(exact);
-        }
-
-        if provider == CliProvider::Agy {
-            for suffix in ["-low", "-medium", "-high", "-xhigh"] {
-                if let Some(prefix) = base_no_tag.strip_suffix(suffix)
-                    && let Some(found) = self.models.iter().find(|entry| {
-                        matches_provider(entry)
-                            && strip_provider_namespace(entry.id.trim())
-                                .eq_ignore_ascii_case(prefix)
-                    })
-                {
-                    return Some(found);
-                }
+        let wanted = strip_provider_namespace(model_id.trim());
+        let wanted = wanted.split(':').next().unwrap_or(wanted);
+        let find = |id: &str| {
+            self.models.iter().find(|entry| {
+                entry.provider.is_none_or(|p| p == provider)
+                    && strip_provider_namespace(entry.id.trim()).eq_ignore_ascii_case(id)
+            })
+        };
+        find(wanted).or_else(|| {
+            if provider != CliProvider::Agy {
+                return None;
             }
-        }
-        None
+            let lowered = wanted.to_ascii_lowercase();
+            ["-low", "-medium", "-high", "-xhigh"]
+                .into_iter()
+                .find_map(|suffix| find(lowered.strip_suffix(suffix)?))
+        })
     }
 }
 
@@ -193,16 +184,12 @@ impl CliConfig {
     #[must_use]
     pub fn redacted_for_http(&self) -> Self {
         Self {
-            codex_path: self.codex_path.clone(),
-            agy_path: self.agy_path.clone(),
-            claude_path: self.claude_path.clone(),
-            excluded_build_root: self.excluded_build_root.clone(),
-            catalog_policy: self.catalog_policy.clone(),
             mcp_servers: self
                 .mcp_servers
                 .iter()
                 .map(McpServerRegistration::redacted)
                 .collect(),
+            ..self.clone()
         }
     }
 }
@@ -229,12 +216,13 @@ pub enum CliLoginState {
 }
 
 /// Availability of provider quota metrics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CliQuotaState {
     /// At least one provider quota window was reported with concrete values.
     Available,
     /// No passive provider quota observation is retained.
+    #[default]
     Unavailable,
     /// The provider CLI is not configured.
     NotConfigured,

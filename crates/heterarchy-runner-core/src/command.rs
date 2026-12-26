@@ -20,10 +20,10 @@ pub(crate) use agy::{
 };
 pub(crate) use claude::{build_claude_mcp_config_json, format_claude_stream_json_turn};
 pub(crate) use codex::codex_sandbox_mode_str;
-pub use env::{build_scrubbed_env_base_from_with_excluded, build_scrubbed_env_from_with_excluded};
+pub use env::build_scrubbed_env_base_from_with_excluded;
+pub(crate) use env::build_scrubbed_env_from_with_excluded;
 pub(crate) use policy::{
-    normalize_agy_model_id_with_policy, normalize_claude_model_id,
-    normalize_reasoning_effect_with_policy,
+    canonical_model_id, normalize_agy_model_id_with_policy, normalize_reasoning_effect_with_policy,
 };
 
 /// Codex-specific launch modifiers forwarded into CLI command synthesis.
@@ -59,17 +59,6 @@ pub(crate) enum ProviderLaunchOptions<'a> {
     Claude(ClaudeLaunchOptions<'a>),
 }
 
-impl ProviderLaunchOptions<'_> {
-    #[must_use]
-    pub(crate) const fn provider(&self) -> CliProvider {
-        match self {
-            Self::Codex(_) => CliProvider::Codex,
-            Self::Agy(_) => CliProvider::Agy,
-            Self::Claude(_) => CliProvider::Claude,
-        }
-    }
-}
-
 /// Borrowed invocation parameters shared across cold and warm CLI command builders.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CliCommandSpec<'a> {
@@ -102,6 +91,33 @@ pub(crate) struct PreparedCliCommand {
     pub prompt_delivery: PromptDelivery,
 }
 
+/// Catalog-resolved launch inputs every provider builder needs.
+struct ResolvedLaunch {
+    model_id: String,
+    effect: String,
+    excluded_roots: Vec<PathBuf>,
+}
+
+impl CliCommandSpec<'_> {
+    fn resolve(&self) -> ResolvedLaunch {
+        let provider = match self.provider_options {
+            ProviderLaunchOptions::Codex(_) => CliProvider::Codex,
+            ProviderLaunchOptions::Agy(_) => CliProvider::Agy,
+            ProviderLaunchOptions::Claude(_) => CliProvider::Claude,
+        };
+        ResolvedLaunch {
+            model_id: canonical_model_id(provider, self.model_id, self.catalog_policy),
+            effect: normalize_reasoning_effect_with_policy(
+                provider,
+                self.model_id,
+                self.effect,
+                self.catalog_policy,
+            ),
+            excluded_roots: policy::existing_excluded_build_roots(self.configured_excluded_root),
+        }
+    }
+}
+
 /// Build the closed CLI execution plan honoring catalog policy clamping, optional
 /// native JSON Schema structured output flags, and optional cold-fallback `--resume`.
 #[must_use]
@@ -109,40 +125,16 @@ pub(crate) fn build_cli_launch_command(
     spec: &CliCommandSpec<'_>,
     prompt: &str,
 ) -> PreparedCliCommand {
-    let provider = spec.provider_options.provider();
-    let reasoning = policy::normalize_reasoning_effect_with_policy(
-        provider,
-        spec.model_id,
-        spec.effect,
-        spec.catalog_policy,
-    );
-    let existing_roots = policy::existing_excluded_build_roots(spec.configured_excluded_root);
-    match spec.provider_options {
+    let resolved = spec.resolve();
+    match &spec.provider_options {
         ProviderLaunchOptions::Codex(opts) => {
-            codex::build_codex_launch_command(spec, &opts, &reasoning, &existing_roots, prompt)
+            codex::build_codex_launch_command(spec, opts, &resolved, prompt)
         }
         ProviderLaunchOptions::Agy(opts) => {
-            let canonical_model =
-                policy::normalize_agy_model_id_with_policy(spec.model_id, spec.catalog_policy);
-            agy::build_agy_launch_command(
-                spec,
-                &opts,
-                &canonical_model,
-                &reasoning,
-                &existing_roots,
-                prompt,
-            )
+            agy::build_agy_launch_command(spec, opts, &resolved, prompt)
         }
         ProviderLaunchOptions::Claude(opts) => {
-            let canonical_model = policy::normalize_claude_model_id(spec.model_id);
-            claude::build_claude_launch_command(
-                spec,
-                &opts,
-                &canonical_model,
-                &reasoning,
-                &existing_roots,
-                prompt,
-            )
+            claude::build_claude_launch_command(spec, opts, &resolved, prompt)
         }
     }
 }
@@ -152,44 +144,19 @@ pub(crate) fn build_cli_launch_command(
 /// `claude -p --input-format stream-json --output-format stream-json --verbose`.
 #[must_use]
 pub(crate) fn build_warm_cli_argv(spec: &CliCommandSpec<'_>) -> Vec<OsString> {
-    let provider = spec.provider_options.provider();
-    let reasoning = policy::normalize_reasoning_effect_with_policy(
-        provider,
-        spec.model_id,
-        spec.effect,
-        spec.catalog_policy,
-    );
-    let existing_roots = policy::existing_excluded_build_roots(spec.configured_excluded_root);
-    match spec.provider_options {
-        ProviderLaunchOptions::Codex(_) => codex::build_codex_warm_argv(spec, &reasoning),
-        ProviderLaunchOptions::Agy(opts) => {
-            let canonical_model =
-                policy::normalize_agy_model_id_with_policy(spec.model_id, spec.catalog_policy);
-            let mut argv = agy::build_agy_base_args(
-                spec,
-                &opts,
-                &canonical_model,
-                &reasoning,
-                &existing_roots,
-                None,
-            );
-            argv.push(OsString::from("--input-format"));
-            argv.push(OsString::from("stream-json"));
-            argv
-        }
+    let resolved = spec.resolve();
+    let mut argv = match &spec.provider_options {
+        ProviderLaunchOptions::Codex(_) => return codex::build_codex_warm_argv(spec, &resolved),
+        // A warm child outlives the turn, so it gets no `--print-timeout`.
+        ProviderLaunchOptions::Agy(opts) => agy::build_agy_base_args(spec, opts, &resolved, None),
         ProviderLaunchOptions::Claude(opts) => {
-            let canonical_model = policy::normalize_claude_model_id(spec.model_id);
-            let mut argv = claude::build_claude_base_args(
-                spec,
-                &opts,
-                &canonical_model,
-                &reasoning,
-                &existing_roots,
-                true,
-            );
-            argv.push(OsString::from("--input-format"));
-            argv.push(OsString::from("stream-json"));
-            argv
+            claude::build_claude_base_args(spec, opts, &resolved, true)
         }
-    }
+    };
+    push_args(&mut argv, ["--input-format", "stream-json"]);
+    argv
+}
+
+fn push_args<const N: usize>(argv: &mut Vec<OsString>, literals: [&str; N]) {
+    argv.extend(literals.map(OsString::from));
 }

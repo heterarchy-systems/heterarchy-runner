@@ -161,9 +161,7 @@ impl UsageReceiptAccumulator {
         if event_type == "turn.completed" {
             if let Some(usage) = event.get("usage").and_then(Value::as_object) {
                 let parsed = parse_usage_object(usage);
-                if !parsed.is_empty() {
-                    self.accumulated_tokens.accumulate(&parsed);
-                }
+                self.accumulated_tokens.accumulate(&parsed);
                 self.set_cost(extract_cost_usd(usage));
             }
             self.set_cost(extract_cost_usd(event));
@@ -290,9 +288,7 @@ impl UsageReceiptAccumulator {
                         && let Some(usage) = message.get("usage").and_then(Value::as_object)
                     {
                         let parsed = parse_usage_object(usage);
-                        if !parsed.is_empty() {
-                            self.accumulated_tokens.accumulate(&parsed);
-                        }
+                        self.accumulated_tokens.accumulate(&parsed);
                     }
                     if let Some(blocks) = message.get("content").and_then(Value::as_array) {
                         for block in blocks.iter().filter_map(Value::as_object) {
@@ -320,9 +316,7 @@ impl UsageReceiptAccumulator {
                         self.set_model_if_absent(Some(model_name.clone()));
                         if let Some(obj) = entry.as_object() {
                             let parsed = parse_usage_object(obj);
-                            if !parsed.is_empty() {
-                                summed.accumulate(&parsed);
-                            }
+                            summed.accumulate(&parsed);
                             if let Some(cost) = extract_cost_usd(obj) {
                                 summed_cost += cost;
                                 saw_cost = true;
@@ -390,9 +384,7 @@ impl UsageReceiptAccumulator {
         context_usage: Option<CodexContextUsage>,
     ) -> Option<CliExecutionUsageReceipt> {
         let mut tokens = self.authoritative_tokens.unwrap_or_default();
-        if !self.accumulated_tokens.is_empty() {
-            tokens.fill_missing_from(&self.accumulated_tokens);
-        }
+        tokens.fill_missing_from(&self.accumulated_tokens);
         let tool_call_count = self
             .tool_call_count
             .max(self.explicit_tool_call_count.unwrap_or(0));

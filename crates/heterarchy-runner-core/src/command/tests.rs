@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::policy::{
-    excluded_build_root_add_dir_args, normalize_agy_model_id_with_policy,
-    normalize_claude_model_id, normalize_reasoning_effect_with_policy,
+    canonical_model_id, excluded_build_root_add_dir_args, normalize_agy_model_id_with_policy,
+    normalize_reasoning_effect_with_policy,
 };
 use super::*;
 use crate::types::{
@@ -103,7 +103,7 @@ fn reasoning_normalization_and_catalog_policy_override() {
         "gpt-oss-120b-medium"
     );
     assert_eq!(
-        normalize_claude_model_id("claude/claude-fable-5-2"),
+        canonical_model_id(CliProvider::Claude, "claude/claude-fable-5-2", None),
         "claude-fable-5-2"
     );
 

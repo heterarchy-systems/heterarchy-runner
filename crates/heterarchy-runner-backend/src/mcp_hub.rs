@@ -9,6 +9,8 @@
 
 mod acl;
 mod dispatch;
+mod probe;
+mod stdio_child;
 mod stdio_slot;
 mod streamable_http;
 mod telemetry;
@@ -19,6 +21,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -31,14 +34,17 @@ use heterarchy_runner_core::{
 use serde_json::Value;
 use thiserror::Error;
 
-pub(crate) use self::dispatch::extract_tools_call_name_hint;
-use self::stdio_slot::{PrewarmedStdioSlot, drain_live_child};
+pub(crate) use self::acl::called_tool_name;
+pub use self::dispatch::ActiveMcpCall;
+pub(crate) use self::probe::unhealthy_probe;
+use self::stdio_slot::{PrewarmedStdioSlot, SlotCall, StdioSlotState, TurnGuard};
 use self::telemetry::RunMcpTelemetryState;
 pub use self::write_fence::{DriverEpochRegistrationError, FreezeWritesCommand};
 use self::write_fence::{RunContextStore, RunFenceStore};
 use crate::mcp_security::{
     McpCapError, McpCapabilityClaims, McpCapabilitySigner, current_epoch_sec,
 };
+use crate::sync::lock_or_recover;
 
 const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -48,10 +54,7 @@ const ZERO_TOOLS_RECEIPT_ERROR: &str =
     "MCP server returned 0 tools (target app/backend may not be running)";
 
 fn format_current_epoch_suffix(current: Option<i64>) -> String {
-    match current {
-        Some(epoch) => format!(" (current {epoch})"),
-        None => String::new(),
-    }
+    current.map_or_else(String::new, |epoch| format!(" (current {epoch})"))
 }
 
 /// Result returned by [`RunnerMcpHub::forward_active_json_rpc`].
@@ -123,6 +126,7 @@ pub struct McpHubRuntimeContext {
 }
 
 /// Process-wide supervisor and Streamable HTTP multiplexer for pre-warmed stdio MCP servers.
+#[derive(Default)]
 pub struct RunnerMcpHub {
     signer: McpCapabilitySigner,
     slots: StdMutex<HashMap<String, Arc<PrewarmedStdioSlot>>>,
@@ -151,27 +155,8 @@ impl fmt::Debug for RunnerMcpHub {
     }
 }
 
-impl Default for RunnerMcpHub {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RunnerMcpHub {
-    /// Construct a new hub with a freshly seeded 256-bit HMAC capability signer.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            signer: McpCapabilitySigner::new(),
-            slots: StdMutex::new(HashMap::new()),
-            run_fences: StdMutex::new(RunFenceStore::default()),
-            run_contexts: StdMutex::new(RunContextStore::default()),
-            active_turns: StdMutex::new(HashMap::new()),
-            run_telemetry: StdMutex::new(HashMap::new()),
-            shutting_down: AtomicBool::new(false),
-        }
-    }
-
+    /// Register the authorization a warm session may use while `activation` stays open.
     #[doc(hidden)]
     pub fn bind_active_turn(
         &self,
@@ -186,10 +171,7 @@ impl RunnerMcpHub {
             return false;
         };
         turns.retain(|_, binding| !binding.activation.is_closed());
-        if turns
-            .get(&session_handle_id)
-            .is_some_and(|binding| !binding.activation.is_closed())
-        {
+        if turns.contains_key(&session_handle_id) {
             return false;
         }
         let claims = McpCapabilityClaims {
@@ -202,12 +184,11 @@ impl RunnerMcpHub {
             exp: context.expires_at_epoch_sec,
             nonce: context.nonce,
         };
-        let server_config_fingerprints = context.server_config_fingerprints;
         turns.insert(
             session_handle_id,
             ActiveMcpTurnBinding {
                 claims,
-                server_config_fingerprints,
+                server_config_fingerprints: context.server_config_fingerprints,
                 activation,
             },
         );
@@ -228,10 +209,7 @@ impl RunnerMcpHub {
     }
 
     pub(crate) fn unbind_active_turn(&self, session_handle_id: &str, generation: u64) {
-        let mut turns = self
-            .active_turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut turns = lock_or_recover(&self.active_turns);
         if turns
             .get(session_handle_id)
             .is_some_and(|binding| binding.activation.generation() == generation)
@@ -275,6 +253,25 @@ impl RunnerMcpHub {
         runtime: &McpHubRuntimeContext,
         ledger_sink: &ProcessLedgerSink,
     ) -> Result<(), McpHubError> {
+        self.ensure_accepting(registration)?;
+        if !matches!(registration.transport, McpTransportConfig::Stdio { .. }) {
+            return Ok(());
+        }
+        let slot = self.get_or_create_slot(&registration.server_id);
+        let mut guard = slot.gate.lock().await;
+        self.ensure_slot_open(&guard, registration)?;
+        SlotCall {
+            slot: &slot,
+            registration,
+            runtime,
+            ledger_sink,
+            turn: TurnGuard::UnboundProbe,
+        }
+        .ensure_live_child(&mut guard)
+        .await
+    }
+
+    fn ensure_accepting(&self, registration: &McpServerRegistration) -> Result<(), McpHubError> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(McpHubError::ShuttingDown);
         }
@@ -283,21 +280,24 @@ impl RunnerMcpHub {
                 server_id: registration.server_id.clone(),
             });
         }
-        if !matches!(registration.transport, McpTransportConfig::Stdio { .. }) {
-            return Ok(());
-        }
-        let slot = self.get_or_create_slot(&registration.server_id);
-        let mut guard = slot.gate.lock().await;
+        Ok(())
+    }
+
+    /// Recheck after waiting for the slot gate: shutdown or a config update may have retired it.
+    fn ensure_slot_open(
+        &self,
+        state: &StdioSlotState,
+        registration: &McpServerRegistration,
+    ) -> Result<(), McpHubError> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(McpHubError::ShuttingDown);
         }
-        if guard.removed {
+        if state.removed {
             return Err(McpHubError::ServerDisabled {
                 server_id: registration.server_id.clone(),
             });
         }
-        self.ensure_live_child(&mut guard, &slot, registration, runtime, ledger_sink)
-            .await
+        Ok(())
     }
 
     /// Reconcile pre-warmed stdio children against a newly updated `mcp_servers`
@@ -309,62 +309,38 @@ impl RunnerMcpHub {
         grace: Duration,
     ) -> Vec<String> {
         self.revoke_incompatible_active_turns(registrations);
-        let desired: HashMap<&str, (String, bool)> = registrations
+        // Enabled server -> fingerprint its stdio child must have, `None` for other transports.
+        let desired: HashMap<&str, Option<String>> = registrations
             .iter()
             .filter(|reg| reg.enabled)
             .map(|reg| {
-                (
-                    reg.server_id.as_str(),
-                    (
-                        reg.config_fingerprint(),
-                        matches!(reg.transport, McpTransportConfig::Stdio { .. }),
-                    ),
-                )
+                let is_stdio = matches!(reg.transport, McpTransportConfig::Stdio { .. });
+                let fingerprint = is_stdio.then(|| reg.config_fingerprint());
+                (reg.server_id.as_str(), fingerprint)
             })
             .collect();
-
-        let existing_slots: Vec<(String, Arc<PrewarmedStdioSlot>)> = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(k, v)| (k.clone(), Arc::clone(v)))
-            .collect();
+        let slots = lock_or_recover(&self.slots).clone();
 
         let mut drained_keys = Vec::new();
-        let mut stale_slots: Vec<(String, Arc<PrewarmedStdioSlot>)> = Vec::new();
-        for (server_id, slot) in existing_slots {
+        for (server_id, slot) in slots {
             let expected = desired.get(server_id.as_str());
-            let mut guard = slot.gate.lock().await;
-            let should_drain = match (&guard.live, expected) {
-                (Some(child), Some((fp, true))) => child.config_fingerprint != *fp,
-                (Some(_), _) => true,
-                (None, _) => false,
-            };
-            if should_drain && let Some(live) = guard.live.take() {
-                guard.clear_observed_tools();
-                let key = drain_live_child(live, grace).await;
-                slot.mark_drained();
-                drained_keys.push(key);
+            let mut state = slot.gate.lock().await;
+            let is_current = state.live.as_ref().is_some_and(|child| {
+                expected
+                    .and_then(Option::as_deref)
+                    .is_some_and(|fingerprint| child.matches_config(fingerprint))
+            });
+            if !is_current {
+                drained_keys.extend(slot.drain(&mut state, grace).await);
             }
             if expected.is_none() {
-                guard.clear_observed_tools();
-                guard.removed = true;
-                stale_slots.push((server_id, Arc::clone(&slot)));
-            }
-        }
-
-        if !stale_slots.is_empty() {
-            let mut map = self
-                .slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (id, stale_slot) in stale_slots {
-                if map
-                    .get(&id)
-                    .is_some_and(|current| Arc::ptr_eq(current, &stale_slot))
+                state.removed = true;
+                let mut slots = lock_or_recover(&self.slots);
+                if slots
+                    .get(&server_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &slot))
                 {
-                    map.remove(&id);
+                    slots.remove(&server_id);
                 }
             }
         }
@@ -372,10 +348,7 @@ impl RunnerMcpHub {
     }
 
     fn revoke_incompatible_active_turns(&self, registrations: &[McpServerRegistration]) {
-        let mut turns = self
-            .active_turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut turns = lock_or_recover(&self.active_turns);
         turns.retain(|_, binding| {
             let registered =
                 binding
@@ -411,82 +384,38 @@ impl RunnerMcpHub {
     /// `-pgid` process groups and returning their drained ledger keys.
     pub async fn shutdown(&self, grace: Duration) -> Vec<String> {
         self.shutting_down.store(true, Ordering::Release);
-        {
-            let mut turns = self
-                .active_turns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (_, binding) in turns.drain() {
-                binding.activation.close();
-            }
+        for (_, binding) in lock_or_recover(&self.active_turns).drain() {
+            binding.activation.close();
         }
-        let slots: Vec<(String, Arc<PrewarmedStdioSlot>)> = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain()
-            .collect();
+        let slots = std::mem::take(&mut *lock_or_recover(&self.slots));
         let mut drained_keys = Vec::new();
-        for (_, slot) in slots {
-            let mut guard = slot.gate.lock().await;
-            guard.removed = true;
-            if let Some(live) = guard.live.take() {
-                let key = drain_live_child(live, grace).await;
-                slot.mark_drained();
-                drained_keys.push(key);
-            }
+        for slot in slots.into_values() {
+            let mut state = slot.gate.lock().await;
+            state.removed = true;
+            drained_keys.extend(slot.drain(&mut state, grace).await);
         }
         drained_keys
     }
 
     fn get_or_create_slot(&self, server_id: &str) -> Arc<PrewarmedStdioSlot> {
-        let mut guard = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Arc::clone(
-            guard
+            lock_or_recover(&self.slots)
                 .entry(server_id.to_owned())
-                .or_insert_with(|| Arc::new(PrewarmedStdioSlot::new())),
+                .or_default(),
         )
-    }
-
-    fn find_slot(&self, server_id: &str) -> Option<Arc<PrewarmedStdioSlot>> {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(server_id)
-            .cloned()
     }
 }
 
-/// Format the local Streamable HTTP bridge URL for a `stdio` MCP server ID.
+/// Format the local Streamable HTTP bridge URL for an MCP server ID.
 #[must_use]
-pub fn format_bridge_url(bound_addr: std::net::SocketAddr, server_id: &str) -> String {
-    match bound_addr.ip() {
-        std::net::IpAddr::V6(v6) => {
-            let host = if v6.is_unspecified() {
-                std::net::Ipv6Addr::LOCALHOST
-            } else {
-                v6
-            };
-            format!(
-                "http://[{host}]:{}/v1/mcp/bridge/{server_id}",
-                bound_addr.port()
-            )
-        }
-        std::net::IpAddr::V4(v4) => {
-            let host = if v4.is_unspecified() {
-                std::net::Ipv4Addr::LOCALHOST
-            } else {
-                v4
-            };
-            format!(
-                "http://{host}:{}/v1/mcp/bridge/{server_id}",
-                bound_addr.port()
-            )
-        }
-    }
+pub fn format_bridge_url(bound_addr: SocketAddr, server_id: &str) -> String {
+    let ip = match bound_addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    let host = SocketAddr::new(ip, bound_addr.port());
+    format!("http://{host}/v1/mcp/bridge/{server_id}")
 }
 
 /// Resolve an MCP server ID against a slice of registrations.

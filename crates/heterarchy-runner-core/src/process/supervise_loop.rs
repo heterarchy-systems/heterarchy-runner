@@ -1,150 +1,156 @@
-//! Three-phase cold child supervision loop (`spawn` -> `pump & reclaim` -> `finalize`).
+//! Cold child supervision: spawn, pump and reclaim the process group, then settle the response.
 
 mod finalize;
 
+use finalize::settle_terminated_turn;
 pub(crate) use finalize::{
-    ChildProcessMeta, build_bounded_stderr_diagnostic, build_child_response,
-    try_recover_agy_completed_response,
+    ChildProcessMeta, TurnOutput, bounded_stderr_diagnostic, child_response, reply_limit_response,
+    settle_parsed_turn,
 };
-use finalize::{CollectedChildOutput, finalize_child_response};
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::unix::pipe;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::agy_watchdog::AgyIdleWatchdog;
+use super::launch_plan::PreparedLaunchPlan;
+use super::live_feed::LiveFeed;
 use super::pgid::{
     IMMEDIATE_EXIT_START_TIME, ProcessError, SpawnedProcessHandle, check_leader_exited_blocking,
-    current_system_boot_id, exit_code_from_status, spawn_group_isolated_with_stdio,
-    terminate_owned_group,
+    spawn_group_isolated_with_stdio, terminate_owned_group,
 };
-use super::pipes::{ChildStdioPipes, ColdChildPipes, StdinPipePlan};
-use super::temp_resources::PreparedLaunchPlan;
+use super::pipes::{ChildStdioPipes, ColdChildPipes};
+use super::turn_watch::{LeaderPoll, TurnDeadlines, append_capped, sleep_until_some};
 use super::{
-    ChildTimingConfig, LEADER_POLL_INITIAL_INTERVAL, LEADER_POLL_MAX_INTERVAL,
-    MAX_LINE_BUFFER_BYTES, ProcessLedgerSink, READ_CHUNK_BYTES, StreamOutboundEvent,
-    TerminationReason, build_error_response,
+    CliRunSupervisionOptions, LEADER_POLL_INITIAL_INTERVAL, LEADER_POLL_MAX_INTERVAL, LaunchError,
+    READ_CHUNK_BYTES, StreamOutboundEvent, TerminationReason,
 };
-use crate::parser::{LiveCliStreamProjector, ProjectorProviderConfig};
+use crate::command::PromptDelivery;
+use crate::parser::ProjectorProviderConfig;
 use crate::types::{
-    CliErrorCode, CliRunRequest, CliRunResponse, CliRunStartedEvent, ExecutionDeadline,
-    ExecutionStatus, MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MountedMcpReceiptItem,
-    ProcessReclamationOutcome,
+    CliErrorCode, CliRunRequest, CliRunResponse, CliRunStartedEvent, ExecutionStatus,
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, ProcessReclamationOutcome,
 };
 use crate::warm_session::WarmLedgerEvent;
 
 const LEADER_EOF_POLL_INITIAL_INTERVAL: Duration = Duration::from_millis(50);
 const LEADER_EOF_POLL_MAX_INTERVAL: Duration = Duration::from_millis(500);
+const POST_REAP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
-struct StdinWriterGuard {
-    handle: Option<tokio::task::JoinHandle<()>>,
+/// Owns the prompt writer task so it never outlives its run.
+struct StdinWriter {
+    task: JoinHandle<()>,
+    delivered: Option<oneshot::Receiver<()>>,
 }
 
-impl StdinWriterGuard {
-    fn spawn(plan: StdinPipePlan) -> (Self, Option<tokio::sync::oneshot::Receiver<()>>) {
-        let StdinPipePlan::Piped { mut tx, payload } = plan else {
-            return (Self { handle: None }, None);
-        };
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(async move {
+impl StdinWriter {
+    fn spawn(mut tx: pipe::Sender, payload: Vec<u8>) -> Self {
+        let (done_tx, done_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
             if let Err(err) = tx.write_all(&payload).await
-                && err.kind() != std::io::ErrorKind::BrokenPipe
+                && err.kind() != ErrorKind::BrokenPipe
             {
-                tracing::debug!(
-                    %err,
-                    "child stdin write stopped before full payload delivery"
-                );
+                tracing::debug!(%err, "child stdin write stopped before full payload delivery");
             }
             let _ = tx.shutdown().await;
             drop(tx);
             let _ = done_tx.send(());
         });
-        (
-            Self {
-                handle: Some(handle),
-            },
-            Some(done_rx),
-        )
-    }
-
-    async fn finish(mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-            let _ = handle.await;
+        Self {
+            task,
+            delivered: Some(done_rx),
         }
     }
 }
 
-impl Drop for StdinWriterGuard {
+impl Drop for StdinWriter {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-        }
+        self.task.abort();
     }
 }
 
-struct SpawnedChildContext {
+async fn prompt_delivered(writer: &mut Option<StdinWriter>) {
+    match writer.as_mut().and_then(|stdin| stdin.delivered.as_mut()) {
+        Some(delivered) => {
+            let _ = delivered.await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+struct SpawnedChild {
     handle: SpawnedProcessHandle,
-    boot_id: String,
     stdout_rx: pipe::Receiver,
     stderr_rx: pipe::Receiver,
-    stdin_plan: StdinPipePlan,
-    spawned_recorded: bool,
+    stdin: Option<(pipe::Sender, Vec<u8>)>,
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CollectedOutput {
+    meta: ChildProcessMeta,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    termination: Option<TerminationReason>,
+    live_reasoning: Option<String>,
+}
+
 pub(super) async fn run_spawned_child(
     request: &CliRunRequest,
-    workspace_bound: bool,
-    plan: &PreparedLaunchPlan,
-    timing: ChildTimingConfig,
+    plan: &mut PreparedLaunchPlan,
+    options: &CliRunSupervisionOptions,
     cancel_token: &CancellationToken,
     live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
-    runner_instance_id: &str,
-    mounted_mcp_receipts: &[MountedMcpReceiptItem],
-    ledger_sink: &ProcessLedgerSink,
     started_at: Instant,
 ) -> CliRunResponse {
-    // Phase 1: allocate pipes, spawn isolated process group, and publish identity/started event.
-    let spawned = match spawn_supervised_child(
-        request,
-        workspace_bound,
-        plan,
-        live_tx,
-        runner_instance_id,
-        mounted_mcp_receipts,
-        ledger_sink,
-        started_at,
-    )
-    .await
-    {
-        Ok(ctx) => ctx,
-        Err(response) => return *response,
+    let child = match spawn_cold_child(plan).await {
+        Ok(child) => child,
+        Err(err) => return err.into_response(request, started_at),
     };
-    let spawned_recorded = spawned.spawned_recorded;
+    let ownership = child.handle.ownership().clone();
+    let ledger_recorded = ownership.start_time != IMMEDIATE_EXIT_START_TIME;
+    if ledger_recorded {
+        options
+            .ledger_sink
+            .emit(WarmLedgerEvent::Spawned {
+                ledger_key: request.run_id.clone(),
+                ownership,
+            })
+            .await;
+    }
+    emit_started_event(live_tx, options, request);
 
-    // Phase 2: pump stdout/stderr with watchdogs, cancel/timeout, group cleanup, and EOF drain.
     let collected = pump_and_reclaim_child(
         request,
-        workspace_bound,
-        spawned,
-        plan.projector_config(),
-        timing,
+        child,
+        plan.resources.projector_config(),
+        options,
         cancel_token,
         live_tx,
         started_at,
     )
     .await;
 
-    // Phase 3: recover AGY if applicable, parse provider output, and build terminal response.
-    let (agy_home_dir, agy_gemini_dir) = plan.agy_dirs();
-    let response = finalize_child_response(request, collected, agy_home_dir, agy_gemini_dir);
-    if spawned_recorded && response.process_reclamation != ProcessReclamationOutcome::Unconfirmed {
-        ledger_sink
+    let output = TurnOutput {
+        stdout: &collected.stdout,
+        stderr: &collected.stderr,
+        agy_dirs: plan.resources.agy_dirs(),
+        live_reasoning: collected.live_reasoning,
+    };
+    let response = match collected.termination {
+        Some(reason) => settle_terminated_turn(request, &collected.meta, reason, output),
+        None => output.settle(request, &collected.meta),
+    };
+    if ledger_recorded && response.process_reclamation != ProcessReclamationOutcome::Unconfirmed {
+        options
+            .ledger_sink
             .emit(WarmLedgerEvent::Drained {
                 ledger_key: response.run_id.clone(),
             })
@@ -153,571 +159,293 @@ pub(super) async fn run_spawned_child(
     response
 }
 
-fn map_supervised_spawn_result(
+/// Publish the SSE `started` event once the child owns the run.
+pub(crate) fn emit_started_event(
+    live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
+    options: &CliRunSupervisionOptions,
     request: &CliRunRequest,
-    workspace_bound: bool,
-    binary_path: &Path,
-    spawn_result: Result<Result<SpawnedProcessHandle, ProcessError>, tokio::task::JoinError>,
-    started_at: Instant,
-) -> Result<SpawnedProcessHandle, Box<CliRunResponse>> {
-    match spawn_result {
-        Ok(Ok(h)) => Ok(h),
-        Ok(Err(ProcessError::Io(err)))
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            Err(Box::new(build_error_response(
-                request,
-                workspace_bound,
-                ExecutionStatus::Unavailable,
-                CliErrorCode::CliNotFound,
-                Some(format!("failed to spawn {}: {err}", binary_path.display())),
-                started_at,
-            )))
-        }
-        Ok(Err(err)) => {
-            let mut response = build_error_response(
-                request,
-                workspace_bound,
-                ExecutionStatus::Failed,
-                CliErrorCode::CliFailed,
-                Some(format!("failed to spawn {}: {err}", binary_path.display())),
-                started_at,
-            );
-            response.process_reclamation = ProcessReclamationOutcome::Unconfirmed;
-            Err(Box::new(response))
-        }
-        Err(err) => {
-            let mut response = build_error_response(
-                request,
-                workspace_bound,
-                ExecutionStatus::Failed,
-                CliErrorCode::CliFailed,
-                Some(format!("spawn join failure: {err}")),
-                started_at,
-            );
-            response.process_reclamation = ProcessReclamationOutcome::Unconfirmed;
-            Err(Box::new(response))
-        }
+) {
+    if let Some(tx) = live_tx {
+        let _ = tx.try_send(StreamOutboundEvent::Started(CliRunStartedEvent {
+            run_id: request.run_id.clone(),
+            runner_instance_id: Some(options.runner_instance_id.clone()),
+            provider: request.provider,
+            model_id: request.model_id.clone(),
+            effect: request.effect.clone(),
+            workspace_bound: request.workspace_path.is_some(),
+            web_search_enabled: request.enable_web_search,
+            mounted_mcp_servers: options.mcp_binding.receipt_items().to_vec(),
+        }));
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn spawn_supervised_child(
-    request: &CliRunRequest,
-    workspace_bound: bool,
-    plan: &PreparedLaunchPlan,
-    live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
-    runner_instance_id: &str,
-    mounted_mcp_receipts: &[MountedMcpReceiptItem],
-    ledger_sink: &ProcessLedgerSink,
-    started_at: Instant,
-) -> Result<SpawnedChildContext, Box<CliRunResponse>> {
+async fn spawn_cold_child(plan: &mut PreparedLaunchPlan) -> Result<SpawnedChild, LaunchError> {
+    let prompt = std::mem::replace(&mut plan.prompt_delivery, PromptDelivery::ArgvInline);
     let ColdChildPipes {
-        stdin_plan,
+        stdin,
         stdin_stdio,
         stdout_rx,
         stdout_stdio,
         stderr_rx,
         stderr_stdio,
-    } = ChildStdioPipes::allocate_for_delivery(plan.prompt_delivery.clone()).map_err(|err| {
-        Box::new(build_error_response(
-            request,
-            workspace_bound,
-            ExecutionStatus::Failed,
-            CliErrorCode::CliFailed,
-            Some(format!("failed to allocate child stdio pipes: {err}")),
-            started_at,
-        ))
+    } = ChildStdioPipes::allocate_for_delivery(prompt).map_err(|err| {
+        LaunchError::failed(format!("failed to allocate child stdio pipes: {err}"))
     })?;
-
-    let boot_id = current_system_boot_id().map_err(|err| {
-        Box::new(build_error_response(
-            request,
-            workspace_bound,
-            ExecutionStatus::Failed,
-            CliErrorCode::CliFailed,
-            Some(err.to_string()),
-            started_at,
-        ))
-    })?;
-
-    let bin_owned = plan.binary_path.clone();
-    let argv_owned = plan.argv.clone();
-    let cwd_owned = plan.effective_cwd.clone();
-    let env_owned = plan.child_env.clone();
-    let boot_clone = boot_id.clone();
-
-    let spawn_result = tokio::task::spawn_blocking(move || {
-        spawn_group_isolated_with_stdio(
-            &bin_owned,
-            &argv_owned,
-            &cwd_owned,
-            &env_owned,
-            stdin_stdio,
-            stdout_stdio,
-            stderr_stdio,
-            boot_clone,
-        )
-    })
-    .await;
-
-    let handle = map_supervised_spawn_result(
-        request,
-        workspace_bound,
-        &plan.binary_path,
-        spawn_result,
-        started_at,
-    )?;
-
-    let spawned_recorded = handle.ownership().start_time != IMMEDIATE_EXIT_START_TIME;
-    if spawned_recorded {
-        ledger_sink
-            .emit(WarmLedgerEvent::Spawned {
-                ledger_key: request.run_id.clone(),
-                ownership: handle.ownership().clone(),
-            })
-            .await;
-    }
-
-    if let Some(tx) = live_tx {
-        let _ = tx.try_send(StreamOutboundEvent::Started(CliRunStartedEvent {
-            run_id: request.run_id.clone(),
-            runner_instance_id: Some(runner_instance_id.to_owned()),
-            provider: request.provider,
-            model_id: request.model_id.clone(),
-            effect: request.effect.clone(),
-            workspace_bound,
-            web_search_enabled: request.enable_web_search,
-            mounted_mcp_servers: mounted_mcp_receipts.to_vec(),
-        }));
-    }
-
-    Ok(SpawnedChildContext {
+    let handle = spawn_isolated_child(
+        plan.binary_path.clone(),
+        std::mem::take(&mut plan.argv),
+        plan.effective_cwd.clone(),
+        std::mem::take(&mut plan.child_env),
+        [stdin_stdio, stdout_stdio, stderr_stdio],
+    )
+    .await?;
+    Ok(SpawnedChild {
         handle,
-        boot_id,
         stdout_rx,
         stderr_rx,
-        stdin_plan,
-        spawned_recorded,
+        stdin,
     })
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// Spawn an isolated child off the async runtime; `stdio` is `[stdin, stdout, stderr]`.
+pub(crate) async fn spawn_isolated_child(
+    binary: PathBuf,
+    argv: Vec<OsString>,
+    cwd: PathBuf,
+    env: BTreeMap<String, OsString>,
+    stdio: [Stdio; 3],
+) -> Result<SpawnedProcessHandle, LaunchError> {
+    let shown = binary.display().to_string();
+    let spawned = tokio::task::spawn_blocking(move || {
+        spawn_group_isolated_with_stdio(&binary, &argv, &cwd, &env, stdio)
+    })
+    .await;
+    match spawned {
+        Ok(Ok(handle)) => Ok(handle),
+        Ok(Err(err @ ProcessError::BootIdUnavailable(_))) => {
+            Err(LaunchError::failed(err.to_string()))
+        }
+        Ok(Err(ProcessError::Io(err)))
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) =>
+        {
+            Err(LaunchError::new(
+                ExecutionStatus::Unavailable,
+                CliErrorCode::CliNotFound,
+                format!("failed to spawn {shown}: {err}"),
+            ))
+        }
+        Ok(Err(err)) => {
+            Err(LaunchError::failed(format!("failed to spawn {shown}: {err}")).unconfirmed())
+        }
+        Err(err) => Err(LaunchError::failed(format!("spawn join failure: {err}")).unconfirmed()),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // One select loop owning every termination path of the run.
 async fn pump_and_reclaim_child(
     request: &CliRunRequest,
-    workspace_bound: bool,
-    spawned: SpawnedChildContext,
+    child: SpawnedChild,
     projector_config: ProjectorProviderConfig,
-    timing: ChildTimingConfig,
+    options: &CliRunSupervisionOptions,
     cancel_token: &CancellationToken,
     live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
     started_at: Instant,
-) -> CollectedChildOutput {
-    let SpawnedChildContext {
-        mut handle,
-        boot_id,
+) -> CollectedOutput {
+    let SpawnedChild {
+        handle,
         mut stdout_rx,
         mut stderr_rx,
-        stdin_plan,
-        ..
-    } = spawned;
+        stdin,
+    } = child;
+    let timing = options.timing;
+    let ownership = handle.ownership().clone();
 
-    let leader_pid = handle.ownership().pid;
-    let group_id = handle.ownership().pgid;
-    let start_time = handle.ownership().start_time.clone();
-
-    let (stdin_writer_guard, mut prompt_delivered_rx) = StdinWriterGuard::spawn(stdin_plan);
+    let mut stdin_writer = stdin.map(|(tx, payload)| StdinWriter::spawn(tx, payload));
+    let mut deadlines = TurnDeadlines::new(request.effective_timeout_ms());
+    if stdin_writer.is_none() {
+        deadlines.arm_first_event(timing.first_event_timeout);
+    }
     let mut saw_first_event = false;
-    let mut first_event_sleep = if prompt_delivered_rx.is_none() {
-        timing
-            .first_event_timeout
-            .map(|dur| Box::pin(tokio::time::sleep(dur)))
-    } else {
-        None
-    };
 
-    let mut stdout_buf = Vec::with_capacity(64 * 1024);
-    let mut stderr_buf = Vec::new();
-    let mut pending_line = Vec::new();
+    let mut stdout = Vec::with_capacity(64 * 1024);
+    let mut stderr = Vec::new();
     let mut stdout_eof = false;
     let mut stderr_eof = false;
     let mut stdout_truncated = false;
     let mut stderr_truncated = false;
-    let leader_exited = !handle.has_pinned_child();
-    let mut termination_reason: Option<TerminationReason> = None;
+    let mut termination = None;
     let mut agy_watchdog = AgyIdleWatchdog::for_provider(request.provider);
-    let mut projector = LiveCliStreamProjector::new(projector_config);
-    let mut live_seq: u64 = 0;
-
-    let mut timeout_sleep = match request.execution_deadline() {
-        ExecutionDeadline::Bounded(dur) => {
-            let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
-            Some((ms, Box::pin(tokio::time::sleep(dur))))
-        }
-        ExecutionDeadline::Unbounded => None,
-    };
-    let mut leader_poll_backoff = LEADER_POLL_INITIAL_INTERVAL;
-    let mut leader_poll_sleep = Box::pin(tokio::time::sleep(leader_poll_backoff));
+    let mut feed = LiveFeed::new(projector_config, live_tx);
+    let mut leader_poll = LeaderPoll::new(LEADER_POLL_INITIAL_INTERVAL);
     let mut eof_initial_check_done = false;
-
     let mut out_chunk = vec![0_u8; READ_CHUNK_BYTES];
     let mut err_chunk = vec![0_u8; READ_CHUNK_BYTES];
 
     loop {
         if cancel_token.is_cancelled() {
-            termination_reason = Some(TerminationReason::Cancelled);
+            termination = Some(TerminationReason::Cancelled);
             break;
         }
-        if stdout_eof && stderr_eof {
-            if leader_exited {
+        if stdout_eof && stderr_eof && !eof_initial_check_done {
+            eof_initial_check_done = true;
+            if check_leader_exited_blocking(&handle).await {
                 break;
             }
-            if !eof_initial_check_done {
-                eof_initial_check_done = true;
-                if check_leader_exited_blocking(&mut handle).await {
-                    break;
-                }
-                leader_poll_backoff = LEADER_EOF_POLL_INITIAL_INTERVAL;
-                leader_poll_sleep
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + leader_poll_backoff);
-            }
+            leader_poll.restart(LEADER_EOF_POLL_INITIAL_INTERVAL);
         }
-
-        let agy_idle_deadline = agy_watchdog
-            .as_ref()
-            .and_then(|wd| wd.next_deadline(timing));
+        let agy_idle_deadline = agy_watchdog.idle_deadline(timing);
 
         tokio::select! {
             biased;
             () = cancel_token.cancelled() => {
-                termination_reason = Some(TerminationReason::Cancelled);
+                termination = Some(TerminationReason::Cancelled);
                 break;
             }
-            () = async {
-                if let Some(rx) = prompt_delivered_rx.as_mut() {
-                    let _ = rx.await;
-                } else {
-                    std::future::pending::<()>().await;
+            () = prompt_delivered(&mut stdin_writer) => {
+                if let Some(writer) = stdin_writer.as_mut() {
+                    writer.delivered = None;
                 }
-            }, if prompt_delivered_rx.is_some() => {
-                prompt_delivered_rx = None;
-                if !saw_first_event && first_event_sleep.is_none() {
-                    first_event_sleep = timing
-                        .first_event_timeout
-                        .map(|dur| Box::pin(tokio::time::sleep(dur)));
+                if !saw_first_event {
+                    deadlines.arm_first_event(timing.first_event_timeout);
                 }
             }
-            () = async {
-                if let Some(sleep) = first_event_sleep.as_mut() {
-                    sleep.await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if first_event_sleep.is_some() => {
-                termination_reason = Some(TerminationReason::FirstEventTimedOut {
-                    timeout_ms: timing
-                        .first_event_timeout
-                        .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)),
-                });
+            reason = deadlines.expired() => {
+                termination = Some(reason);
                 break;
             }
-            timeout_ms = async {
-                if let Some((ms, sleep)) = timeout_sleep.as_mut() {
-                    sleep.await;
-                    *ms
-                } else {
-                    std::future::pending::<u64>().await
-                }
-            }, if timeout_sleep.is_some() => {
-                termination_reason = Some(TerminationReason::TimedOut { timeout_ms });
-                break;
-            }
-            () = async {
-                if let Some(deadline) = agy_idle_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if agy_idle_deadline.is_some() => {
-                if let Some(wd) = agy_watchdog.as_mut()
-                    && let Some(idle_ms) =
-                        wd.on_idle_deadline(&mut projector, &mut live_seq, live_tx)
-                {
-                    termination_reason = Some(TerminationReason::AgyBackgroundIdleStall { idle_ms });
+            () = sleep_until_some(agy_idle_deadline) => {
+                if let Some(idle_ms) = agy_watchdog.on_idle_deadline(&mut feed) {
+                    termination = Some(TerminationReason::AgyBackgroundIdleStall { idle_ms });
                     break;
                 }
             }
-            res = stdout_rx.read(&mut out_chunk), if !stdout_eof => {
-                match res {
-                    Ok(0) => {
-                        stdout_eof = true;
-                        flush_pending_line(&mut pending_line, &mut projector, &mut live_seq, live_tx);
-                    }
-                    Ok(n) => {
-                        saw_first_event = true;
-                        first_event_sleep = None;
-                        let slice = &out_chunk[..n];
-                        let remaining = MAX_CLI_STDOUT_BYTES.saturating_sub(stdout_buf.len());
-                        let accepted = &slice[..n.min(remaining)];
-                        stdout_buf.extend_from_slice(accepted);
-                        push_live_stdout_bytes(
-                            accepted,
-                            &mut pending_line,
-                            &mut projector,
-                            &mut live_seq,
-                            live_tx,
-                        );
-                        leader_poll_backoff = LEADER_POLL_INITIAL_INTERVAL;
-                        leader_poll_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + leader_poll_backoff);
-                        if let Some(wd) = agy_watchdog.as_mut() {
-                            wd.on_stdout_bytes(accepted);
-                        }
-                        if n > remaining {
-                            stdout_truncated = true;
-                            termination_reason = Some(TerminationReason::OutputLimit);
-                            break;
-                        }
-                    }
-                    Err(_) => stdout_eof = true,
+            res = stdout_rx.read(&mut out_chunk), if !stdout_eof => match res {
+                Ok(0) | Err(_) => {
+                    stdout_eof = true;
+                    feed.flush();
                 }
-            }
-            res = stderr_rx.read(&mut err_chunk), if !stderr_eof => {
-                match res {
-                    Ok(0) | Err(_) => stderr_eof = true,
-                    Ok(n) => {
-                        let slice = &err_chunk[..n];
-                        let remaining = MAX_CLI_STDERR_BYTES.saturating_sub(stderr_buf.len());
-                        let accepted = &slice[..n.min(remaining)];
-                        stderr_buf.extend_from_slice(accepted);
-                        leader_poll_backoff = LEADER_POLL_INITIAL_INTERVAL;
-                        leader_poll_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + leader_poll_backoff);
-                        if let Some(wd) = agy_watchdog.as_mut() {
-                            wd.on_stderr_bytes(accepted, &mut projector);
-                        }
-                        if n > remaining {
-                            stderr_truncated = true;
-                            termination_reason = Some(TerminationReason::OutputLimit);
-                            break;
-                        }
+                Ok(n) => {
+                    saw_first_event = true;
+                    deadlines.first_event_seen();
+                    let accepted = append_capped(&mut stdout, &out_chunk[..n], MAX_CLI_STDOUT_BYTES);
+                    feed.push_bytes(accepted);
+                    leader_poll.restart(LEADER_POLL_INITIAL_INTERVAL);
+                    agy_watchdog.on_stdout_bytes(accepted);
+                    if accepted.len() < n {
+                        stdout_truncated = true;
+                        termination = Some(TerminationReason::OutputLimit);
+                        break;
                     }
                 }
-            }
-            () = async {
-                if let Some(wd) = agy_watchdog.as_mut() {
-                    wd.tick_poll().await;
-                } else {
-                    std::future::pending::<()>().await;
+            },
+            res = stderr_rx.read(&mut err_chunk), if !stderr_eof => match res {
+                Ok(0) | Err(_) => stderr_eof = true,
+                Ok(n) => {
+                    let accepted = append_capped(&mut stderr, &err_chunk[..n], MAX_CLI_STDERR_BYTES);
+                    leader_poll.restart(LEADER_POLL_INITIAL_INTERVAL);
+                    agy_watchdog.on_stderr_bytes(accepted, &mut feed);
+                    if accepted.len() < n {
+                        stderr_truncated = true;
+                        termination = Some(TerminationReason::OutputLimit);
+                        break;
+                    }
                 }
-            }, if agy_watchdog.is_some() => {
-                if let Some(wd) = agy_watchdog.as_mut() {
-                    wd.on_poll_tick(&mut projector, &mut live_seq, live_tx);
-                }
-            }
-            () = &mut leader_poll_sleep, if !leader_exited => {
-                if check_leader_exited_blocking(&mut handle).await {
+            },
+            () = agy_watchdog.poll_tick() => agy_watchdog.on_poll_tick(&mut feed),
+            () = leader_poll.tick() => {
+                if check_leader_exited_blocking(&handle).await {
                     break;
                 }
-                let max_backoff = if stdout_eof && stderr_eof {
+                leader_poll.back_off(if stdout_eof && stderr_eof {
                     LEADER_EOF_POLL_MAX_INTERVAL
                 } else {
                     LEADER_POLL_MAX_INTERVAL
-                };
-                leader_poll_backoff = leader_poll_backoff.saturating_mul(2).min(max_backoff);
-                leader_poll_sleep
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + leader_poll_backoff);
+                });
             }
         }
     }
 
-    stdin_writer_guard.finish().await;
-    let (reclamation_confirmed, reap_status) =
-        reclaim_child_group(handle, leader_pid, group_id, timing.termination_grace).await;
+    if let Some(mut writer) = stdin_writer {
+        writer.task.abort();
+        let _ = (&mut writer.task).await;
+    }
+    let reclaimed = reclaim_child_group(handle, timing.termination_grace, ()).await;
 
-    let should_drain_pipes = matches!(
-        termination_reason,
+    // A run that ended by itself or by timeout may still hold its answer in the pipes.
+    let output_wanted = matches!(
+        termination,
         None | Some(
             TerminationReason::TimedOut { .. } | TerminationReason::AgyBackgroundIdleStall { .. }
         )
     );
-    if should_drain_pipes && (!stdout_eof || !stderr_eof) {
-        let drain_result = tokio::time::timeout(Duration::from_millis(250), async {
-            while !stdout_eof {
+    if output_wanted {
+        let _ = tokio::time::timeout(POST_REAP_DRAIN_TIMEOUT, async {
+            while !stdout_eof && !stdout_truncated {
                 match stdout_rx.read(&mut out_chunk).await {
-                    Ok(0) | Err(_) => {
-                        stdout_eof = true;
-                        flush_pending_line(
-                            &mut pending_line,
-                            &mut projector,
-                            &mut live_seq,
-                            live_tx,
-                        );
-                    }
+                    Ok(0) | Err(_) => stdout_eof = true,
                     Ok(n) => {
-                        let slice = &out_chunk[..n];
-                        let remaining = MAX_CLI_STDOUT_BYTES.saturating_sub(stdout_buf.len());
-                        let accepted = &slice[..n.min(remaining)];
-                        stdout_buf.extend_from_slice(accepted);
-                        push_live_stdout_bytes(
-                            accepted,
-                            &mut pending_line,
-                            &mut projector,
-                            &mut live_seq,
-                            live_tx,
-                        );
-                        if n > remaining {
-                            stdout_truncated = true;
-                            return Some(TerminationReason::OutputLimit);
-                        }
+                        let accepted =
+                            append_capped(&mut stdout, &out_chunk[..n], MAX_CLI_STDOUT_BYTES);
+                        feed.push_bytes(accepted);
+                        stdout_truncated = accepted.len() < n;
                     }
                 }
             }
-            while !stderr_eof {
+            while !stderr_eof && !stdout_truncated && !stderr_truncated {
                 match stderr_rx.read(&mut err_chunk).await {
                     Ok(0) | Err(_) => stderr_eof = true,
                     Ok(n) => {
-                        let remaining = MAX_CLI_STDERR_BYTES.saturating_sub(stderr_buf.len());
-                        stderr_buf.extend_from_slice(&err_chunk[..n.min(remaining)]);
-                        if n > remaining {
-                            stderr_truncated = true;
-                            return Some(TerminationReason::OutputLimit);
-                        }
+                        let accepted =
+                            append_capped(&mut stderr, &err_chunk[..n], MAX_CLI_STDERR_BYTES);
+                        stderr_truncated = accepted.len() < n;
                     }
                 }
             }
-            None
         })
         .await;
-        if let Ok(Some(limit_reason)) = drain_result {
-            termination_reason = Some(limit_reason);
+        if stdout_truncated || stderr_truncated {
+            termination = Some(TerminationReason::OutputLimit);
         }
     }
-    flush_pending_line(&mut pending_line, &mut projector, &mut live_seq, live_tx);
+    feed.flush();
 
-    CollectedChildOutput {
-        proc_meta: ChildProcessMeta {
-            workspace_bound,
-            exit_code: reap_status.map(exit_code_from_status),
-            pid: leader_pid,
-            pgid: group_id,
-            boot_id,
-            start_time,
-            reclamation: if reclamation_confirmed {
-                ProcessReclamationOutcome::Reaped
-            } else {
-                ProcessReclamationOutcome::Unconfirmed
-            },
+    CollectedOutput {
+        meta: ChildProcessMeta {
             stdout_truncated,
             stderr_truncated,
-            latency_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ..ChildProcessMeta::reclaimed(ownership, reclaimed, started_at)
         },
-        stdout_buf,
-        stderr_buf,
-        termination_reason,
-        projector_reasoning: projector.current_reasoning_summary(),
+        stdout,
+        stderr,
+        termination,
+        live_reasoning: feed.reasoning_summary(),
     }
 }
 
-async fn reclaim_child_group(
+/// Terminate and reap an owned group off the async runtime, then drop the `resources` its
+/// members may still have been using. `None` means the reclamation was not confirmed.
+pub(crate) async fn reclaim_child_group<R: Send + 'static>(
     mut handle: SpawnedProcessHandle,
-    leader_pid: u32,
-    group_id: u32,
     grace: Duration,
-) -> (bool, Option<std::process::ExitStatus>) {
-    let cleanup_result = tokio::task::spawn_blocking(move || {
-        let termination = terminate_owned_group(&mut handle, grace);
-        if let Err(error) = &termination {
-            tracing::warn!(
-                pid = leader_pid,
-                pgid = group_id,
-                %error,
-                "process group reclamation was not confirmed"
-            );
+    resources: R,
+) -> Option<ExitStatus> {
+    let leader_pid = handle.ownership().pid;
+    tokio::task::spawn_blocking(move || {
+        let reaped = terminate_owned_group(&mut handle, grace).and_then(|_| handle.reap());
+        if let Err(error) = &reaped {
+            tracing::warn!(leader_pid, %error, "process group reclamation was not confirmed");
         }
-        let status = if termination.is_ok() {
-            match handle.reap() {
-                Ok(status) => status,
-                Err(error) => {
-                    tracing::warn!(
-                        pid = leader_pid,
-                        pgid = group_id,
-                        %error,
-                        "process leader reaping was not confirmed"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let confirmed = termination.is_ok() && status.is_some();
+        let status = reaped.ok().flatten();
         drop(handle);
-        (confirmed, status)
+        drop(resources);
+        status
     })
-    .await;
-    match cleanup_result {
-        Ok(result) => result,
-        Err(error) => {
-            tracing::error!(
-                pid = leader_pid,
-                pgid = group_id,
-                %error,
-                "process cleanup task did not return a receipt"
-            );
-            (false, None)
-        }
-    }
-}
-
-fn push_live_stdout_bytes(
-    mut bytes: &[u8],
-    pending_line: &mut Vec<u8>,
-    projector: &mut LiveCliStreamProjector,
-    live_seq: &mut u64,
-    live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
-) {
-    while !bytes.is_empty() {
-        if let Some(newline_pos) = bytes.iter().position(|b| *b == b'\n') {
-            let segment = &bytes[..newline_pos];
-            if pending_line.len().saturating_add(segment.len()) <= MAX_LINE_BUFFER_BYTES {
-                pending_line.extend_from_slice(segment);
-                flush_pending_line(pending_line, projector, live_seq, live_tx);
-            } else {
-                pending_line.clear();
-            }
-            bytes = &bytes[newline_pos + 1..];
-        } else {
-            if pending_line.len().saturating_add(bytes.len()) <= MAX_LINE_BUFFER_BYTES {
-                pending_line.extend_from_slice(bytes);
-            } else {
-                pending_line.clear();
-            }
-            break;
-        }
-    }
-}
-
-fn flush_pending_line(
-    pending_line: &mut Vec<u8>,
-    projector: &mut LiveCliStreamProjector,
-    live_seq: &mut u64,
-    live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
-) {
-    if pending_line.is_empty() {
-        return;
-    }
-    for evt in projector.project_line_events(pending_line, live_seq) {
-        if let Some(tx) = live_tx {
-            let _ = tx.try_send(StreamOutboundEvent::Live(evt));
-        }
-    }
-    pending_line.clear();
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(leader_pid, %error, "process cleanup task did not return a receipt");
+        None
+    })
 }

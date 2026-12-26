@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use heterarchy_runner_core::{
@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 pub use config::{RunnerConfig, RuntimeStateMode};
 pub use run_registry::{ActiveRunGuard, ActiveRunRegistrationError, ProtectedRunRegistrationError};
-use run_registry::{RunRegistry, recover_protected_receipts, run_boot_orphan_sweep};
+use run_registry::{RunRegistry, run_boot_orphan_sweep};
 
 use crate::mcp_hub::{McpHubRuntimeContext, RunnerMcpHub, format_bridge_url};
 use crate::persistence::{ActiveProcessLedgerEntry, ProtectedReceiptSpillStore, RuntimeStateDir};
@@ -34,38 +34,17 @@ use crate::scheduler::{
     DEFAULT_BACKGROUND_ACQUIRE_TIMEOUT_MS, DEFAULT_INTERACTIVE_RESERVED_SLOTS, LaneScheduler,
     LaneSchedulerConfig,
 };
-use crate::stream_hub::{RunStreamJournal, RunStreamRegistry};
+use crate::stream_hub::{RunStreamGuard, RunStreamJournal, RunStreamRegistry};
+use crate::sync::lock_or_recover;
 
 /// Default loopback bind address for `heterarchy-runner`.
-pub const DEFAULT_RUNNER_BIND_ADDR: &str = "127.0.0.1:8800";
+const DEFAULT_RUNNER_BIND_ADDR: &str = "127.0.0.1:8800";
 
 /// Default maximum concurrent local CLI executions.
-pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
+const DEFAULT_MAX_CONCURRENCY: usize = 8;
 
 /// Default maximum persistent warm CLI sessions retained in `WarmSessionPool`.
 pub const DEFAULT_MAX_WARM_SESSIONS: usize = 16;
-
-/// Environment variable configuring the durable local runtime state directory.
-pub const RUNNER_STATE_DIR_ENV: &str = "HETERARCHY_RUNNER_STATE_DIR";
-
-/// Environment variable explicitly opting into ephemeral in-memory state.
-pub const RUNNER_EPHEMERAL_STATE_ENV: &str = "HETERARCHY_RUNNER_EPHEMERAL_STATE";
-
-/// Environment variable configuring reserved interactive concurrency slots.
-pub const INTERACTIVE_RESERVED_SLOTS_ENV: &str = "HETERARCHY_RUNNER_INTERACTIVE_RESERVED_SLOTS";
-
-/// Environment variable configuring optional per-provider concurrency cap.
-pub const PER_PROVIDER_CAP_ENV: &str = "HETERARCHY_RUNNER_PER_PROVIDER_CAP";
-
-/// Environment variable configuring default background queue wait in milliseconds.
-pub const BACKGROUND_ACQUIRE_TIMEOUT_MS_ENV: &str =
-    "HETERARCHY_RUNNER_BACKGROUND_ACQUIRE_TIMEOUT_MS";
-
-/// Environment variable configuring maximum warm session count.
-pub const MAX_WARM_SESSIONS_ENV: &str = "HETERARCHY_RUNNER_MAX_WARM_SESSIONS";
-
-/// Environment variable configuring default warm session idle TTL in milliseconds.
-pub const WARM_IDLE_TTL_MS_ENV: &str = "HETERARCHY_RUNNER_WARM_IDLE_TTL_MS";
 
 const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_secs(5);
 
@@ -149,48 +128,36 @@ impl RunnerState {
         }
         let boot_id = current_system_boot_id()?;
         let runner_instance_id = Uuid::new_v4().to_string();
-        let state_mode = config.state_mode.kind();
 
-        let (
-            state_dir,
-            persisted_config,
-            surviving_ledger,
-            spill_store,
-            recovered_unknown,
-            receipt_recovery_blocked,
-        ) = match &config.state_mode {
-            RuntimeStateMode::Persistent(dir) => {
-                let prepared = RuntimeStateDir::prepare(dir, config.home_override.as_deref())?;
-                let receipt_recovery = recover_protected_receipts(&prepared, &runner_instance_id);
-                let restored_cfg = prepared.load_cli_config()?.unwrap_or_default();
-                let prior_entries = prepared.load_active_processes()?;
-                let grace = config.timing.termination_grace;
-                let survivors = run_boot_orphan_sweep(prior_entries, grace);
-                if let Err(err) = prepared.save_active_processes(&survivors) {
-                    tracing::warn!(%err, "failed to update active_processes.json after boot sweep");
-                }
-                let survivor_map = survivors
-                    .into_iter()
-                    .map(|entry| (entry.run_id.clone(), entry))
-                    .collect::<BTreeMap<_, _>>();
-                (
-                    Some(Arc::new(prepared)),
-                    restored_cfg,
-                    survivor_map,
-                    receipt_recovery.spill_store,
-                    receipt_recovery.recovered_unknown,
-                    receipt_recovery.blocked,
-                )
+        let mut state_dir = None;
+        let mut cli_config = CliConfig::default();
+        let mut surviving_ledger = BTreeMap::new();
+        let mut spill_store = ProtectedReceiptSpillStore::in_memory();
+        let mut recovered_unknown = Some(BTreeSet::new());
+        if let RuntimeStateMode::Persistent(dir) = &config.state_mode {
+            let dir = RuntimeStateDir::prepare(dir, config.home_override.as_deref())?;
+            spill_store =
+                ProtectedReceiptSpillStore::file(dir.receipt_journal_path(&runner_instance_id));
+            recovered_unknown = dir
+                .recover_previous_receipts(&runner_instance_id, &mut spill_store)
+                .inspect_err(|error| {
+                    tracing::error!(%error, "protected receipt recovery blocked; previous evidence was preserved");
+                })
+                .ok();
+            cli_config = dir.load_cli_config()?.unwrap_or_default();
+            let survivors = run_boot_orphan_sweep(
+                dir.load_active_processes()?,
+                config.timing.termination_grace,
+            );
+            if let Err(err) = dir.save_active_processes(&survivors) {
+                tracing::warn!(%err, "failed to update active_processes.json after boot sweep");
             }
-            RuntimeStateMode::EphemeralInMemory => (
-                None,
-                CliConfig::default(),
-                BTreeMap::new(),
-                ProtectedReceiptSpillStore::in_memory(),
-                BTreeSet::new(),
-                false,
-            ),
-        };
+            surviving_ledger = survivors
+                .into_iter()
+                .map(|entry| (entry.run_id.clone(), entry))
+                .collect();
+            state_dir = Some(Arc::new(dir));
+        }
 
         let scheduler = LaneScheduler::new(LaneSchedulerConfig {
             max_concurrent_runs: config.max_concurrent_runs,
@@ -202,7 +169,6 @@ impl RunnerState {
             max_sessions: config.max_warm_sessions.max(1),
             default_idle_ttl: Duration::from_millis(config.warm_session_idle_ttl_ms.max(50)),
         }));
-        let mcp_hub = Arc::new(RunnerMcpHub::new());
 
         Ok(Self {
             bound_addr: Arc::new(RwLock::new(config.bind_addr)),
@@ -210,22 +176,19 @@ impl RunnerState {
             allow_non_loopback: config.allow_non_loopback,
             scheduler,
             warm_sessions,
-            mcp_hub,
+            mcp_hub: Arc::new(RunnerMcpHub::default()),
             mcp_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             warm_sweeper_started: Arc::new(AtomicBool::new(false)),
-            cli_config: Arc::new(RwLock::new(persisted_config)),
-            run_registry: Arc::new(Mutex::new(RunRegistry::with_recovery(
-                recovered_unknown,
-                receipt_recovery_blocked,
-            ))),
+            cli_config: Arc::new(RwLock::new(cli_config)),
+            run_registry: Arc::new(Mutex::new(RunRegistry::with_recovery(recovered_unknown))),
             receipt_spill: Arc::new(Mutex::new(spill_store)),
             state_dir,
-            state_mode,
+            state_mode: config.state_mode.kind(),
             cli_config_io_lock: Arc::new(Mutex::new(())),
             active_process_ledger: Arc::new(Mutex::new(surviving_ledger)),
             ledger_io_lock: Arc::new(Mutex::new(())),
             run_streams: Arc::new(Mutex::new(RunStreamRegistry::default())),
-            quota_prober: QuotaProber::new(),
+            quota_prober: QuotaProber::default(),
             boot_id,
             runner_instance_id,
             task_tracker: TaskTracker::new(),
@@ -243,11 +206,6 @@ impl RunnerState {
     #[must_use]
     pub const fn allow_non_loopback(&self) -> bool {
         self.allow_non_loopback
-    }
-
-    #[must_use]
-    pub fn has_state_dir(&self) -> bool {
-        self.state_dir.is_some()
     }
 
     #[must_use]
@@ -280,7 +238,7 @@ impl RunnerState {
         *self
             .bound_addr
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Record the actual bound listener address (important for ephemeral `:0` sockets).
@@ -288,7 +246,7 @@ impl RunnerState {
         let mut guard = self
             .bound_addr
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         *guard = addr;
     }
 
@@ -422,7 +380,7 @@ impl RunnerState {
         let mut guard = self
             .cli_config
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         *guard = next;
         self.quota_prober.invalidate_cache();
     }
@@ -438,10 +396,7 @@ impl RunnerState {
         &self,
         transform: impl FnOnce(&CliConfig) -> Result<CliConfig, E>,
     ) -> Result<CliConfig, CliConfigUpdateError<E>> {
-        let _io_guard = self
-            .cli_config_io_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _io_guard = lock_or_recover(&self.cli_config_io_lock);
         let prior = self.cli_config().map_err(CliConfigUpdateError::Persist)?;
         let next = transform(&prior).map_err(CliConfigUpdateError::Rejected)?;
         if let Some(dir) = &self.state_dir {
@@ -463,10 +418,7 @@ impl RunnerState {
         };
         let entry = ActiveProcessLedgerEntry::from_ownership(run_id.clone(), identity);
         {
-            let mut ledger = self
-                .active_process_ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ledger = lock_or_recover(&self.active_process_ledger);
             ledger.insert(run_id, entry);
         }
         self.flush_active_process_ledger_async(state_dir).await;
@@ -478,10 +430,7 @@ impl RunnerState {
             return;
         };
         let removed = {
-            let mut ledger = self
-                .active_process_ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ledger = lock_or_recover(&self.active_process_ledger);
             ledger.remove(run_id).is_some()
         };
         if removed {
@@ -505,7 +454,8 @@ impl RunnerState {
                 ledger_key,
                 ownership,
             } => {
-                self.reconcile_reaped_warm_process(&ledger_key, &ownership);
+                lock_or_recover(&self.run_registry)
+                    .reconcile_reaped_warm_process(&ledger_key, &ownership);
                 self.remove_active_process_async(&ledger_key).await;
             }
             WarmLedgerEvent::WarmSessionTurnRetained {
@@ -513,7 +463,8 @@ impl RunnerState {
                 ledger_key,
                 ownership,
             } => {
-                self.record_warm_session_turn_retained(&run_id, ledger_key, ownership);
+                lock_or_recover(&self.run_registry)
+                    .record_warm_turn_retained(&run_id, ledger_key, ownership);
             }
         }
     }
@@ -522,15 +473,9 @@ impl RunnerState {
         let ledger = Arc::clone(&self.active_process_ledger);
         let io_lock = Arc::clone(&self.ledger_io_lock);
         let _ = tokio::task::spawn_blocking(move || {
-            let _io_guard = io_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let snapshot: Vec<ActiveProcessLedgerEntry> = ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-                .cloned()
-                .collect();
+            let _io_guard = lock_or_recover(&io_lock);
+            let snapshot: Vec<ActiveProcessLedgerEntry> =
+                lock_or_recover(&ledger).values().cloned().collect();
             if let Err(err) = state_dir.save_active_processes(&snapshot) {
                 tracing::warn!(%err, "failed to persist active_processes.json");
             }
@@ -538,23 +483,10 @@ impl RunnerState {
         .await;
     }
 
-    /// Register a bounded event replay journal for a streaming run.
+    /// Register a bounded event replay journal, retained for replay after the guard is dropped.
     #[must_use]
-    pub(crate) fn create_run_stream(&self, run_id: &str) -> Arc<RunStreamJournal> {
-        let mut streams = self
-            .run_streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        streams.register(run_id)
-    }
-
-    /// Mark a run stream journal completed so it joins the bounded retention ring.
-    pub(crate) fn mark_run_stream_completed(&self, run_id: &str) {
-        let mut streams = self
-            .run_streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        streams.mark_completed(run_id);
+    pub(crate) fn create_run_stream(&self, run_id: &str) -> RunStreamGuard {
+        RunStreamRegistry::register(&self.run_streams, run_id)
     }
 
     /// Look up an active or recently completed run stream journal for cursor replay.

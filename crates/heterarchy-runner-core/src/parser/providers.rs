@@ -1,32 +1,49 @@
 //! Terminal JSONL parsers for Codex, Antigravity (`agy`), and Claude Code.
 
-use std::path::Path;
-
 use serde_json::{Map, Value};
 
 use super::agy_transcript::{
-    read_agy_conversation_thinking_with_gemini_dir, read_agy_terminal_planner_reply_with_gemini_dir,
+    AgyDirs, read_agy_conversation_thinking, read_agy_terminal_planner_reply,
 };
 use super::telemetry::{ObservedRateLimitSignal, UsageReceiptAccumulator, observe_rate_limit_json};
 use super::{
-    CliParsedOutput, ReplyLimitExceeded, append_unique_thought, extract_diagnostic_str,
-    extract_reasoning_summary, join_bounded_summaries, json_objects, string_field,
+    CliParsedOutput, ReasoningLog, ReplyLimitExceeded, extract_diagnostic_str,
+    extract_reasoning_summary, json_objects, string_field,
 };
 use crate::types::{
     CliEventMetadata, MAX_CLI_EVENTS, MAX_CLI_REPLY_CHARS, MAX_CLI_SUMMARY_CHARS,
     truncate_prefix_chars,
 };
 
+fn record_event(
+    events: &mut Vec<CliEventMetadata>,
+    event_type: &str,
+    item_type: Option<&str>,
+    status: Option<&str>,
+) {
+    if events.len() < MAX_CLI_EVENTS {
+        events.push(CliEventMetadata {
+            sequence: u64::try_from(events.len() + 1).unwrap_or(u64::MAX),
+            event_type: truncate_prefix_chars(event_type, 120),
+            item_type: item_type.map(|text| truncate_prefix_chars(text, 120)),
+            status: status.map(|text| truncate_prefix_chars(text, 80)),
+        });
+    }
+}
+
+fn bounded_reply(reply: Option<String>) -> Result<Option<String>, ReplyLimitExceeded> {
+    match reply {
+        Some(text) if text.chars().nth(MAX_CLI_REPLY_CHARS).is_some() => Err(ReplyLimitExceeded),
+        reply => Ok(reply),
+    }
+}
+
 /// Extract non-empty `codex` final reply, reasoning summary, usage receipt,
 /// rate-limit detail, and event metadata.
-///
-/// # Errors
-/// Returns [`ReplyLimitExceeded`] if the assembled assistant reply exceeds
-/// [`MAX_CLI_REPLY_CHARS`].
-pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitExceeded> {
+pub(crate) fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitExceeded> {
     let mut replies = Vec::new();
     let mut updated_reply: Option<String> = None;
-    let mut summary_parts = Vec::new();
+    let mut reasoning = ReasoningLog::default();
     let mut diagnostic: Option<String> = None;
     let mut events = Vec::new();
     let mut has_error_event = false;
@@ -52,18 +69,8 @@ pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitEx
 
         usage.fold_codex_event(&event, event_type);
 
-        if events.len() < MAX_CLI_EVENTS {
-            let status = event
-                .get("status")
-                .and_then(Value::as_str)
-                .map(|s| truncate_prefix_chars(s, 80));
-            events.push(CliEventMetadata {
-                sequence: u64::try_from(events.len() + 1).unwrap_or(u64::MAX),
-                event_type: truncate_prefix_chars(event_type, 120),
-                item_type: item_type.map(|s| truncate_prefix_chars(s, 120)),
-                status,
-            });
-        }
+        let status = event.get("status").and_then(Value::as_str);
+        record_event(&mut events, event_type, item_type, status);
 
         if matches!(event_type, "error" | "turn.failed") {
             has_error_event = true;
@@ -86,7 +93,7 @@ pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitEx
         if item_type == Some("reasoning") {
             let thought = extract_reasoning_summary(item, true)
                 .or_else(|| extract_reasoning_summary(&event, false));
-            append_unique_thought(&mut summary_parts, thought);
+            reasoning.push(&thought.unwrap_or_default());
         }
         if item_type == Some("agent_message")
             && let Some(text_value) = string_field(item, &["text", "response"])
@@ -108,16 +115,9 @@ pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitEx
         None
     };
 
-    if reply
-        .as_ref()
-        .is_some_and(|text| text.chars().count() > MAX_CLI_REPLY_CHARS)
-    {
-        return Err(ReplyLimitExceeded);
-    }
-
     Ok(CliParsedOutput {
-        reply,
-        reasoning_summary: join_bounded_summaries(&summary_parts),
+        reply: bounded_reply(reply)?,
+        reasoning_summary: reasoning.summary(),
         events,
         diagnostic,
         has_error_event,
@@ -133,8 +133,8 @@ pub fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitEx
 struct AgyParseState {
     reply: Option<String>,
     step_reply: Option<String>,
-    delta_chunks: Vec<String>,
-    summary_parts: Vec<String>,
+    delta_reply: String,
+    reasoning: ReasoningLog,
     conversation_id: Option<String>,
     diagnostic: Option<String>,
     events: Vec<CliEventMetadata>,
@@ -175,14 +175,7 @@ impl AgyParseState {
             }
         });
 
-        if self.events.len() < MAX_CLI_EVENTS {
-            self.events.push(CliEventMetadata {
-                sequence: u64::try_from(self.events.len() + 1).unwrap_or(u64::MAX),
-                event_type: truncate_prefix_chars(&event_type, 120),
-                item_type: step_type.map(|s| truncate_prefix_chars(s, 120)),
-                status: event_status.map(|s| truncate_prefix_chars(s, 80)),
-            });
-        }
+        record_event(&mut self.events, &event_type, step_type, event_status);
 
         if matches!(event_type.as_str(), "error" | "turn.failed") {
             self.has_error_event = true;
@@ -190,16 +183,14 @@ impl AgyParseState {
             self.rate_limit_signal.merge(observe_rate_limit_json(event));
         }
         if event_type == "step_update" && step_type == Some("thinking") {
-            append_unique_thought(
-                &mut self.summary_parts,
-                extract_reasoning_summary(step_update, true),
-            );
+            self.reasoning
+                .push(&extract_reasoning_summary(step_update, true).unwrap_or_default());
         }
         if event_type == "step_update" && step_type == Some("agent_response") {
             self.step_reply = string_field(step_update, &["response", "text", "content"])
                 .or_else(|| self.step_reply.take());
             if let Some(delta) = step_update.get("text_delta").and_then(Value::as_str) {
-                self.delta_chunks.push(delta.to_owned());
+                self.delta_reply.push_str(delta);
             }
         }
         if event_type == "result" {
@@ -209,15 +200,12 @@ impl AgyParseState {
 
     fn fold_result_event(&mut self, event: &Map<String, Value>, result_obj: &Map<String, Value>) {
         self.reply = string_field(result_obj, &["response"]).or_else(|| self.reply.take());
-        append_unique_thought(
-            &mut self.summary_parts,
-            extract_reasoning_summary(result_obj, false),
-        );
+        self.reasoning
+            .push(&extract_reasoning_summary(result_obj, false).unwrap_or_default());
         let result_status = string_field(result_obj, &["status"])
             .unwrap_or_default()
             .to_ascii_lowercase();
         let error_text = extract_diagnostic_str(result_obj);
-        let denied_note = denied_actions_diagnostic(result_obj);
         if error_text.is_some()
             || matches!(
                 result_status.as_str(),
@@ -229,27 +217,26 @@ impl AgyParseState {
             self.rate_limit_signal.merge(observe_rate_limit_json(event));
         } else if self.reply.is_some()
             || (result_status == "success"
-                && (self.step_reply.is_some() || !self.delta_chunks.is_empty()))
+                && (self.step_reply.is_some() || !self.delta_reply.is_empty()))
         {
             self.terminal_success = true;
-        } else if let Some(note) = denied_note {
+        } else if let Some(note) = denied_actions_diagnostic(result_obj) {
             self.diagnostic = Some(note);
         }
     }
 }
 
 /// Extract `agy` final reply, thinking summary (including `transcript.jsonl` fallback),
-/// and event metadata, checking an optional isolated `--gemini_dir` root first.
+/// and event metadata.
 ///
 /// # Errors
 /// Returns [`ReplyLimitExceeded`] if the assembled assistant reply exceeds
 /// [`MAX_CLI_REPLY_CHARS`].
-pub fn parse_agy_output_with_gemini_dir(
+pub(crate) fn parse_agy_output(
     stdout: &[u8],
-    agy_home_dir: Option<&Path>,
-    agy_gemini_dir: Option<&Path>,
+    dirs: AgyDirs<'_>,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
-    parse_agy_output_inner(stdout, agy_home_dir, agy_gemini_dir, false)
+    parse_agy_output_inner(stdout, dirs, false)
 }
 
 /// Extract `agy` output after timeout or idle interruption, recovering any
@@ -258,83 +245,54 @@ pub fn parse_agy_output_with_gemini_dir(
 /// # Errors
 /// Returns [`ReplyLimitExceeded`] if the recovered assistant reply exceeds
 /// [`MAX_CLI_REPLY_CHARS`].
-pub fn parse_agy_recovery_output_with_gemini_dir(
+pub(crate) fn parse_agy_recovery_output(
     stdout: &[u8],
-    agy_home_dir: Option<&Path>,
-    agy_gemini_dir: Option<&Path>,
+    dirs: AgyDirs<'_>,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
-    parse_agy_output_inner(stdout, agy_home_dir, agy_gemini_dir, true)
+    parse_agy_output_inner(stdout, dirs, true)
 }
 
 fn parse_agy_output_inner(
     stdout: &[u8],
-    agy_home_dir: Option<&Path>,
-    agy_gemini_dir: Option<&Path>,
+    dirs: AgyDirs<'_>,
     recover_transcript_reply: bool,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
     let mut state = AgyParseState::default();
     for event in json_objects(stdout) {
         state.fold_event(&event);
     }
+    let conversation_id = state.conversation_id.as_deref();
 
-    if state.summary_parts.is_empty() {
-        let (transcript_thoughts, _) = read_agy_conversation_thinking_with_gemini_dir(
-            state.conversation_id.as_deref(),
-            0,
-            agy_home_dir,
-            agy_gemini_dir,
-        );
-        for thought in transcript_thoughts {
-            append_unique_thought(&mut state.summary_parts, Some(thought));
+    if state.reasoning.is_empty() {
+        for thought in read_agy_conversation_thinking(conversation_id, 0, dirs).0 {
+            state.reasoning.push(&thought);
         }
     }
 
-    let delta_reply = {
-        let joined = state.delta_chunks.concat();
-        if joined.trim().is_empty() {
-            None
-        } else {
-            Some(joined)
-        }
-    };
-    let mut final_reply = state.reply.or(state.step_reply).or(delta_reply);
-    if recover_transcript_reply && final_reply.is_none() {
-        final_reply = read_agy_terminal_planner_reply_with_gemini_dir(
-            state.conversation_id.as_deref(),
-            agy_home_dir,
-            agy_gemini_dir,
-        );
-    }
-
-    if final_reply
-        .as_ref()
-        .is_some_and(|text| text.chars().count() > MAX_CLI_REPLY_CHARS)
-    {
-        return Err(ReplyLimitExceeded);
+    let delta_reply = Some(state.delta_reply).filter(|text| !text.trim().is_empty());
+    let mut reply = state.reply.or(state.step_reply).or(delta_reply);
+    if recover_transcript_reply && reply.is_none() {
+        reply = read_agy_terminal_planner_reply(conversation_id, dirs);
     }
 
     Ok(CliParsedOutput {
-        reply: final_reply,
-        reasoning_summary: join_bounded_summaries(&state.summary_parts),
+        reply: bounded_reply(reply)?,
+        reasoning_summary: state.reasoning.summary(),
         events: state.events,
         diagnostic: state.diagnostic,
         has_error_event: state.has_error_event,
         terminal_success: state.terminal_success,
         rate_limit: state.rate_limit_signal.detail,
         rate_limit_kind: state.rate_limit_signal.kind,
-        usage_receipt: state.usage.finish_for_agy(
-            state.conversation_id.as_deref(),
-            crate::discovery::epoch_ms(),
-        ),
+        usage_receipt: state
+            .usage
+            .finish_for_agy(conversation_id, crate::discovery::epoch_ms()),
         provider_session_id: state.conversation_id,
     })
 }
 
 fn denied_actions_diagnostic(result_obj: &Map<String, Value>) -> Option<String> {
     let raw = result_obj.get("denied_actions")?.as_array()?;
-    if raw.is_empty() {
-        return None;
-    }
     let names: Vec<String> = raw
         .iter()
         .filter_map(Value::as_object)
@@ -343,18 +301,14 @@ fn denied_actions_diagnostic(result_obj: &Map<String, Value>) -> Option<String> 
             string_field(entry, &["display_name", "action"]).unwrap_or_else(|| "tool".to_owned())
         })
         .collect();
-    if names.is_empty() {
-        None
-    } else {
-        Some(format!("denied_actions: {}", names.join(", ")))
-    }
+    (!names.is_empty()).then(|| format!("denied_actions: {}", names.join(", ")))
 }
 
 #[derive(Default)]
 struct ClaudeParseState {
     final_result: Option<String>,
     assistant_texts: Vec<String>,
-    summary_parts: Vec<String>,
+    reasoning: ReasoningLog,
     diagnostic: Option<String>,
     events: Vec<CliEventMetadata>,
     has_error_event: bool,
@@ -376,15 +330,16 @@ impl ClaudeParseState {
 
         if self.events.len() < MAX_CLI_EVENTS {
             let item_type = subtype.map(str::to_owned).or_else(|| {
-                (event_type == "assistant").then(|| primary_claude_assistant_block_type(event))?
+                (event_type == "assistant")
+                    .then(|| primary_claude_assistant_block_type(event))
+                    .flatten()
             });
-            let status = claude_event_status(event, subtype);
-            self.events.push(CliEventMetadata {
-                sequence: u64::try_from(self.events.len() + 1).unwrap_or(u64::MAX),
-                event_type: truncate_prefix_chars(event_type, 120),
-                item_type: item_type.map(|s| truncate_prefix_chars(&s, 120)),
-                status: status.map(|s| truncate_prefix_chars(&s, 80)),
-            });
+            record_event(
+                &mut self.events,
+                event_type,
+                item_type.as_deref(),
+                claude_event_status(event, subtype).as_deref(),
+            );
         }
 
         match event_type {
@@ -407,20 +362,15 @@ impl ClaudeParseState {
             self.has_error_event = true;
             self.diagnostic = Some(err_text);
         }
-        let Some(blocks) = claude_content_blocks(event) else {
-            return;
-        };
-        for block in blocks {
+        for block in claude_content_blocks(event) {
             match block.get("type").and_then(Value::as_str) {
                 Some("thinking") => {
-                    let thought = string_field(block, &["thinking", "text"])
-                        .map(|s| truncate_prefix_chars(&s, MAX_CLI_SUMMARY_CHARS));
-                    append_unique_thought(&mut self.summary_parts, thought);
+                    let thought = string_field(block, &["thinking", "text"]).unwrap_or_default();
+                    self.reasoning
+                        .push(&truncate_prefix_chars(&thought, MAX_CLI_SUMMARY_CHARS));
                 }
                 Some("text") => {
-                    if let Some(text) = string_field(block, &["text"]) {
-                        self.assistant_texts.push(text);
-                    }
+                    self.assistant_texts.extend(string_field(block, &["text"]));
                 }
                 _ => {}
             }
@@ -463,34 +413,23 @@ impl ClaudeParseState {
 /// # Errors
 /// Returns [`ReplyLimitExceeded`] if the assembled assistant reply exceeds
 /// [`MAX_CLI_REPLY_CHARS`].
-pub fn parse_claude_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitExceeded> {
+pub(crate) fn parse_claude_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitExceeded> {
     let mut state = ClaudeParseState::default();
     for event in json_objects(stdout) {
         state.fold_event(&event);
     }
 
     let reply = state.final_result.or_else(|| {
-        if state.terminal_success && !state.assistant_texts.is_empty() {
-            Some(state.assistant_texts.join("\n\n"))
-        } else {
-            None
-        }
+        (state.terminal_success && !state.assistant_texts.is_empty())
+            .then(|| state.assistant_texts.join("\n\n"))
     });
-
-    if reply
-        .as_ref()
-        .is_some_and(|text| text.chars().count() > MAX_CLI_REPLY_CHARS)
-    {
-        return Err(ReplyLimitExceeded);
-    }
-
     let rejected_without_success =
         !state.terminal_success && state.rate_limit_signal.kind.is_some();
     let has_error_event = state.has_error_event || rejected_without_success;
 
     Ok(CliParsedOutput {
-        reply,
-        reasoning_summary: join_bounded_summaries(&state.summary_parts),
+        reply: bounded_reply(reply)?,
+        reasoning_summary: state.reasoning.summary(),
         events: state.events,
         diagnostic: state.diagnostic,
         has_error_event,
@@ -504,49 +443,39 @@ pub fn parse_claude_output(stdout: &[u8]) -> Result<CliParsedOutput, ReplyLimitE
 
 pub(super) fn claude_content_blocks(
     event: &Map<String, Value>,
-) -> Option<Vec<&Map<String, Value>>> {
-    let arr = event
+) -> impl Iterator<Item = &Map<String, Value>> {
+    event
         .get("message")
-        .and_then(Value::as_object)
-        .and_then(|msg| msg.get("content"))
-        .and_then(Value::as_array)?;
-    Some(arr.iter().filter_map(Value::as_object).collect())
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
 }
 
+/// Name the most telling block of an assistant event: tool call, then text, then thinking.
 fn primary_claude_assistant_block_type(event: &Map<String, Value>) -> Option<String> {
-    let blocks = claude_content_blocks(event)?;
-    for block in &blocks {
-        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-            return string_field(block, &["name"]).or_else(|| Some("tool_use".to_owned()));
+    let mut fallback = None;
+    for block in claude_content_blocks(event) {
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => {
+                return string_field(block, &["name"]).or_else(|| Some("tool_use".to_owned()));
+            }
+            Some("text") if string_field(block, &["text"]).is_some() => fallback = Some("text"),
+            Some("thinking") => fallback = fallback.or(Some("thinking")),
+            _ => {}
         }
     }
-    for block in &blocks {
-        if block.get("type").and_then(Value::as_str) == Some("text")
-            && string_field(block, &["text"]).is_some()
-        {
-            return Some("text".to_owned());
-        }
-    }
-    for block in &blocks {
-        if block.get("type").and_then(Value::as_str) == Some("thinking") {
-            return Some("thinking".to_owned());
-        }
-    }
-    None
+    fallback.map(str::to_owned)
 }
 
 fn claude_event_status(event: &Map<String, Value>, subtype: Option<&str>) -> Option<String> {
-    if let Some(status) = string_field(event, &["status"]) {
-        return Some(status);
-    }
-    if let Some(rl_status) = event
-        .get("rate_limit_info")
-        .and_then(Value::as_object)
-        .and_then(|info| string_field(info, &["status"]))
-    {
-        return Some(rl_status);
-    }
-    subtype.map(str::to_owned)
+    string_field(event, &["status"])
+        .or_else(|| {
+            let info = event.get("rate_limit_info")?.as_object()?;
+            string_field(info, &["status"])
+        })
+        .or_else(|| subtype.map(str::to_owned))
 }
 
 fn extract_claude_errors_array(event: &Map<String, Value>) -> Option<String> {
@@ -560,9 +489,5 @@ fn extract_claude_errors_array(event: &Map<String, Value>) -> Option<String> {
         })
         .take(4)
         .collect();
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("; "))
-    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }

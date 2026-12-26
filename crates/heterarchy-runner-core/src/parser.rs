@@ -9,10 +9,10 @@ mod telemetry;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use agy_transcript::AgyDirs;
 pub(crate) use projector::{LiveCliStreamProjector, ProjectorProviderConfig};
-pub use providers::{
-    parse_agy_output_with_gemini_dir, parse_agy_recovery_output_with_gemini_dir,
-    parse_claude_output, parse_codex_output,
+pub(crate) use providers::{
+    parse_agy_output, parse_agy_recovery_output, parse_claude_output, parse_codex_output,
 };
 pub(crate) use telemetry::{ObservedRateLimitKind, resolve_cli_failure};
 
@@ -72,61 +72,38 @@ pub struct CliParsedOutput {
     pub provider_session_id: Option<String>,
 }
 
-/// Identify CLI login/authentication errors from diagnostic output.
-#[must_use]
-pub fn is_auth_diagnostic(diagnostic: Option<&str>) -> bool {
-    let Some(text) = diagnostic else {
-        return false;
-    };
-    let lowered = text.to_ascii_lowercase();
-    AUTH_MARKERS.iter().any(|marker| lowered.contains(marker))
-}
-
-/// Identify offline or unreachable model-route errors from diagnostic output.
-#[must_use]
-pub fn is_route_diagnostic(diagnostic: Option<&str>) -> bool {
-    let Some(text) = diagnostic else {
-        return false;
-    };
-    let lowered = text.to_ascii_lowercase();
-    ROUTE_MARKERS.iter().any(|marker| lowered.contains(marker))
-}
-
 /// Identify CLI timeout errors (e.g. `agy --print-timeout`) from diagnostic output.
 #[must_use]
-pub fn is_timeout_diagnostic(diagnostic: Option<&str>) -> bool {
-    let Some(text) = diagnostic else {
-        return false;
-    };
-    let lowered = text.to_ascii_lowercase();
-    TIMEOUT_MARKERS
-        .iter()
-        .any(|marker| lowered.contains(marker))
+pub(crate) fn is_timeout_diagnostic(diagnostic: Option<&str>) -> bool {
+    diagnostic.is_some_and(|text| contains_any(&text.to_ascii_lowercase(), &TIMEOUT_MARKERS))
+}
+
+fn contains_any(lowered: &str, markers: &[&str]) -> bool {
+    markers.iter().any(|marker| lowered.contains(marker))
 }
 
 pub(super) fn json_objects(stdout: &[u8]) -> impl Iterator<Item = Map<String, Value>> + '_ {
     stdout.split(|&b| b == b'\n').filter_map(|line| {
-        let trimmed = line.trim_ascii();
-        if trimmed.is_empty() {
-            return None;
-        }
-        match serde_json::from_slice::<Value>(trimmed) {
-            Ok(Value::Object(map)) => Some(map),
-            _ => None,
-        }
+        serde_json::from_slice::<Value>(line.trim_ascii())
+            .ok()
+            .and_then(into_object)
     })
 }
 
-pub(super) fn string_field(obj: &Map<String, Value>, fields: &[&str]) -> Option<String> {
-    for field in fields {
-        if let Some(Value::String(s)) = obj.get(*field) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
+fn into_object(value: Value) -> Option<Map<String, Value>> {
+    match value {
+        Value::Object(map) => Some(map),
+        _ => None,
     }
-    None
+}
+
+pub(super) fn string_field(obj: &Map<String, Value>, fields: &[&str]) -> Option<String> {
+    fields
+        .iter()
+        .filter_map(|field| obj.get(*field).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 pub(super) fn extract_diagnostic_str(obj: &Map<String, Value>) -> Option<String> {
@@ -166,35 +143,37 @@ pub(super) fn extract_reasoning_summary(
     summary.map(|s| truncate_prefix_chars(&s, MAX_CLI_SUMMARY_CHARS))
 }
 
-pub(super) fn append_unique_thought(parts: &mut Vec<String>, candidate: Option<String>) {
-    let Some(text) = candidate else {
-        return;
-    };
-    let cleaned = text.trim();
-    if cleaned.is_empty() {
-        return;
-    }
-    if parts.last().map(String::as_str) != Some(cleaned) {
-        parts.push(cleaned.to_owned());
-    }
+/// Distinct consecutive reasoning blocks, retaining only the tail a summary can show.
+#[derive(Debug, Default)]
+pub(super) struct ReasoningLog {
+    joined: String,
+    last_block: String,
 }
 
-pub(super) fn append_distinct_blocks(target: &mut Vec<String>, candidates: Vec<String>) -> bool {
-    let mut changed = false;
-    for item in candidates {
-        let cleaned = item.trim();
-        if !cleaned.is_empty() && target.last().map(String::as_str) != Some(cleaned) {
-            target.push(cleaned.to_owned());
-            changed = true;
+impl ReasoningLog {
+    /// Append `block` unless it is blank or repeats the previous one; returns whether it changed.
+    pub(super) fn push(&mut self, block: &str) -> bool {
+        let block = block.trim();
+        if block.is_empty() || block == self.last_block {
+            return false;
         }
+        if !self.joined.is_empty() {
+            self.joined.push_str("\n\n");
+        }
+        self.joined.push_str(block);
+        block.clone_into(&mut self.last_block);
+        // Any char is at most 4 bytes, so this still trims well before the log can grow.
+        if self.joined.len() > 8 * MAX_CLI_SUMMARY_CHARS {
+            self.joined = truncate_suffix_chars(&self.joined, MAX_CLI_SUMMARY_CHARS);
+        }
+        true
     }
-    changed
-}
 
-pub(super) fn join_bounded_summaries(parts: &[String]) -> Option<String> {
-    if parts.is_empty() {
-        return None;
+    pub(super) fn is_empty(&self) -> bool {
+        self.joined.is_empty()
     }
-    let joined = parts.join("\n\n");
-    Some(truncate_suffix_chars(&joined, MAX_CLI_SUMMARY_CHARS))
+
+    pub(super) fn summary(&self) -> Option<String> {
+        (!self.is_empty()).then(|| truncate_suffix_chars(&self.joined, MAX_CLI_SUMMARY_CHARS))
+    }
 }

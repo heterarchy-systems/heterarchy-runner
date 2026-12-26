@@ -13,7 +13,7 @@ use futures_core::Stream;
 use heterarchy_runner_core::CliRunResponse;
 use serde::Serialize;
 use tokio_stream::wrappers::WatchStream;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::DropGuard;
 
 use crate::stream_hub::{ReplayStep, RunStreamJournal};
 
@@ -39,36 +39,36 @@ where
     response
 }
 
-pub(super) struct StreamDropGuard {
-    pub(super) cancel_token: CancellationToken,
-    pub(super) cancel_on_disconnect: bool,
-    pub(super) completed: bool,
-}
-
-impl Drop for StreamDropGuard {
-    fn drop(&mut self) {
-        if self.cancel_on_disconnect && !self.completed {
-            self.cancel_token.cancel();
-        }
-    }
-}
-
+/// Replays a run's journal from a cursor, then follows it until the terminal event.
 pub(super) struct ReplaySseStream {
-    pub(super) journal: Arc<RunStreamJournal>,
-    pub(super) watch_stream: WatchStream<u64>,
-    pub(super) include_started: bool,
-    pub(super) sent_started: bool,
-    pub(super) cursor_seq: u64,
-    pub(super) final_sent: bool,
-    pub(super) drop_guard: Option<StreamDropGuard>,
+    journal: Arc<RunStreamJournal>,
+    changes: WatchStream<()>,
+    awaiting_started: bool,
+    cursor_seq: u64,
+    finished: bool,
+    /// Cancels the run when the client disconnects before the terminal event.
+    cancel_on_disconnect: Option<DropGuard>,
 }
 
 impl ReplaySseStream {
-    fn mark_finished(&mut self) {
-        self.final_sent = true;
-        if let Some(guard) = self.drop_guard.as_mut() {
-            guard.completed = true;
+    pub(super) fn new(
+        journal: Arc<RunStreamJournal>,
+        since_seq: u64,
+        cancel_on_disconnect: Option<DropGuard>,
+    ) -> Self {
+        Self {
+            changes: WatchStream::new(journal.subscribe()),
+            journal,
+            awaiting_started: since_seq == 0,
+            cursor_seq: since_seq,
+            finished: false,
+            cancel_on_disconnect,
         }
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+        self.cancel_on_disconnect.take().map(DropGuard::disarm);
     }
 }
 
@@ -76,17 +76,16 @@ impl Stream for ReplaySseStream {
     type Item = Result<Event, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.final_sent {
+        if self.finished {
             return Poll::Ready(None);
         }
 
         loop {
             let this = self.as_mut().get_mut();
-            match this.journal.poll_next_frame(
-                &mut this.sent_started,
-                this.include_started,
-                &mut this.cursor_seq,
-            ) {
+            match this
+                .journal
+                .poll_next_frame(&mut this.awaiting_started, &mut this.cursor_seq)
+            {
                 ReplayStep::Started(started) => {
                     return Poll::Ready(Some(Ok(encode_json_sse_event("started", &started, None))));
                 }
@@ -110,8 +109,8 @@ impl Stream for ReplaySseStream {
                     this.mark_finished();
                     return Poll::Ready(None);
                 }
-                ReplayStep::Pending => match Pin::new(&mut this.watch_stream).poll_next(cx) {
-                    Poll::Ready(Some(_)) => {}
+                ReplayStep::Pending => match Pin::new(&mut this.changes).poll_next(cx) {
+                    Poll::Ready(Some(())) => {}
                     Poll::Ready(None) => {
                         this.mark_finished();
                         return Poll::Ready(None);
@@ -123,19 +122,10 @@ impl Stream for ReplaySseStream {
     }
 }
 
-pub(super) struct SingleFinalSseStream {
-    pub(super) final_resp: Option<CliRunResponse>,
-}
-
-impl Stream for SingleFinalSseStream {
-    type Item = Result<Event, Infallible>;
-
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.final_resp.take() {
-            Some(resp) => Poll::Ready(Some(Ok(encode_json_sse_event("final", &resp, None)))),
-            None => Poll::Ready(None),
-        }
-    }
+pub(super) fn final_event_stream(
+    response: &CliRunResponse,
+) -> impl Stream<Item = Result<Event, Infallible>> + use<> {
+    tokio_stream::once(Ok(encode_json_sse_event("final", response, None)))
 }
 
 fn encode_json_sse_event<T: Serialize>(
@@ -143,10 +133,10 @@ fn encode_json_sse_event<T: Serialize>(
     payload: &T,
     event_id: Option<&str>,
 ) -> Event {
-    let base = match event_id {
-        Some(id) => Event::default().id(id).event(event_name),
-        None => Event::default().event(event_name),
-    };
+    let mut base = Event::default().event(event_name);
+    if let Some(id) = event_id {
+        base = base.id(id);
+    }
     match base.json_data(payload) {
         Ok(event) => event,
         Err(err) => Event::default()

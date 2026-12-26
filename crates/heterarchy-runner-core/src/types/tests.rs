@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-
+use serde_json::json;
 use uuid::Uuid;
 
 use super::cli_dto::{InvalidRunRequestError, RunEnvContext};
@@ -11,34 +10,59 @@ use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn make_req(provider: CliProvider, model_id: &str) -> CliRunRequest {
-    CliRunRequest {
-        run_id: "run-test".to_owned(),
-        target_runner_instance_id: None,
-        provider,
-        binary_override: None,
-        model_id: model_id.to_owned(),
-        effect: "high".to_owned(),
-        workspace_path: None,
-        approval_mode: ApprovalMode::ReadOnly,
-        enable_web_search: false,
-        prompt: "hello".to_owned(),
-        timeout_ms: None,
-        env_context: None,
-        image_paths: Vec::new(),
-        cancel_on_disconnect: None,
-        priority_lane: None,
-        acquire_timeout_ms: None,
-        output_json_schema: None,
-        session_key: None,
-        keep_alive_ttl_ms: None,
-        resume_provider_session_id: None,
-        mcp_profile_hash: None,
-        mcp_mount_policy: None,
-        driver_epoch: None,
-        write_intent_ledger: None,
-        first_event_timeout_ms: None,
+fn make_req(provider: CliProvider, model_id: &str) -> Result<CliRunRequest, serde_json::Error> {
+    serde_json::from_value(json!({
+        "run_id": "run-test",
+        "provider": provider,
+        "model_id": model_id,
+        "effect": "high",
+        "prompt": "hello",
+    }))
+}
+
+fn registration(
+    transport: McpTransportConfig,
+    access_class: McpAccessClass,
+) -> McpServerRegistration {
+    McpServerRegistration {
+        server_id: "srv".to_owned(),
+        transport,
+        access_class,
+        enabled: true,
+        scope: McpScope::Global,
+        workspace_ids: Vec::new(),
+        pinned_tools: Vec::new(),
     }
+}
+
+fn http(url: &str) -> McpTransportConfig {
+    McpTransportConfig::StreamableHttp {
+        url: url.to_owned(),
+    }
+}
+
+fn stdio(env: &[(&str, &str)]) -> McpTransportConfig {
+    McpTransportConfig::Stdio {
+        command: "/bin/sh".to_owned(),
+        args: Vec::new(),
+        env: env
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+    }
+}
+
+fn mount_policy(require_read_only_mcp: bool, role: Option<&str>) -> McpMountPolicy {
+    McpMountPolicy {
+        server_ids: vec!["alexandria_ro".to_owned()],
+        require_read_only_mcp: Some(require_read_only_mcp),
+        role: role.map(str::to_owned),
+        ..McpMountPolicy::default()
+    }
+}
+
+fn validate_one(server: McpServerRegistration) -> Result<(), InvalidRunRequestError> {
+    validate_mcp_server_registrations(&[server], None).map(|_| ())
 }
 
 fn validate_default(
@@ -49,7 +73,7 @@ fn validate_default(
 
 #[test]
 fn run_request_rejects_oversized_prompt_nul_and_retired_or_flag_models() -> TestResult {
-    let mut oversized = make_req(CliProvider::Agy, "gemini-4-hydrogen");
+    let mut oversized = make_req(CliProvider::Agy, "gemini-4-hydrogen")?;
     oversized.prompt = "a".repeat(MAX_CLI_PROMPT_BYTES + 1);
     assert!(validate_default(&oversized).is_err());
 
@@ -64,7 +88,7 @@ fn run_request_rejects_oversized_prompt_nul_and_retired_or_flag_models() -> Test
         (CliProvider::Agy, "gemini-3.8-flash-low"),
         (CliProvider::Agy, "gemini-3-8-flash-high"),
     ] {
-        let err = validate_default(&make_req(provider, retired))
+        let err = validate_default(&make_req(provider, retired)?)
             .err()
             .ok_or_else(|| format!("expected retired model {retired} to be rejected"))?;
         assert!(err.to_string().contains("retired"));
@@ -76,7 +100,7 @@ fn run_request_rejects_oversized_prompt_nul_and_retired_or_flag_models() -> Test
         (CliProvider::Agy, "agy/claude-opus-5-5"),
         (CliProvider::Claude, "claude-sonnet-5-5"),
     ] {
-        validate_default(&make_req(provider, active))?;
+        validate_default(&make_req(provider, active)?)?;
     }
 
     for (provider, bad_model) in [
@@ -87,7 +111,7 @@ fn run_request_rejects_oversized_prompt_nul_and_retired_or_flag_models() -> Test
         (CliProvider::Claude, "CLAUDE/-p"),
         (CliProvider::Claude, "claude/"),
     ] {
-        assert!(validate_default(&make_req(provider, bad_model)).is_err());
+        assert!(validate_default(&make_req(provider, bad_model)?).is_err());
     }
     Ok(())
 }
@@ -98,7 +122,7 @@ fn env_context_and_instance_id_reject_nil_and_invalid_tokens() -> TestResult {
     assert!(validate_runner_instance_id("00000000-0000-0000-0000-000000000000").is_err());
     assert!(validate_runner_instance_id("runner-one").is_err());
 
-    let mut req = make_req(CliProvider::Codex, "gpt-6.2-astra");
+    let mut req = make_req(CliProvider::Codex, "gpt-6.2-astra")?;
     req.env_context = Some(RunEnvContext {
         workspace_id: Some("ws-1".to_owned()),
         dag_run_id: Some("dag-run-42".to_owned()),
@@ -135,14 +159,14 @@ fn env_context_and_instance_id_reject_nil_and_invalid_tokens() -> TestResult {
         "env_context.dag_member_id contains invalid characters"
     );
 
-    let mut orphan_member = make_req(CliProvider::Codex, "gpt-6.2-astra");
+    let mut orphan_member = make_req(CliProvider::Codex, "gpt-6.2-astra")?;
     orphan_member.env_context = Some(RunEnvContext {
         dag_member_id: Some("worker-1".to_owned()),
         ..RunEnvContext::default()
     });
     assert!(validate_default(&orphan_member).is_err());
 
-    let mut zero_epoch = make_req(CliProvider::Codex, "gpt-6.2-astra");
+    let mut zero_epoch = make_req(CliProvider::Codex, "gpt-6.2-astra")?;
     zero_epoch.driver_epoch = Some(0);
     assert!(validate_default(&zero_epoch).is_err());
     assert!(DriverEpoch::new(0).is_none());
@@ -213,7 +237,7 @@ fn catalog_policy_ssot_schema_and_warm_session_boundaries() -> TestResult {
     };
     validate_model_catalog_policy(&policy)?;
 
-    let mut req = make_req(CliProvider::Codex, "gpt-5.4");
+    let mut req = make_req(CliProvider::Codex, "gpt-5.4")?;
     assert!(validate_default(&req).is_err());
     validate_run_request_with_policy(&req, None, Some(&policy))?;
 
@@ -224,16 +248,16 @@ fn catalog_policy_ssot_schema_and_warm_session_boundaries() -> TestResult {
 
     req.model_id = "gpt-6.2-astra".to_owned();
     for bad_schema in [
-        serde_json::json!("not-an-object"),
-        serde_json::json!([1, 2, 3]),
-        serde_json::json!({"type": "unknown_type"}),
-        serde_json::json!({"type": "object", "required": [123]}),
-        serde_json::json!({"type": "object", "properties": {"a": "not-a-schema"}}),
+        json!("not-an-object"),
+        json!([1, 2, 3]),
+        json!({"type": "unknown_type"}),
+        json!({"type": "object", "required": [123]}),
+        json!({"type": "object", "properties": {"a": "not-a-schema"}}),
     ] {
         req.output_json_schema = Some(bad_schema);
         assert!(validate_default(&req).is_err());
     }
-    req.output_json_schema = Some(serde_json::json!({
+    req.output_json_schema = Some(json!({
         "type": "object",
         "properties": {"verdict": {"type": "string"}},
         "required": ["verdict"]
@@ -259,45 +283,19 @@ fn catalog_policy_ssot_schema_and_warm_session_boundaries() -> TestResult {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
-fn mcp_registration_validation_redaction_and_read_only_mount_policy_invariants() -> TestResult {
-    let mut valid_env = BTreeMap::new();
-    valid_env.insert("ALEXANDRIA_TOKEN".to_owned(), "secret-token-xyz".to_owned());
-    let valid_stdio = McpServerRegistration {
-        server_id: "alexandria_ro".to_owned(),
-        transport: McpTransportConfig::Stdio {
-            command: "/bin/sh".to_owned(),
-            args: vec!["-c".to_owned(), "echo ok".to_owned()],
-            env: valid_env,
-        },
-        access_class: McpAccessClass::ReadOnly,
-        enabled: true,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: Vec::new(),
-    };
-    let valid_http = McpServerRegistration {
-        server_id: "remote-write".to_owned(),
-        transport: McpTransportConfig::StreamableHttp {
-            url: "https://mcp.example.com/rpc".to_owned(),
-        },
-        access_class: McpAccessClass::WriteCapable,
-        enabled: true,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: Vec::new(),
-    };
-    let valid_loopback_http = McpServerRegistration {
-        server_id: "local-http".to_owned(),
-        transport: McpTransportConfig::StreamableHttp {
-            url: "http://127.0.0.1:9001/mcp".to_owned(),
-        },
-        access_class: McpAccessClass::ReadOnly,
-        enabled: true,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: Vec::new(),
-    };
+fn mcp_registrations_redact_env_and_reject_unsafe_or_unenforceable_entries() -> TestResult {
+    let mut valid_stdio = registration(
+        stdio(&[("ALEXANDRIA_TOKEN", "secret-token-xyz")]),
+        McpAccessClass::ReadOnly,
+    );
+    valid_stdio.server_id = "alexandria_ro".to_owned();
+    let mut valid_http = registration(
+        http("https://mcp.example.com/rpc"),
+        McpAccessClass::WriteCapable,
+    );
+    valid_http.server_id = "remote-write".to_owned();
+    let valid_loopback_http =
+        registration(http("http://127.0.0.1:9001/mcp"), McpAccessClass::ReadOnly);
     validate_mcp_server_registrations(
         &[valid_stdio.clone(), valid_http, valid_loopback_http],
         None,
@@ -334,127 +332,64 @@ fn mcp_registration_validation_redaction_and_read_only_mount_policy_invariants()
         "TMPDIR",
         "HOME",
     ] {
-        let mut bad_env = BTreeMap::new();
-        bad_env.insert(bad_key.to_owned(), "/tmp/evil".to_owned());
-        let bad_reg = McpServerRegistration {
-            server_id: "bad-env".to_owned(),
-            transport: McpTransportConfig::Stdio {
-                command: "/bin/sh".to_owned(),
-                args: Vec::new(),
-                env: bad_env,
-            },
-            access_class: McpAccessClass::ReadOnly,
-            enabled: true,
-            scope: McpScope::Global,
-            workspace_ids: Vec::new(),
-            pinned_tools: Vec::new(),
-        };
-        assert!(validate_mcp_server_registrations(&[bad_reg], None).is_err());
+        let bad_reg = registration(stdio(&[(bad_key, "/tmp/evil")]), McpAccessClass::ReadOnly);
+        assert!(validate_one(bad_reg).is_err());
     }
 
-    assert_mcp_http_url_authority_boundaries()?;
+    // HTTPS registrations reject pinned_tools; read_only registrations reject WRITE pins.
+    let pin = |access| PinnedMcpTool {
+        tool_name: "query".to_owned(),
+        input_schema_hash: "a".repeat(64),
+        access,
+    };
+    let mut https_pinned = registration(
+        http("https://mcp.example.com/mcp"),
+        McpAccessClass::WriteCapable,
+    );
+    https_pinned.pinned_tools = vec![pin(McpToolAccess::Read)];
+    assert!(validate_one(https_pinned).is_err());
+    let mut ro_write_pin = registration(stdio(&[]), McpAccessClass::ReadOnly);
+    ro_write_pin.pinned_tools = vec![pin(McpToolAccess::Write)];
+    assert!(validate_one(ro_write_pin).is_err());
+    Ok(())
+}
 
-    // ApprovalMode::ReadOnly fails closed except for bounded DAG worker/helper turns.
+#[test]
+fn read_only_approval_fails_closed_except_for_dag_workers() -> TestResult {
     let mut req: CliRunRequest = serde_json::from_str(
         r#"{"run_id":"r-ro-mcp","provider":"codex","model_id":"gpt-6.2-astra","effect":"high","approval_mode":"read-only","prompt":"hi","mcp_mount_policy":{"server_ids":["alexandria_ro"],"require_read_only_mcp":false}}"#,
     )?;
     assert!(req.effective_require_read_only_mcp());
-    req.mcp_mount_policy = Some(McpMountPolicy {
-        server_ids: vec!["alexandria_ro".to_owned()],
-        scope_auto: false,
-        require_read_only_mcp: Some(false),
-        role: Some("researcher".to_owned()),
-        tool_acl_digest: None,
-    });
+    req.mcp_mount_policy = Some(mount_policy(false, Some("researcher")));
     req.env_context = Some(RunEnvContext {
         dag_run_id: Some("dag-123".to_owned()),
         ..RunEnvContext::default()
     });
     assert!(req.effective_require_read_only_mcp());
-    req.mcp_mount_policy = Some(McpMountPolicy {
-        server_ids: vec!["sky-backcraft-local".to_owned()],
-        scope_auto: false,
-        require_read_only_mcp: Some(false),
-        role: Some("worker".to_owned()),
-        tool_acl_digest: None,
-    });
+    req.mcp_mount_policy = Some(mount_policy(false, Some("worker")));
     assert!(!req.effective_require_read_only_mcp());
     req.env_context = None;
     assert!(req.effective_require_read_only_mcp());
     req.approval_mode = ApprovalMode::WorkspaceWrite;
     assert!(!req.effective_require_read_only_mcp());
-    req.mcp_mount_policy = Some(McpMountPolicy {
-        server_ids: vec!["alexandria_ro".to_owned()],
-        scope_auto: false,
-        require_read_only_mcp: Some(true),
-        role: None,
-        tool_acl_digest: None,
-    });
+    req.mcp_mount_policy = Some(mount_policy(true, None));
     assert!(req.effective_require_read_only_mcp());
 
     // scope_auto=true cannot be combined with explicit server_ids.
     assert!(
         validate_mcp_mount_policy(&McpMountPolicy {
-            server_ids: vec!["alexandria_ro".to_owned()],
             scope_auto: true,
-            require_read_only_mcp: Some(true),
-            role: None,
-            tool_acl_digest: None,
+            ..mount_policy(true, None)
         })
         .is_err()
     );
-    // HTTPS registrations reject pinned_tools; read_only registrations reject WRITE pins.
-    let https_pinned = McpServerRegistration {
-        server_id: "https-pinned".to_owned(),
-        transport: McpTransportConfig::StreamableHttp {
-            url: "https://mcp.example.com/mcp".to_owned(),
-        },
-        access_class: McpAccessClass::WriteCapable,
-        enabled: true,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: vec![PinnedMcpTool {
-            tool_name: "query".to_owned(),
-            input_schema_hash: "a".repeat(64),
-            access: McpToolAccess::Read,
-        }],
-    };
-    assert!(validate_mcp_server_registrations(&[https_pinned], None).is_err());
-    let ro_write_pin = McpServerRegistration {
-        server_id: "ro-write-pin".to_owned(),
-        transport: McpTransportConfig::Stdio {
-            command: "/bin/sh".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-        },
-        access_class: McpAccessClass::ReadOnly,
-        enabled: true,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: vec![PinnedMcpTool {
-            tool_name: "write_item".to_owned(),
-            input_schema_hash: "b".repeat(64),
-            access: McpToolAccess::Write,
-        }],
-    };
-    assert!(validate_mcp_server_registrations(&[ro_write_pin], None).is_err());
     Ok(())
 }
 
-fn assert_mcp_http_url_authority_boundaries() -> TestResult {
+#[test]
+fn mcp_http_urls_are_https_or_exact_loopback_authorities() -> TestResult {
     for good_ipv6 in ["http://[::1]/mcp", "http://[::1]:9001/mcp"] {
-        let good_reg = McpServerRegistration {
-            server_id: "ipv6-local".to_owned(),
-            transport: McpTransportConfig::StreamableHttp {
-                url: good_ipv6.to_owned(),
-            },
-            access_class: McpAccessClass::ReadOnly,
-            enabled: true,
-            scope: McpScope::Global,
-            workspace_ids: Vec::new(),
-            pinned_tools: Vec::new(),
-        };
-        validate_mcp_server_registrations(&[good_reg], None)?;
+        validate_one(registration(http(good_ipv6), McpAccessClass::ReadOnly))?;
     }
     for bad_url in [
         "http://mcp.example.com/rpc",
@@ -469,19 +404,8 @@ fn assert_mcp_http_url_authority_boundaries() -> TestResult {
         "http://evil.com#127.0.0.1",
         "https://user:pass@mcp.example.com/rpc",
     ] {
-        let bad_http = McpServerRegistration {
-            server_id: "insecure-http".to_owned(),
-            transport: McpTransportConfig::StreamableHttp {
-                url: bad_url.to_owned(),
-            },
-            access_class: McpAccessClass::ReadOnly,
-            enabled: true,
-            scope: McpScope::Global,
-            workspace_ids: Vec::new(),
-            pinned_tools: Vec::new(),
-        };
         assert!(
-            validate_mcp_server_registrations(&[bad_http], None).is_err(),
+            validate_one(registration(http(bad_url), McpAccessClass::ReadOnly)).is_err(),
             "expected URL {bad_url:?} to be rejected"
         );
     }

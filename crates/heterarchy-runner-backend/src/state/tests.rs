@@ -1,27 +1,26 @@
+use std::io::Write as _;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use heterarchy_runner_core::{
-    ChildTimingConfig, CliProvider, CliRunResponse, DEFAULT_WARM_SESSION_IDLE_TTL_MS, DriverEpoch,
-    ExecutionStatus, ProcessOwnershipIdentity, ProcessReclamationOutcome, ProtectedRunOutcome,
-    TempIsolatedCwd, WarmLedgerEvent,
+    CliRunRequest, CliRunResponse, DriverEpoch, ExecutionStatus, ProcessOwnershipIdentity,
+    ProcessReclamationOutcome, ProtectedRunOutcome, TempIsolatedCwd, WarmLedgerEvent,
+    failure_response,
 };
 use uuid::Uuid;
 
 use super::run_registry::{
-    MAX_PROTECTED_RUN_RECEIPTS, ProtectedRunEntry, RegisterAttempt, RunRegistry,
-    WARM_REAP_DRAIN_RETRY_STEP, WARM_REAP_DRAIN_THRESHOLD,
-    protected_process_identity_from_ownership,
+    MAX_PROTECTED_RUN_RECEIPTS, ProtectedRunEntry, RegisterAttempt, RetainedWarmProcess,
+    RunRegistry, WARM_REAP_DRAIN_RETRY_STEP, WARM_REAP_DRAIN_THRESHOLD,
 };
 use super::{
-    ActiveRunRegistrationError, BackendError, DEFAULT_BACKGROUND_ACQUIRE_TIMEOUT_MS,
-    DEFAULT_INTERACTIVE_RESERVED_SLOTS, DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_WARM_SESSIONS,
+    ActiveRunRegistrationError, BackendError, DEFAULT_MAX_CONCURRENCY,
     ProtectedRunRegistrationError, RunnerConfig, RunnerState, RuntimeStateMode,
 };
-use crate::persistence::{MAX_RECOVERED_UNKNOWN_RECEIPTS, RuntimeStateDir};
+use crate::persistence::{MAX_RECEIPT_JOURNAL_RECORDS, RuntimeStateDir};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -29,23 +28,32 @@ fn ep(raw: i64) -> Result<DriverEpoch, Box<dyn std::error::Error>> {
     Ok(DriverEpoch::try_from(raw)?)
 }
 
-fn test_loopback_config(max_concurrent_runs: usize, state_dir: Option<PathBuf>) -> RunnerConfig {
-    RunnerConfig {
-        bind_addr: SocketAddr::from(([127, 0, 0, 1], 8800)),
-        max_concurrent_runs,
-        interactive_reserved_slots: DEFAULT_INTERACTIVE_RESERVED_SLOTS,
-        per_provider_cap: None,
-        default_background_acquire_timeout_ms: DEFAULT_BACKGROUND_ACQUIRE_TIMEOUT_MS,
-        max_warm_sessions: DEFAULT_MAX_WARM_SESSIONS,
-        warm_session_idle_ttl_ms: DEFAULT_WARM_SESSION_IDLE_TTL_MS,
-        allow_non_loopback: false,
-        home_override: None,
-        state_mode: match state_dir {
-            Some(dir) => RuntimeStateMode::Persistent(dir),
-            None => RuntimeStateMode::EphemeralInMemory,
-        },
-        timing: ChildTimingConfig::default(),
-    }
+fn test_config(state_dir: Option<PathBuf>) -> Result<RunnerConfig, BackendError> {
+    Ok(RunnerConfig {
+        state_mode: state_dir.map_or(
+            RuntimeStateMode::EphemeralInMemory,
+            RuntimeStateMode::Persistent,
+        ),
+        ..RunnerConfig::parse_from(None, None, false)?
+    })
+}
+
+fn ephemeral_state() -> Result<RunnerState, BackendError> {
+    RunnerState::new(&test_config(None)?)
+}
+
+async fn receipt_outcome(state: &RunnerState, run_id: &str) -> ProtectedRunOutcome {
+    state.protected_run_receipt_async(run_id).await.outcome
+}
+
+async fn register_error(
+    state: &RunnerState,
+    run_id: &str,
+) -> Option<ProtectedRunRegistrationError> {
+    state
+        .register_protected_run_async(run_id, None, None)
+        .await
+        .err()
 }
 
 fn persistent_state(
@@ -53,10 +61,7 @@ fn persistent_state(
 ) -> Result<(TempIsolatedCwd, RunnerState), Box<dyn std::error::Error>> {
     let state_dir = TempIsolatedCwd::new(prefix)?;
     std::fs::set_permissions(state_dir.path(), std::fs::Permissions::from_mode(0o700))?;
-    let state = RunnerState::new(&test_loopback_config(
-        2,
-        Some(state_dir.path().to_path_buf()),
-    ))?;
+    let state = RunnerState::new(&test_config(Some(state_dir.path().to_path_buf()))?)?;
     Ok((state_dir, state))
 }
 
@@ -71,7 +76,7 @@ async fn seed_reaped_protected_runs(
         let (_tok, guard) = state
             .register_protected_run_async(&run_id, None, None)
             .await?;
-        let mut resp = test_response(&run_id, ProcessReclamationOutcome::Reaped);
+        let mut resp = test_response(&run_id, ProcessReclamationOutcome::Reaped)?;
         if with_identity {
             let pid = u32::try_from(10_000 + index)?;
             resp.pid = Some(pid);
@@ -93,7 +98,7 @@ async fn assert_stale_protected_not_admitted(
 ) {
     assert!(!higher_token.is_cancelled());
     assert_eq!(
-        state.protected_run_receipt_async(stale_id).await.outcome,
+        receipt_outcome(state, stale_id).await,
         ProtectedRunOutcome::Unknown
     );
     assert!(state.run_registry.lock().is_ok_and(|registry| {
@@ -135,7 +140,7 @@ fn parse_from_validates_loopback_and_concurrency() -> TestResult {
 
 #[test]
 fn active_run_registry_handles_duplicates_cancel_and_drop_cleanup() -> TestResult {
-    let state = RunnerState::new(&test_loopback_config(2, None))?;
+    let state = ephemeral_state()?;
 
     let (tok, guard) = state.register_active_run_with_epoch("run-1", None, None)?;
     assert_eq!(
@@ -156,7 +161,7 @@ fn active_run_registry_handles_duplicates_cancel_and_drop_cleanup() -> TestResul
 
 #[test]
 fn higher_epoch_registration_cancels_only_lower_epoch_cold_runs_for_same_dag() -> TestResult {
-    let state = RunnerState::new(&test_loopback_config(4, None))?;
+    let state = ephemeral_state()?;
     let (dag_ep1, _g1) =
         state.register_active_run_with_epoch("cold-ep1", Some("dag-a"), Some(ep(1)?))?;
     let (other_dag, _g2) =
@@ -173,7 +178,7 @@ fn higher_epoch_registration_cancels_only_lower_epoch_cold_runs_for_same_dag() -
 #[tokio::test]
 async fn cold_and_protected_registration_recheck_epoch_after_higher_owner_registers() -> TestResult
 {
-    let state = RunnerState::new(&test_loopback_config(4, None))?;
+    let state = ephemeral_state()?;
     assert_eq!(
         state
             .mcp_hub()
@@ -236,17 +241,12 @@ async fn protected_registration_rechecks_epoch_after_receipt_spill() -> TestResu
             .check_or_advance_driver_epoch("dag-a", ep(1)?),
         Ok(())
     );
-    let RegisterAttempt::NeedSpill(cand_id, cand_identity) =
+    let RegisterAttempt::NeedSpill(candidate) =
         state.try_register_protected_run_step("late-protected-ep1", Some("dag-a"), Some(ep(1)?))?
     else {
         return Err(std::io::Error::other("expected the full receipt registry to spill").into());
     };
-    assert!(
-        state
-            .spill_candidate_async(cand_id, cand_identity)
-            .await
-            .is_ok()
-    );
+    assert!(state.spill_candidate_async(candidate).await);
 
     let (higher_token, _higher_guard) = state
         .register_protected_run_async("protected-ep2", Some("dag-a"), Some(ep(2)?))
@@ -271,38 +271,35 @@ async fn protected_registration_rechecks_epoch_after_receipt_spill() -> TestResu
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn warm_retained_reconciliation_checks_pending_order_and_ledger_key() -> TestResult {
-    let state = RunnerState::new(&test_loopback_config(4, None))?;
+    let state = ephemeral_state()?;
     let ownership = ProcessOwnershipIdentity {
         pid: 42,
         pgid: 42,
         boot_id: state.boot_id().to_owned(),
         start_time: "exited-immediately".to_owned(),
     };
-    let make_warm = |run_id: &str| {
-        let mut resp = test_response(run_id, ProcessReclamationOutcome::WarmRetained);
+    let make_warm = |run_id: &str| -> serde_json::Result<CliRunResponse> {
+        let mut resp = test_response(run_id, ProcessReclamationOutcome::WarmRetained)?;
         resp.execution_status = ExecutionStatus::Completed;
         resp.pid = Some(ownership.pid);
         resp.pgid = Some(ownership.pgid);
         resp.boot_id = Some(ownership.boot_id.clone());
         resp.process_start_time = Some(ownership.start_time.clone());
-        resp
+        Ok(resp)
     };
 
     // Case 1: turn retained before reap event stays Pending and rejects duplicates until reaped.
     let (_t1, g1) = state
         .register_protected_run_async("warm-reconcile-first", None, None)
         .await?;
-    state.complete_protected_run(&make_warm("warm-reconcile-first"));
+    state.complete_protected_run(&make_warm("warm-reconcile-first")?);
     let pending = state
         .protected_run_receipt_async("warm-reconcile-first")
         .await;
     assert_eq!(pending.outcome, ProtectedRunOutcome::Pending);
     assert!(pending.process_identity.is_some());
     assert_eq!(
-        state
-            .register_protected_run_async("warm-reconcile-first", None, None)
-            .await
-            .err(),
+        register_error(&state, "warm-reconcile-first").await,
         Some(ProtectedRunRegistrationError::Duplicate)
     );
     state
@@ -319,10 +316,7 @@ async fn warm_retained_reconciliation_checks_pending_order_and_ledger_key() -> T
         })
         .await;
     assert_eq!(
-        state
-            .protected_run_receipt_async("warm-reconcile-first")
-            .await
-            .outcome,
+        receipt_outcome(&state, "warm-reconcile-first").await,
         ProtectedRunOutcome::Reaped
     );
     drop(g1);
@@ -344,13 +338,10 @@ async fn warm_retained_reconciliation_checks_pending_order_and_ledger_key() -> T
             ownership: ownership.clone(),
         })
         .await;
-    let second = make_warm("warm-reconcile-second");
+    let second = make_warm("warm-reconcile-second")?;
     state.complete_protected_run(&second);
     assert_eq!(
-        state
-            .protected_run_receipt_async("warm-reconcile-second")
-            .await
-            .outcome,
+        receipt_outcome(&state, "warm-reconcile-second").await,
         ProtectedRunOutcome::Reaped
     );
     assert_eq!(
@@ -366,7 +357,7 @@ async fn warm_retained_reconciliation_checks_pending_order_and_ledger_key() -> T
     let (_t3, g3) = state
         .register_protected_run_async("warm-reconcile-reused-pid", None, None)
         .await?;
-    state.complete_protected_run(&make_warm("warm-reconcile-reused-pid"));
+    state.complete_protected_run(&make_warm("warm-reconcile-reused-pid")?);
     state
         .apply_warm_ledger_event(WarmLedgerEvent::WarmSessionTurnRetained {
             run_id: "warm-reconcile-reused-pid".to_owned(),
@@ -381,10 +372,7 @@ async fn warm_retained_reconciliation_checks_pending_order_and_ledger_key() -> T
         })
         .await;
     assert_eq!(
-        state
-            .protected_run_receipt_async("warm-reconcile-reused-pid")
-            .await
-            .outcome,
+        receipt_outcome(&state, "warm-reconcile-reused-pid").await,
         ProtectedRunOutcome::Pending
     );
     drop(g3);
@@ -400,16 +388,17 @@ fn warm_receipt_drain_pressure_has_hysteresis_and_reaped_entries_spill() {
         boot_id: "boot-a".to_owned(),
         start_time: "start-a".to_owned(),
     };
-    let process_identity = protected_process_identity_from_ownership(&ownership);
     let insert_warm = |registry: &mut RunRegistry, prefix: &str, count: usize| {
         for index in 0..count {
             registry.protected_runs.insert(
                 format!("{prefix}-{index}"),
-                ProtectedRunEntry::PendingWarmRetained {
+                ProtectedRunEntry::Pending {
                     cancel_token: None,
-                    process_identity: Some(process_identity.clone()),
-                    ledger_key: "warm-process-pressure".to_owned(),
-                    ownership: ownership.clone(),
+                    process_identity: None,
+                    retained: Some(RetainedWarmProcess {
+                        ledger_key: "warm-process-pressure".to_owned(),
+                        ownership: ownership.clone(),
+                    }),
                 },
             );
         }
@@ -426,10 +415,7 @@ fn warm_receipt_drain_pressure_has_hysteresis_and_reaped_entries_spill() {
     assert!(registry.should_drain_idle_warm_sessions());
 
     let retained_count = registry.protected_runs.len();
-    assert_eq!(
-        registry.reconcile_reaped_warm_process("warm-process-pressure", &ownership),
-        retained_count
-    );
+    registry.reconcile_reaped_warm_process("warm-process-pressure", &ownership);
     assert_eq!(registry.protected_runs.len(), retained_count);
     assert_eq!(registry.pending_warm_retained_receipts(), 0);
     assert!(!registry.should_drain_idle_warm_sessions());
@@ -438,7 +424,7 @@ fn warm_receipt_drain_pressure_has_hysteresis_and_reaped_entries_spill() {
 
 #[tokio::test]
 async fn protected_pre_cancel_receipt_is_permanent_and_capacity_fails_closed() -> TestResult {
-    let state = RunnerState::new(&test_loopback_config(2, None))?;
+    let state = ephemeral_state()?;
 
     assert_eq!(
         state
@@ -448,10 +434,7 @@ async fn protected_pre_cancel_receipt_is_permanent_and_capacity_fails_closed() -
         ProtectedRunOutcome::NoDispatch
     );
     assert_eq!(
-        state
-            .register_protected_run_async("fenced-run", None, None)
-            .await
-            .err(),
+        register_error(&state, "fenced-run").await,
         Some(ProtectedRunRegistrationError::PreCancelled)
     );
 
@@ -466,17 +449,11 @@ async fn protected_pre_cancel_receipt_is_permanent_and_capacity_fails_closed() -
     }
 
     assert_eq!(
-        state
-            .protected_run_receipt_async("fenced-run")
-            .await
-            .outcome,
+        receipt_outcome(&state, "fenced-run").await,
         ProtectedRunOutcome::NoDispatch
     );
     assert_eq!(
-        state
-            .register_protected_run_async("fenced-run", None, None)
-            .await
-            .err(),
+        register_error(&state, "fenced-run").await,
         Some(ProtectedRunRegistrationError::PreCancelled)
     );
     assert_eq!(
@@ -487,10 +464,7 @@ async fn protected_pre_cancel_receipt_is_permanent_and_capacity_fails_closed() -
         ProtectedRunOutcome::Unknown
     );
     assert_eq!(
-        state
-            .register_protected_run_async("capacity-exhausted", None, None)
-            .await
-            .err(),
+        register_error(&state, "capacity-exhausted").await,
         Some(ProtectedRunRegistrationError::Capacity)
     );
     Ok(())
@@ -498,7 +472,7 @@ async fn protected_pre_cancel_receipt_is_permanent_and_capacity_fails_closed() -
 
 #[tokio::test]
 async fn protected_completion_distinguishes_no_dispatch_reaped_and_unconfirmed() -> TestResult {
-    let state = RunnerState::new(&test_loopback_config(2, None))?;
+    let state = ephemeral_state()?;
     let (token, guard) = state
         .register_protected_run_async("protected-1", None, None)
         .await?;
@@ -515,12 +489,9 @@ async fn protected_completion_distinguishes_no_dispatch_reaped_and_unconfirmed()
     state.complete_protected_run(&test_response(
         "protected-1",
         ProcessReclamationOutcome::NotStarted,
-    ));
+    )?);
     assert_eq!(
-        state
-            .protected_run_receipt_async("protected-1")
-            .await
-            .outcome,
+        receipt_outcome(&state, "protected-1").await,
         ProtectedRunOutcome::NoDispatch
     );
     drop(guard);
@@ -532,12 +503,9 @@ async fn protected_completion_distinguishes_no_dispatch_reaped_and_unconfirmed()
     state.complete_protected_run(&test_response(
         "protected-2",
         ProcessReclamationOutcome::Unconfirmed,
-    ));
+    )?);
     assert_eq!(
-        state
-            .protected_run_receipt_async("protected-2")
-            .await
-            .outcome,
+        receipt_outcome(&state, "protected-2").await,
         ProtectedRunOutcome::Pending
     );
     drop(guard);
@@ -546,7 +514,7 @@ async fn protected_completion_distinguishes_no_dispatch_reaped_and_unconfirmed()
         .register_protected_run_async("protected-3", None, None)
         .await?;
     assert!(!token.is_cancelled());
-    let mut response = test_response("protected-3", ProcessReclamationOutcome::Reaped);
+    let mut response = test_response("protected-3", ProcessReclamationOutcome::Reaped)?;
     response.pid = Some(10);
     response.pgid = Some(10);
     response.boot_id = Some(state.boot_id().to_owned());
@@ -601,10 +569,7 @@ async fn reaped_protected_receipts_spill_to_disk_beyond_5000_runs_while_preservi
         Some("start-0")
     );
     assert_eq!(
-        state
-            .register_protected_run_async("seq-reaped-0", None, None)
-            .await
-            .err(),
+        register_error(&state, "seq-reaped-0").await,
         Some(ProtectedRunRegistrationError::Duplicate)
     );
     assert_eq!(
@@ -615,17 +580,11 @@ async fn reaped_protected_receipts_spill_to_disk_beyond_5000_runs_while_preservi
         ProtectedRunOutcome::Reaped
     );
     assert_eq!(
-        state
-            .protected_run_receipt_async("pinned-fence")
-            .await
-            .outcome,
+        receipt_outcome(&state, "pinned-fence").await,
         ProtectedRunOutcome::NoDispatch
     );
     assert_eq!(
-        state
-            .register_protected_run_async("pinned-fence", None, None)
-            .await
-            .err(),
+        register_error(&state, "pinned-fence").await,
         Some(ProtectedRunRegistrationError::PreCancelled)
     );
     Ok(())
@@ -697,33 +656,26 @@ async fn cancelling_async_protected_registration_during_file_spill_does_not_leak
     Ok(())
 }
 
-fn write_prior_reaped_receipt_journal(
-    state_dir: &RuntimeStateDir,
-    instance_id: &str,
-    count: usize,
-) -> TestResult {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let path = state_dir.receipt_journal_path(instance_id);
-    let mut bytes = Vec::new();
-    for index in 0..count {
-        let mut record = serde_json::to_vec(&serde_json::json!({
-            "run_id": format!("prior-reaped-{index}"),
-            "process_identity": null,
-            "outcome": "reaped"
-        }))?;
-        record.push(b'\n');
-        bytes.extend_from_slice(&record);
-    }
-    let mut file = std::fs::OpenOptions::new()
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(path)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    Ok(())
+        .open(path)?
+        .write_all(bytes)
+}
+
+fn prior_reaped_records(count: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut records = String::new();
+    for index in 0..count {
+        let _ = writeln!(
+            records,
+            r#"{{"run_id":"prior-reaped-{index}","process_identity":null,"outcome":"reaped"}}"#
+        );
+    }
+    records
 }
 
 async fn spill_next_reaped_test_entry(state: &RunnerState, expected_id: &str) -> TestResult {
@@ -732,14 +684,9 @@ async fn spill_next_reaped_test_entry(state: &RunnerState, expected_id: &str) ->
         .lock()
         .map_err(|_| "receipt registry poisoned")?
         .select_reaped_spill_candidate();
-    let Some((run_id, identity)) = candidate else {
-        return Err("available receipt spill slot was not returned".into());
-    };
-    assert_eq!(run_id, expected_id);
-    state
-        .spill_candidate_async(run_id, identity)
-        .await
-        .map_err(|()| "bounded receipt spill failed")?;
+    let candidate = candidate.ok_or("available receipt spill slot was not returned")?;
+    assert_eq!(candidate.run_id, expected_id);
+    assert!(state.spill_candidate_async(candidate).await);
     Ok(())
 }
 
@@ -748,23 +695,20 @@ async fn receipt_recovery_keeps_prior_runs_unknown_across_bounded_restarts() -> 
     let temp = TempIsolatedCwd::new("heterarchy-receipt-recovery-")?;
     let state_dir = temp.path().join("runner-state");
     let prepared = RuntimeStateDir::prepare(&state_dir, None)?;
-    let prior_count = MAX_RECOVERED_UNKNOWN_RECEIPTS - 2;
-    write_prior_reaped_receipt_journal(&prepared, &Uuid::new_v4().to_string(), prior_count)?;
+    let prior_count = MAX_RECEIPT_JOURNAL_RECORDS - 2;
+    write_private_file(
+        &prepared.receipt_journal_path(&Uuid::new_v4().to_string()),
+        prior_reaped_records(prior_count).as_bytes(),
+    )?;
 
-    let config = test_loopback_config(2, Some(state_dir.clone()));
+    let config = test_config(Some(state_dir.clone()))?;
     let first_restart = RunnerState::new(&config)?;
     assert_eq!(
-        first_restart
-            .protected_run_receipt_async("prior-reaped-0")
-            .await
-            .outcome,
+        receipt_outcome(&first_restart, "prior-reaped-0").await,
         ProtectedRunOutcome::Unknown
     );
     assert_eq!(
-        first_restart
-            .register_protected_run_async("prior-reaped-0", None, None)
-            .await
-            .err(),
+        register_error(&first_restart, "prior-reaped-0").await,
         Some(ProtectedRunRegistrationError::Duplicate)
     );
 
@@ -809,22 +753,16 @@ async fn receipt_recovery_keeps_prior_runs_unknown_across_bounded_restarts() -> 
         assert!(!registry.receipt_recovery_blocked);
         assert_eq!(
             registry.recovered_unknown.len(),
-            MAX_RECOVERED_UNKNOWN_RECEIPTS
+            MAX_RECEIPT_JOURNAL_RECORDS
         );
     }
     for run_id in ["prior-reaped-0", "current-reaped-1", "current-reaped-2"] {
         assert_eq!(
-            second_restart
-                .protected_run_receipt_async(run_id)
-                .await
-                .outcome,
+            receipt_outcome(&second_restart, run_id).await,
             ProtectedRunOutcome::Unknown
         );
         assert_eq!(
-            second_restart
-                .register_protected_run_async(run_id, None, None)
-                .await
-                .err(),
+            register_error(&second_restart, run_id).await,
             Some(ProtectedRunRegistrationError::Duplicate)
         );
     }
@@ -834,36 +772,20 @@ async fn receipt_recovery_keeps_prior_runs_unknown_across_bounded_restarts() -> 
 #[tokio::test]
 async fn corrupt_previous_receipt_journal_blocks_protected_admission_but_keeps_reads_available()
 -> TestResult {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let temp = TempIsolatedCwd::new("heterarchy-receipt-corrupt-")?;
     let state_dir = temp.path().join("runner-state");
     let prepared = RuntimeStateDir::prepare(&state_dir, None)?;
     let journal = prepared.receipt_journal_path(&Uuid::new_v4().to_string());
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&journal)?;
-    file.write_all(b"{not-json}\n")?;
-    file.sync_all()?;
-    drop(file);
+    write_private_file(&journal, b"{not-json}\n")?;
 
-    let state = RunnerState::new(&test_loopback_config(2, Some(state_dir)))?;
+    let state = RunnerState::new(&test_config(Some(state_dir))?)?;
     assert!(journal.is_file() && state.receipt_recovery_blocked());
     assert_eq!(
-        state
-            .protected_run_receipt_async("unrelated-read")
-            .await
-            .outcome,
+        receipt_outcome(&state, "unrelated-read").await,
         ProtectedRunOutcome::Unknown
     );
     assert_eq!(
-        state
-            .register_protected_run_async("blocked-protected-run", None, None)
-            .await
-            .err(),
+        register_error(&state, "blocked-protected-run").await,
         Some(ProtectedRunRegistrationError::Capacity)
     );
     assert_eq!(
@@ -891,40 +813,26 @@ fn corrupt_persisted_config_or_active_processes_fails_boot_closed() -> TestResul
         let _ = RuntimeStateDir::prepare(&dir, None)?;
         std::fs::write(dir.join(file_name), bytes)?;
         assert!(matches!(
-            RunnerState::new(&test_loopback_config(2, Some(dir))),
+            RunnerState::new(&test_config(Some(dir))?),
             Err(BackendError::Io(_))
         ));
     }
     Ok(())
 }
 
-fn test_response(run_id: &str, process_reclamation: ProcessReclamationOutcome) -> CliRunResponse {
-    CliRunResponse {
-        run_id: run_id.to_owned(),
-        provider: CliProvider::Codex,
-        model_id: "test-model".to_owned(),
-        effect: "high".to_owned(),
-        workspace_bound: false,
-        execution_status: ExecutionStatus::Failed,
+fn test_response(
+    run_id: &str,
+    process_reclamation: ProcessReclamationOutcome,
+) -> serde_json::Result<CliRunResponse> {
+    let request: CliRunRequest = serde_json::from_value(serde_json::json!({
+        "run_id": run_id,
+        "provider": "codex",
+        "model_id": "test-model",
+        "effect": "high",
+        "prompt": "test"
+    }))?;
+    Ok(CliRunResponse {
         process_reclamation,
-        error_code: None,
-        rate_limit: None,
-        diagnostic: None,
-        exit_code: None,
-        reply: None,
-        reasoning_summary: None,
-        usage_receipt: None,
-        events: Vec::new(),
-        pid: None,
-        pgid: None,
-        boot_id: None,
-        process_start_time: None,
-        stdout_truncated: false,
-        stderr_truncated: false,
-        latency_ms: 0,
-        provider_session_id: None,
-        warm_hit: false,
-        session_trace: None,
-        mcp_receipt: None,
-    }
+        ..failure_response(&request)
+    })
 }

@@ -1,352 +1,259 @@
-//! Cold-child response finalization, AGY transcript recovery, and bounded diagnostics.
+//! Terminal response settlement for cold and warm turns, including AGY transcript recovery.
 
-use std::path::Path;
+use std::process::ExitStatus;
+use std::time::Instant;
 
 use crate::parser::{
-    is_timeout_diagnostic, parse_agy_output_with_gemini_dir,
-    parse_agy_recovery_output_with_gemini_dir, parse_claude_output, parse_codex_output,
-    resolve_cli_failure,
+    AgyDirs, CliParsedOutput, ReplyLimitExceeded, is_timeout_diagnostic, parse_agy_output,
+    parse_agy_recovery_output, parse_claude_output, parse_codex_output, resolve_cli_failure,
 };
-use crate::process::TerminationReason;
-use crate::process::agy_watchdog::format_agy_idle_stall_diagnostic;
-use crate::process::pgid::IMMEDIATE_EXIT_START_TIME;
+use crate::process::pgid::{IMMEDIATE_EXIT_START_TIME, exit_code_from_status};
+use crate::process::{ProcessOwnershipIdentity, TerminationReason, elapsed_ms, failure_response};
 use crate::types::{
-    CliErrorCode, CliEventMetadata, CliExecutionUsageReceipt, CliProvider, CliRateLimitDetail,
-    CliRunRequest, CliRunResponse, ExecutionStatus, MAX_DIAGNOSTIC_CHARS,
-    ProcessReclamationOutcome, truncate_prefix_chars,
+    CliErrorCode, CliProvider, CliRunRequest, CliRunResponse, ExecutionStatus,
+    MAX_DIAGNOSTIC_CHARS, ProcessReclamationOutcome, truncate_prefix_chars,
 };
 
-pub(super) struct CollectedChildOutput {
-    pub(super) proc_meta: ChildProcessMeta,
-    pub(super) stdout_buf: Vec<u8>,
-    pub(super) stderr_buf: Vec<u8>,
-    pub(super) termination_reason: Option<TerminationReason>,
-    pub(super) projector_reasoning: Option<String>,
-}
-
+/// Child identity, cleanup evidence and capture limits stamped onto a terminal response.
 #[derive(Clone)]
 pub(crate) struct ChildProcessMeta {
-    pub(crate) workspace_bound: bool,
+    pub(crate) ownership: ProcessOwnershipIdentity,
     pub(crate) exit_code: Option<i32>,
-    pub(crate) pid: u32,
-    pub(crate) pgid: u32,
-    pub(crate) boot_id: String,
-    pub(crate) start_time: String,
     pub(crate) reclamation: ProcessReclamationOutcome,
     pub(crate) stdout_truncated: bool,
     pub(crate) stderr_truncated: bool,
     pub(crate) latency_ms: u64,
 }
 
-fn finalize_terminated_response(
-    request: &CliRunRequest,
-    collected: CollectedChildOutput,
-    reason: TerminationReason,
-    bounded_stderr: Option<String>,
-    agy_home_dir: Option<&Path>,
-    agy_gemini_dir: Option<&Path>,
-) -> CliRunResponse {
-    let CollectedChildOutput {
-        proc_meta,
-        stdout_buf,
-        projector_reasoning,
-        ..
-    } = collected;
-    if let Some(diag_note) = match reason {
-        TerminationReason::AgyBackgroundIdleStall { idle_ms } => Some(format!(
-            "agy root turn completed; terminated stalled background task(s) after {idle_ms}ms idle grace"
-        )),
-        TerminationReason::TimedOut { .. } if request.provider == CliProvider::Agy => {
-            Some("agy root turn completed prior to runner timeout".to_owned())
+impl ChildProcessMeta {
+    pub(crate) fn reclaimed(
+        ownership: ProcessOwnershipIdentity,
+        reaped: Option<ExitStatus>,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            ownership,
+            exit_code: reaped.map(exit_code_from_status),
+            reclamation: if reaped.is_some() {
+                ProcessReclamationOutcome::Reaped
+            } else {
+                ProcessReclamationOutcome::Unconfirmed
+            },
+            stdout_truncated: false,
+            stderr_truncated: false,
+            latency_ms: elapsed_ms(started_at),
         }
-        TerminationReason::Cancelled
-        | TerminationReason::TimedOut { .. }
-        | TerminationReason::FirstEventTimedOut { .. }
-        | TerminationReason::OutputLimit => None,
-    } && let Some(recovered) = try_recover_agy_completed_response(
-        request,
-        &stdout_buf,
-        agy_home_dir,
-        agy_gemini_dir,
-        projector_reasoning.clone(),
-        diag_note,
-        &proc_meta,
-    ) {
-        return recovered;
     }
 
-    let (code, diagnostic) = match reason {
-        TerminationReason::Cancelled => (
-            CliErrorCode::CliCancelled,
-            bounded_stderr.or_else(|| Some("CLI run was cancelled".to_owned())),
-        ),
-        TerminationReason::TimedOut { timeout_ms } => (
-            CliErrorCode::CliTimeout,
-            bounded_stderr
-                .or_else(|| Some(format!("CLI execution timed out after {timeout_ms}ms"))),
-        ),
-        TerminationReason::FirstEventTimedOut { timeout_ms } => (
-            CliErrorCode::CliTimeout,
-            Some(format!(
-                "CLI startup stalled: no first event received within {timeout_ms}ms after prompt delivery"
-            )),
-        ),
-        TerminationReason::AgyBackgroundIdleStall { idle_ms } => (
-            CliErrorCode::CliTimeout,
-            Some(format_agy_idle_stall_diagnostic(
-                idle_ms,
-                bounded_stderr.as_deref(),
-            )),
-        ),
-        TerminationReason::OutputLimit => (
-            CliErrorCode::CliOutputLimit,
-            bounded_stderr.or_else(|| Some("CLI output exceeded bounded capture limit".to_owned())),
-        ),
-    };
-    build_child_response(
-        request,
-        &proc_meta,
-        ExecutionStatus::Failed,
-        Some(code),
-        None,
-        diagnostic,
-        None,
-        projector_reasoning,
-        None,
-        Vec::new(),
-        None,
-        false,
-    )
+    pub(crate) fn warm_retained(ownership: ProcessOwnershipIdentity, started_at: Instant) -> Self {
+        Self {
+            reclamation: ProcessReclamationOutcome::WarmRetained,
+            ..Self::reclaimed(ownership, None, started_at)
+        }
+    }
 }
 
-#[allow(clippy::too_many_lines)]
-pub(super) fn finalize_child_response(
-    request: &CliRunRequest,
-    mut collected: CollectedChildOutput,
-    agy_home_dir: Option<&Path>,
-    agy_gemini_dir: Option<&Path>,
-) -> CliRunResponse {
-    let bounded_stderr = build_bounded_stderr_diagnostic(&collected.stderr_buf);
-    if let Some(reason) = collected.termination_reason.take() {
-        return finalize_terminated_response(
-            request,
-            collected,
-            reason,
-            bounded_stderr,
-            agy_home_dir,
-            agy_gemini_dir,
-        );
-    }
-    let CollectedChildOutput {
-        proc_meta,
-        stdout_buf,
-        projector_reasoning,
-        ..
-    } = collected;
-
-    let parsed = match request.provider {
-        CliProvider::Codex => parse_codex_output(&stdout_buf),
-        CliProvider::Agy => {
-            parse_agy_output_with_gemini_dir(&stdout_buf, agy_home_dir, agy_gemini_dir)
-        }
-        CliProvider::Claude => parse_claude_output(&stdout_buf),
-    };
-    let Ok(parsed) = parsed else {
-        let mut overflow_meta = proc_meta;
-        overflow_meta.stdout_truncated = true;
-        return build_child_response(
-            request,
-            &overflow_meta,
-            ExecutionStatus::Failed,
-            Some(CliErrorCode::CliOutputLimit),
-            None,
-            Some("CLI assistant reply exceeded character limit".to_owned()),
-            None,
-            projector_reasoning,
-            None,
-            Vec::new(),
-            None,
-            false,
-        );
-    };
-
-    let reasoning_summary = parsed.reasoning_summary.or(projector_reasoning);
-    let raw_diagnostic = bounded_stderr.or_else(|| parsed.diagnostic.clone());
-
-    if proc_meta.exit_code != Some(0) || parsed.has_error_event {
-        if request.provider == CliProvider::Agy
-            && is_timeout_diagnostic(raw_diagnostic.as_deref())
-            && let Some(recovered) = try_recover_agy_completed_response(
-                request,
-                &stdout_buf,
-                agy_home_dir,
-                agy_gemini_dir,
-                reasoning_summary.clone(),
-                "agy root turn completed prior to --print-timeout".to_owned(),
-                &proc_meta,
-            )
-        {
-            return recovered;
-        }
-        let (execution_status, error_code, rate_limit) = resolve_cli_failure(
-            raw_diagnostic.as_deref(),
-            parsed.rate_limit_kind,
-            parsed.rate_limit,
-        );
-        return build_child_response(
-            request,
-            &proc_meta,
-            execution_status,
-            Some(error_code),
-            rate_limit,
-            raw_diagnostic.or_else(|| {
-                proc_meta
-                    .exit_code
-                    .map(|code| format!("CLI exited with non-zero code {code}"))
-            }),
-            None,
-            reasoning_summary,
-            parsed.usage_receipt,
-            parsed.events,
-            parsed.provider_session_id,
-            false,
-        );
-    }
-
-    if !parsed.terminal_success || parsed.reply.is_none() {
-        return build_child_response(
-            request,
-            &proc_meta,
-            ExecutionStatus::Failed,
-            Some(CliErrorCode::CliOutputMissing),
-            None,
-            raw_diagnostic.or_else(|| Some("CLI exited without an assistant reply".to_owned())),
-            None,
-            reasoning_summary,
-            parsed.usage_receipt,
-            parsed.events,
-            parsed.provider_session_id,
-            false,
-        );
-    }
-
-    build_child_response(
-        request,
-        &proc_meta,
-        ExecutionStatus::Completed,
-        None,
-        None,
-        parsed.diagnostic,
-        parsed.reply,
-        reasoning_summary,
-        parsed.usage_receipt,
-        parsed.events,
-        parsed.provider_session_id,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_child_response(
+/// Response skeleton carrying the child evidence; callers fill in the output fields.
+pub(crate) fn child_response(
     request: &CliRunRequest,
     meta: &ChildProcessMeta,
     execution_status: ExecutionStatus,
     error_code: Option<CliErrorCode>,
-    rate_limit: Option<CliRateLimitDetail>,
     diagnostic: Option<String>,
-    reply: Option<String>,
-    reasoning_summary: Option<String>,
-    usage_receipt: Option<CliExecutionUsageReceipt>,
-    events: Vec<CliEventMetadata>,
-    provider_session_id: Option<String>,
-    warm_hit: bool,
 ) -> CliRunResponse {
-    let has_real_identity = meta.start_time != IMMEDIATE_EXIT_START_TIME;
+    // A leader that vanished before `ps` could see it has no verified identity to report.
+    let ownership = Some(&meta.ownership).filter(|own| own.start_time != IMMEDIATE_EXIT_START_TIME);
     CliRunResponse {
-        run_id: request.run_id.clone(),
-        provider: request.provider,
-        model_id: request.model_id.clone(),
-        effect: request.effect.clone(),
-        workspace_bound: meta.workspace_bound,
         execution_status,
-        process_reclamation: meta.reclamation,
         error_code,
-        rate_limit,
-        diagnostic: diagnostic.map(|d| truncate_prefix_chars(&d, MAX_DIAGNOSTIC_CHARS)),
+        diagnostic: diagnostic.map(|text| truncate_prefix_chars(&text, MAX_DIAGNOSTIC_CHARS)),
+        process_reclamation: meta.reclamation,
         exit_code: meta.exit_code,
-        reply,
-        reasoning_summary,
-        usage_receipt,
-        events,
-        pid: has_real_identity.then_some(meta.pid),
-        pgid: has_real_identity.then_some(meta.pgid),
-        boot_id: has_real_identity.then(|| meta.boot_id.clone()),
-        process_start_time: has_real_identity.then(|| meta.start_time.clone()),
+        pid: ownership.map(|own| own.pid),
+        pgid: ownership.map(|own| own.pgid),
+        boot_id: ownership.map(|own| own.boot_id.clone()),
+        process_start_time: ownership.map(|own| own.start_time.clone()),
         stdout_truncated: meta.stdout_truncated,
         stderr_truncated: meta.stderr_truncated,
         latency_ms: meta.latency_ms,
-        provider_session_id,
-        warm_hit,
-        session_trace: None,
-        mcp_receipt: None,
+        ..failure_response(request)
     }
 }
 
-pub(crate) fn try_recover_agy_completed_response(
+pub(crate) fn reply_limit_response(
     request: &CliRunRequest,
-    stdout_buf: &[u8],
-    agy_home_dir: Option<&Path>,
-    agy_gemini_dir: Option<&Path>,
-    projector_reasoning: Option<String>,
-    diagnostic_note: String,
     meta: &ChildProcessMeta,
-) -> Option<CliRunResponse> {
-    if request.provider != CliProvider::Agy {
-        return None;
-    }
-    let Ok(parsed) =
-        parse_agy_recovery_output_with_gemini_dir(stdout_buf, agy_home_dir, agy_gemini_dir)
-    else {
-        let mut overflow_meta = meta.clone();
-        overflow_meta.stdout_truncated = true;
-        return Some(build_child_response(
+    reasoning_summary: Option<String>,
+) -> CliRunResponse {
+    CliRunResponse {
+        reasoning_summary,
+        stdout_truncated: true,
+        ..child_response(
             request,
-            &overflow_meta,
+            meta,
             ExecutionStatus::Failed,
             Some(CliErrorCode::CliOutputLimit),
-            None,
             Some("CLI assistant reply exceeded character limit".to_owned()),
-            None,
-            projector_reasoning,
-            None,
-            Vec::new(),
-            None,
-            false,
-        ));
-    };
-    let only_timeout_err =
-        parsed.has_error_event && is_timeout_diagnostic(parsed.diagnostic.as_deref());
-    if parsed.has_error_event && !only_timeout_err {
-        return None;
+        )
     }
-    let reply = parsed.reply?;
-    Some(build_child_response(
-        request,
-        meta,
-        ExecutionStatus::Completed,
-        None,
-        None,
-        Some(diagnostic_note),
-        Some(reply),
-        parsed.reasoning_summary.or(projector_reasoning),
-        parsed.usage_receipt,
-        parsed.events,
-        parsed.provider_session_id,
-        false,
-    ))
 }
 
-pub(crate) fn build_bounded_stderr_diagnostic(stderr_buf: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(stderr_buf).trim().to_owned();
-    (!text.is_empty()).then(|| truncate_prefix_chars(&text, MAX_DIAGNOSTIC_CHARS))
+/// Captured streams of one finished turn plus the reasoning projected while it ran.
+pub(crate) struct TurnOutput<'a> {
+    pub(crate) stdout: &'a [u8],
+    pub(crate) stderr: &'a [u8],
+    pub(crate) agy_dirs: AgyDirs<'a>,
+    pub(crate) live_reasoning: Option<String>,
+}
+
+impl TurnOutput<'_> {
+    /// Parse stdout with the provider's parser and settle the turn.
+    pub(crate) fn settle(self, request: &CliRunRequest, meta: &ChildProcessMeta) -> CliRunResponse {
+        let parsed = match request.provider {
+            CliProvider::Codex => parse_codex_output(self.stdout),
+            CliProvider::Agy => parse_agy_output(self.stdout, self.agy_dirs),
+            CliProvider::Claude => parse_claude_output(self.stdout),
+        };
+        settle_parsed_turn(request, meta, parsed, self)
+    }
+
+    /// Recover an AGY reply that was already complete when the turn was cut short.
+    pub(crate) fn recover_agy(
+        &self,
+        request: &CliRunRequest,
+        meta: &ChildProcessMeta,
+        note: String,
+    ) -> Option<CliRunResponse> {
+        if request.provider != CliProvider::Agy {
+            return None;
+        }
+        let Ok(parsed) = parse_agy_recovery_output(self.stdout, self.agy_dirs) else {
+            return Some(reply_limit_response(
+                request,
+                meta,
+                self.live_reasoning.clone(),
+            ));
+        };
+        if parsed.has_error_event && !is_timeout_diagnostic(parsed.diagnostic.as_deref()) {
+            return None;
+        }
+        Some(CliRunResponse {
+            reply: Some(parsed.reply?),
+            reasoning_summary: parsed
+                .reasoning_summary
+                .or_else(|| self.live_reasoning.clone()),
+            usage_receipt: parsed.usage_receipt,
+            events: parsed.events,
+            provider_session_id: parsed.provider_session_id,
+            ..child_response(request, meta, ExecutionStatus::Completed, None, Some(note))
+        })
+    }
+}
+
+/// Settle a finished turn: reply overflow, provider failure, missing reply, or success.
+pub(crate) fn settle_parsed_turn(
+    request: &CliRunRequest,
+    meta: &ChildProcessMeta,
+    parsed: Result<CliParsedOutput, ReplyLimitExceeded>,
+    mut output: TurnOutput<'_>,
+) -> CliRunResponse {
+    let Ok(parsed) = parsed else {
+        return reply_limit_response(request, meta, output.live_reasoning);
+    };
+    output.live_reasoning = parsed.reasoning_summary.or(output.live_reasoning);
+    let failure_text =
+        bounded_stderr_diagnostic(output.stderr).or_else(|| parsed.diagnostic.clone());
+    let retained = meta.reclamation == ProcessReclamationOutcome::WarmRetained;
+
+    let settled = if parsed.has_error_event || !(retained || meta.exit_code == Some(0)) {
+        if is_timeout_diagnostic(failure_text.as_deref())
+            && let Some(recovered) = output.recover_agy(
+                request,
+                meta,
+                "agy root turn completed prior to --print-timeout".to_owned(),
+            )
+        {
+            return recovered;
+        }
+        let (status, code, rate_limit) = resolve_cli_failure(
+            failure_text.as_deref(),
+            parsed.rate_limit_kind,
+            parsed.rate_limit,
+        );
+        let failure_text = failure_text.or_else(|| {
+            meta.exit_code
+                .map(|code| format!("CLI exited with non-zero code {code}"))
+        });
+        CliRunResponse {
+            rate_limit,
+            ..child_response(request, meta, status, Some(code), failure_text)
+        }
+    } else if parsed.terminal_success && parsed.reply.is_some() {
+        CliRunResponse {
+            reply: parsed.reply,
+            ..child_response(
+                request,
+                meta,
+                ExecutionStatus::Completed,
+                None,
+                parsed.diagnostic,
+            )
+        }
+    } else {
+        child_response(
+            request,
+            meta,
+            ExecutionStatus::Failed,
+            Some(CliErrorCode::CliOutputMissing),
+            failure_text
+                .or_else(|| Some("CLI turn completed without an assistant reply".to_owned())),
+        )
+    };
+    CliRunResponse {
+        reasoning_summary: output.live_reasoning,
+        usage_receipt: parsed.usage_receipt,
+        events: parsed.events,
+        provider_session_id: parsed.provider_session_id,
+        ..settled
+    }
+}
+
+/// Settle a cold run Runner itself terminated, preferring an AGY reply that was already done.
+pub(crate) fn settle_terminated_turn(
+    request: &CliRunRequest,
+    meta: &ChildProcessMeta,
+    reason: TerminationReason,
+    output: TurnOutput<'_>,
+) -> CliRunResponse {
+    let note = match reason {
+        TerminationReason::AgyBackgroundIdleStall { idle_ms } => Some(format!(
+            "agy root turn completed; terminated stalled background task(s) after {idle_ms}ms idle grace"
+        )),
+        TerminationReason::TimedOut { .. } => {
+            Some("agy root turn completed prior to runner timeout".to_owned())
+        }
+        TerminationReason::Cancelled
+        | TerminationReason::FirstEventTimedOut { .. }
+        | TerminationReason::OutputLimit => None,
+    };
+    if let Some(recovered) = note.and_then(|note| output.recover_agy(request, meta, note)) {
+        return recovered;
+    }
+    let (code, diagnostic) = reason.failure(bounded_stderr_diagnostic(output.stderr));
+    CliRunResponse {
+        reasoning_summary: output.live_reasoning,
+        ..child_response(
+            request,
+            meta,
+            ExecutionStatus::Failed,
+            Some(code),
+            Some(diagnostic),
+        )
+    }
+}
+
+pub(crate) fn bounded_stderr_diagnostic(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| truncate_prefix_chars(trimmed, MAX_DIAGNOSTIC_CHARS))
 }

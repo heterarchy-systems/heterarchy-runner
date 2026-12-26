@@ -8,207 +8,134 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::string_field;
+use super::{json_objects, string_field};
 use crate::types::MAX_CLI_STDOUT_BYTES;
 
-fn agy_conversation_system_dirs(
-    conversation_id: &str,
-    home_dir: Option<&Path>,
-    gemini_dir: Option<&Path>,
-) -> Vec<PathBuf> {
-    let Ok(parsed) = Uuid::parse_str(conversation_id.trim()) else {
-        return Vec::new();
-    };
-    let canonical_id = parsed.hyphenated().to_string();
-    let mut dirs = Vec::with_capacity(4);
-    let push_gemini_root = |out: &mut Vec<PathBuf>, root: &Path| {
-        for sub in ["antigravity-cli", "antigravity"] {
-            out.push(
-                root.join(sub)
-                    .join("brain")
-                    .join(&canonical_id)
-                    .join(".system_generated"),
-            );
-        }
-    };
-    if let Some(gdir) = gemini_dir {
-        push_gemini_root(&mut dirs, gdir);
-    }
-    let env_home;
-    let base_home = if let Some(dir) = home_dir {
-        Some(dir)
-    } else {
-        env_home = std::env::var_os("HOME").map(PathBuf::from);
-        env_home.as_deref()
-    };
-    if let Some(base_home) = base_home {
-        push_gemini_root(&mut dirs, &base_home.join(".gemini"));
-    }
-    dirs
+const MAX_SCANNED_TASK_LOGS: usize = 64;
+const MAX_TRANSCRIPT_READ_BYTES: u64 = MAX_CLI_STDOUT_BYTES as u64;
+
+/// Roots holding AGY conversation state. The isolated `--gemini_dir` is searched first;
+/// `home` falls back to `$HOME`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AgyDirs<'a> {
+    pub(crate) home: Option<&'a Path>,
+    pub(crate) gemini: Option<&'a Path>,
 }
 
-pub(super) fn read_agy_conversation_thinking_with_gemini_dir(
-    conversation_id: Option<&str>,
-    byte_offset: u64,
-    home_dir: Option<&Path>,
-    gemini_dir: Option<&Path>,
-) -> (Vec<String>, u64) {
-    let Some(raw_cid) = conversation_id else {
-        return (Vec::new(), byte_offset);
+fn conversation_system_dirs(conversation_id: Option<&str>, dirs: AgyDirs<'_>) -> Vec<PathBuf> {
+    // Parsing as a UUID also keeps a hostile id from escaping the `brain` directory.
+    let Some(id) = conversation_id.and_then(|raw| Uuid::parse_str(raw.trim()).ok()) else {
+        return Vec::new();
     };
-    let Some(transcript_path) = agy_conversation_system_dirs(raw_cid, home_dir, gemini_dir)
+    let home_gemini = dirs
+        .home
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .map(|home| home.join(".gemini"));
+    dirs.gemini
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(home_gemini)
+        .flat_map(|root| ["antigravity-cli", "antigravity"].map(|sub| root.join(sub)))
+        .map(|root| {
+            root.join("brain")
+                .join(id.hyphenated().to_string())
+                .join(".system_generated")
+        })
+        .collect()
+}
+
+fn open_transcript(conversation_id: Option<&str>, dirs: AgyDirs<'_>) -> Option<File> {
+    conversation_system_dirs(conversation_id, dirs)
         .into_iter()
         .map(|dir| dir.join("logs").join("transcript.jsonl"))
         .find(|candidate| candidate.is_file())
-    else {
-        return (Vec::new(), byte_offset);
-    };
-    let Ok(mut file) = File::open(transcript_path) else {
-        return (Vec::new(), byte_offset);
-    };
-    if file.seek(SeekFrom::Start(byte_offset)).is_err() {
-        return (Vec::new(), byte_offset);
-    }
+        .and_then(|path| File::open(path).ok())
+}
+
+fn read_bounded_from(mut file: File, offset: u64) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
     let mut chunk = Vec::new();
-    let mut bounded = file.take(u64::try_from(MAX_CLI_STDOUT_BYTES).unwrap_or(u64::MAX));
-    if bounded.read_to_end(&mut chunk).is_err() {
-        return (Vec::new(), byte_offset);
-    }
-    let Some(last_newline) = chunk.iter().rposition(|b| *b == b'\n') else {
-        return (Vec::new(), byte_offset);
-    };
-    let complete_bytes = &chunk[..=last_newline];
-    let thoughts = parse_transcript_thinking_lines(complete_bytes);
-    let next_offset = byte_offset.saturating_add(u64::try_from(complete_bytes.len()).unwrap_or(0));
-    (thoughts, next_offset)
+    file.take(MAX_TRANSCRIPT_READ_BYTES)
+        .read_to_end(&mut chunk)
+        .ok()?;
+    Some(chunk)
 }
 
-pub(super) fn measure_agy_task_log_bytes_with_gemini_dir(
+/// Read thinking from the complete transcript lines past `byte_offset`, returning the next offset.
+pub(super) fn read_agy_conversation_thinking(
     conversation_id: Option<&str>,
-    home_dir: Option<&Path>,
-    gemini_dir: Option<&Path>,
-) -> u64 {
-    const MAX_SCANNED_TASK_LOGS: usize = 64;
-    let Some(raw_cid) = conversation_id else {
-        return 0;
+    byte_offset: u64,
+    dirs: AgyDirs<'_>,
+) -> (Vec<String>, u64) {
+    let complete = open_transcript(conversation_id, dirs)
+        .and_then(|file| read_bounded_from(file, byte_offset))
+        .and_then(|mut chunk| {
+            let last_newline = chunk.iter().rposition(|byte| *byte == b'\n')?;
+            chunk.truncate(last_newline + 1);
+            Some(chunk)
+        });
+    let Some(complete) = complete else {
+        return (Vec::new(), byte_offset);
     };
-    let mut total: u64 = 0;
-    for dir in agy_conversation_system_dirs(raw_cid, home_dir, gemini_dir)
+    let thoughts = json_objects(&complete)
+        .filter(|obj| {
+            obj.get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|step_type| step_type == "PLANNER_RESPONSE")
+        })
+        .filter_map(|obj| string_field(&obj, &["thinking"]))
+        .collect();
+    let read = u64::try_from(complete.len()).unwrap_or(0);
+    (thoughts, byte_offset.saturating_add(read))
+}
+
+pub(super) fn measure_agy_task_log_bytes(conversation_id: Option<&str>, dirs: AgyDirs<'_>) -> u64 {
+    conversation_system_dirs(conversation_id, dirs)
         .into_iter()
-        .map(|sys_dir| sys_dir.join("tasks"))
-    {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten().take(MAX_SCANNED_TASK_LOGS) {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_file() {
-                continue;
-            }
-            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("log") {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata() {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    total
+        .filter_map(|dir| std::fs::read_dir(dir.join("tasks")).ok())
+        .flat_map(|entries| entries.flatten().take(MAX_SCANNED_TASK_LOGS))
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len())
+        .fold(0, u64::saturating_add)
 }
 
-pub(super) fn read_agy_terminal_planner_reply_with_gemini_dir(
+/// Return the reply of the last `PLANNER_RESPONSE` when it is done and awaits no tool call.
+pub(super) fn read_agy_terminal_planner_reply(
     conversation_id: Option<&str>,
-    home_dir: Option<&Path>,
-    gemini_dir: Option<&Path>,
+    dirs: AgyDirs<'_>,
 ) -> Option<String> {
-    let raw_cid = conversation_id?;
-    let transcript_path = agy_conversation_system_dirs(raw_cid, home_dir, gemini_dir)
-        .into_iter()
-        .map(|dir| dir.join("logs").join("transcript.jsonl"))
-        .find(|candidate| candidate.is_file())?;
-    let mut file = File::open(transcript_path).ok()?;
-    let cap = u64::try_from(MAX_CLI_STDOUT_BYTES).unwrap_or(u64::MAX);
+    let file = open_transcript(conversation_id, dirs)?;
     let len = file.metadata().map_or(0, |meta| meta.len());
-    let seek_from = len.saturating_sub(cap);
-    if seek_from > 0 && file.seek(SeekFrom::Start(seek_from)).is_err() {
-        return None;
-    }
-    let mut chunk = Vec::new();
-    let mut bounded = file.take(cap);
-    if bounded.read_to_end(&mut chunk).is_err() {
-        return None;
-    }
-    let tail_slice = if seek_from > 0 {
-        chunk
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(&[][..], |idx| &chunk[idx + 1..])
+    let offset = len.saturating_sub(MAX_TRANSCRIPT_READ_BYTES);
+    let chunk = read_bounded_from(file, offset)?;
+    let complete = if offset > 0 {
+        &chunk[chunk.iter().position(|byte| *byte == b'\n')? + 1..]
     } else {
         &chunk[..]
     };
-    parse_transcript_terminal_reply(tail_slice)
-}
 
-fn parse_transcript_terminal_reply(raw_chunk: &[u8]) -> Option<String> {
-    let mut latest_reply: Option<String> = None;
-    for raw_line in raw_chunk.split(|b| *b == b'\n') {
-        let trimmed = raw_line.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(step_type) = obj.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-        if step_type == "USER_INPUT" {
-            latest_reply = None;
-            continue;
-        }
-        if step_type != "PLANNER_RESPONSE" {
-            continue;
-        }
-        let status_done = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("DONE"));
-        let has_tool_calls = matches!(
-            obj.get("tool_calls"),
-            Some(Value::Array(calls)) if !calls.is_empty()
-        );
-        if status_done && !has_tool_calls {
-            latest_reply = string_field(&obj, &["content", "response", "text"]);
-        } else {
-            latest_reply = None;
+    let mut latest_reply = None;
+    for obj in json_objects(complete) {
+        match obj.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => latest_reply = None,
+            Some("PLANNER_RESPONSE") => {
+                let done = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| status.eq_ignore_ascii_case("DONE"));
+                let calls_tools = obj
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| !calls.is_empty());
+                latest_reply = (done && !calls_tools)
+                    .then(|| string_field(&obj, &["content", "response", "text"]))
+                    .flatten();
+            }
+            _ => {}
         }
     }
     latest_reply
-}
-
-fn parse_transcript_thinking_lines(raw_chunk: &[u8]) -> Vec<String> {
-    let mut extracted = Vec::new();
-    for raw_line in raw_chunk.split(|b| *b == b'\n') {
-        let trimmed = raw_line.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(trimmed) else {
-            continue;
-        };
-        if let Some(step_type) = obj.get("type").and_then(Value::as_str)
-            && step_type != "PLANNER_RESPONSE"
-        {
-            continue;
-        }
-        if let Some(thinking) = obj.get("thinking").and_then(Value::as_str) {
-            let cleaned = thinking.trim();
-            if !cleaned.is_empty() {
-                extracted.push(cleaned.to_owned());
-            }
-        }
-    }
-    extracted
 }

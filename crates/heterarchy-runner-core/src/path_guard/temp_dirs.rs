@@ -1,4 +1,4 @@
-//! RAII isolated `/tmp` working directories, schema/MCP config files, and Codex homes.
+//! RAII isolated `/tmp` working directories, private JSON files, and Codex homes.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -32,6 +32,13 @@ impl TempIsolatedCwd {
         Ok(Self { path: dir })
     }
 
+    /// [`Self::new`] restricted to the owner (`0o700`).
+    pub(super) fn new_private(prefix: &str) -> std::io::Result<Self> {
+        let dir = Self::new(prefix)?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
+
     /// Path to the created isolated working directory.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -45,76 +52,33 @@ impl Drop for TempIsolatedCwd {
     }
 }
 
-fn write_isolated_json_file(
-    prefix: &str,
-    file_name: &str,
-    payload: &serde_json::Value,
-) -> Result<(TempIsolatedCwd, PathBuf), std::io::Error> {
-    let dir = TempIsolatedCwd::new(prefix)?;
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-    let file_path = dir.path().join(file_name);
-    let encoded = serde_json::to_vec(payload)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-    fs::write(&file_path, encoded)?;
-    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))?;
-    Ok((dir, file_path))
-}
-
-/// RAII temporary JSON Schema file created strictly inside a private `/tmp` directory
-/// (`0o700` dir, `0o600` file) for CLI flags such as `codex --output-schema <file>`.
+/// Owner-only (`0o600`) JSON file in a private `/tmp` directory, removed on drop.
+///
+/// Config payloads travel by file so bridge tokens never appear in process `argv`.
 #[derive(Debug)]
-pub struct TempOutputSchemaFile {
-    dir: TempIsolatedCwd,
-    file_path: PathBuf,
+pub(crate) struct TempJsonFile {
+    path: PathBuf,
+    _dir: TempIsolatedCwd,
 }
 
-impl TempOutputSchemaFile {
-    /// Materialize a JSON Schema object into an isolated `/tmp` file cleaned up on drop.
+impl TempJsonFile {
+    /// Write `payload` to `file_name` inside a fresh private directory.
     ///
     /// # Errors
     /// Returns an I/O error if directory/file creation, permission hardening, or write fails.
-    pub fn write_schema(schema: &serde_json::Value) -> Result<Self, std::io::Error> {
-        let (dir, file_path) =
-            write_isolated_json_file("heterarchy-runner-schema-", "output-schema.json", schema)?;
-        Ok(Self { dir, file_path })
-    }
-
-    /// Path to the materialized temporary JSON Schema file.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        let _ = &self.dir;
-        &self.file_path
-    }
-}
-
-/// RAII temporary MCP configuration / settings JSON file created strictly inside a
-/// private `/tmp` directory (`0o700` dir, `0o600` file) so capability headers never
-/// appear in process `argv` and files are cleaned up on every exit/cancel/drop path.
-#[derive(Debug)]
-pub struct TempMcpConfigFile {
-    dir: TempIsolatedCwd,
-    file_path: PathBuf,
-}
-
-impl TempMcpConfigFile {
-    /// Materialize a JSON configuration object into a `0o600` temp file cleaned up on drop.
-    ///
-    /// # Errors
-    /// Returns an I/O error if directory/file creation, permission hardening, or write fails.
-    pub fn write_json(
+    pub(crate) fn write(
         file_name: &str,
         payload: &serde_json::Value,
     ) -> Result<Self, std::io::Error> {
-        let (dir, file_path) =
-            write_isolated_json_file("heterarchy-runner-mcp-", file_name, payload)?;
-        Ok(Self { dir, file_path })
+        let dir = TempIsolatedCwd::new_private("heterarchy-runner-json-")?;
+        let path = dir.path().join(file_name);
+        write_private_file(&path, &serde_json::to_vec(payload)?)?;
+        Ok(Self { path, _dir: dir })
     }
 
-    /// Path to the materialized temporary MCP JSON configuration file.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        let _ = &self.dir;
-        &self.file_path
+    /// Path to the materialized file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -129,88 +93,68 @@ pub(super) fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), std
     Ok(())
 }
 
-pub(super) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    read_bounded_regular_file_with_mtime(path, max_bytes).map(|(bytes, _)| bytes)
-}
-
-pub(super) fn read_bounded_regular_file_with_mtime(
+/// Read a regular, non-symlink file of at most `max_bytes` together with its modification time.
+pub(super) fn read_bounded_regular_file(
     path: &Path,
     max_bytes: u64,
 ) -> Option<(Vec<u8>, Option<SystemTime>)> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > max_bytes {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
     let file = fs::File::open(path).ok()?;
-    let opened_meta = file.metadata().ok()?;
-    if !opened_meta.file_type().is_file() || opened_meta.len() > max_bytes {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
-    let modified = opened_meta.modified().ok();
-    let mut buf = Vec::new();
-    let read_limit = max_bytes.saturating_add(1);
-    file.take(read_limit).read_to_end(&mut buf).ok()?;
-    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-    if buf.len() > max_usize {
-        return None;
-    }
-    Some((buf, modified))
+    let mut bytes = Vec::new();
+    let read = file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    (u64::try_from(read).ok()? <= max_bytes).then(|| (bytes, meta.modified().ok()))
 }
 
-fn seed_codex_host_auth_files(
-    host_codex_dir: &Path,
-    dst_root: &Path,
-) -> Result<(), std::io::Error> {
-    let Ok(src_dir_meta) = fs::symlink_metadata(host_codex_dir) else {
-        return Ok(());
-    };
-    if !src_dir_meta.file_type().is_dir() {
+/// Whether `path` is a directory itself rather than a symlink to one.
+pub(super) fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Copy the listed auth files from `src_dir`, skipping missing, oversized, and symlinked ones.
+pub(super) fn seed_auth_files(
+    src_dir: &Path,
+    dst_dir: &Path,
+    files: &[(&str, u64)],
+) -> std::io::Result<()> {
+    if !is_real_dir(src_dir) {
         return Ok(());
     }
-    for (file_name, max_bytes) in CODEX_SEED_AUTH_FILES {
-        let src_path = host_codex_dir.join(file_name);
-        let Some(bytes) = read_bounded_regular_file(&src_path, max_bytes) else {
-            continue;
-        };
-        write_private_file(&dst_root.join(file_name), &bytes)?;
+    for (file_name, max_bytes) in files {
+        if let Some((bytes, _)) = read_bounded_regular_file(&src_dir.join(file_name), *max_bytes) {
+            write_private_file(&dst_dir.join(file_name), &bytes)?;
+        }
     }
     Ok(())
 }
 
-/// RAII temporary isolated Codex `CODEX_HOME` directory created strictly inside a
-/// private `/tmp` directory (`0o700` dir, `0o600` empty `config.toml` and bounded
-/// auth files) so `codex` never deep-merges ambient `$HOME/.codex/config.toml`
-/// tables while preserving login auth state and cleaning up automatically on drop.
+/// Isolated `CODEX_HOME` in a private `/tmp` directory, so `codex` keeps the host login but never
+/// deep-merges ambient `$HOME/.codex/config.toml` tables. Removed on drop.
 #[derive(Debug)]
-pub struct TempCodexHomeDir {
-    dir: TempIsolatedCwd,
-}
+pub(crate) struct TempCodexHomeDir(TempIsolatedCwd);
 
 impl TempCodexHomeDir {
-    /// Materialize an isolated `CODEX_HOME` directory containing an empty
-    /// `config.toml` (`0o600`) and bounded non-symlink regular auth files
-    /// (`auth.json` <= 256 KiB, `version.json` <= 64 KiB, `installation_id` <= 64 KiB)
-    /// seeded from `host_codex_dir` when present.
+    /// Write an empty `config.toml` and copy the bounded auth files found in `host_codex_dir`.
     ///
     /// # Errors
     /// Returns an I/O error if directory/file creation, permission hardening, or
     /// writing fails.
-    pub fn create(host_codex_dir: Option<&Path>) -> Result<Self, std::io::Error> {
-        let dir = TempIsolatedCwd::new("heterarchy-runner-codex-home-")?;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-
+    pub(crate) fn create(host_codex_dir: Option<&Path>) -> std::io::Result<Self> {
+        let dir = TempIsolatedCwd::new_private("heterarchy-runner-codex-home-")?;
         write_private_file(&dir.path().join("config.toml"), b"")?;
-
-        if let Some(src_codex) = host_codex_dir {
-            seed_codex_host_auth_files(src_codex, dir.path())?;
+        if let Some(host_codex_dir) = host_codex_dir {
+            seed_auth_files(host_codex_dir, dir.path(), &CODEX_SEED_AUTH_FILES)?;
         }
-
-        Ok(Self { dir })
+        Ok(Self(dir))
     }
 
     /// Root path to assign to `CODEX_HOME` in the child environment.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        self.dir.path()
+    pub(crate) fn path(&self) -> &Path {
+        self.0.path()
     }
 }

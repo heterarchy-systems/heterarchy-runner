@@ -6,6 +6,8 @@ use std::process::Stdio;
 use tokio::io::AsyncReadExt as _;
 use tokio::net::unix::pipe;
 
+use crate::command::PromptDelivery;
+
 /// Paired parent async pipe ends and child blocking `Stdio` descriptors.
 pub struct ChildStdioPipes {
     pub stdin_tx: pipe::Sender,
@@ -16,15 +18,10 @@ pub struct ChildStdioPipes {
     pub stderr_stdio: Stdio,
 }
 
-/// Explicit child `stdin` pipe wiring paired with [`crate::command::PromptDelivery`].
-pub(crate) enum StdinPipePlan {
-    Null,
-    Piped { tx: pipe::Sender, payload: Vec<u8> },
-}
-
 /// Allocated pipes for one cold CLI child execution.
 pub(crate) struct ColdChildPipes {
-    pub(crate) stdin_plan: StdinPipePlan,
+    /// Prompt writer and payload; `None` when the prompt travels in `argv`.
+    pub(crate) stdin: Option<(pipe::Sender, Vec<u8>)>,
     pub(crate) stdin_stdio: Stdio,
     pub(crate) stdout_rx: pipe::Receiver,
     pub(crate) stdout_stdio: Stdio,
@@ -51,29 +48,26 @@ impl ChildStdioPipes {
         })
     }
 
-    /// Allocate stdout/stderr pipes plus an explicit [`StdinPipePlan`] matching `prompt_delivery`.
+    /// Allocate stdout/stderr pipes plus the stdin wiring matching `prompt_delivery`.
     ///
     /// # Errors
     /// Returns [`io::Error`] if OS pipe creation or descriptor conversion fails.
     pub(crate) fn allocate_for_delivery(
-        prompt_delivery: crate::command::PromptDelivery,
+        prompt_delivery: PromptDelivery,
     ) -> io::Result<ColdChildPipes> {
         let (stdout_tx, stdout_rx) = pipe::pipe()?;
         let (stderr_tx, stderr_rx) = pipe::pipe()?;
         let stdout_stdio = Stdio::from(stdout_tx.into_blocking_fd()?);
         let stderr_stdio = Stdio::from(stderr_tx.into_blocking_fd()?);
-        let (stdin_plan, stdin_stdio) = match prompt_delivery {
-            crate::command::PromptDelivery::ArgvInline => (StdinPipePlan::Null, Stdio::null()),
-            crate::command::PromptDelivery::StdinBytes(payload) => {
+        let (stdin, stdin_stdio) = match prompt_delivery {
+            PromptDelivery::ArgvInline => (None, Stdio::null()),
+            PromptDelivery::StdinBytes(payload) => {
                 let (tx, rx) = pipe::pipe()?;
-                (
-                    StdinPipePlan::Piped { tx, payload },
-                    Stdio::from(rx.into_blocking_fd()?),
-                )
+                (Some((tx, payload)), Stdio::from(rx.into_blocking_fd()?))
             }
         };
         Ok(ColdChildPipes {
-            stdin_plan,
+            stdin,
             stdin_stdio,
             stdout_rx,
             stdout_stdio,
@@ -91,7 +85,7 @@ pub enum PipeLineRead {
     LineTooLong,
 }
 
-/// Strictly bounded NDJSON/line reader enforcing `max_line_bytes` before extending
+/// Strictly bounded NDJSON/line reader enforcing `max_line_bytes` per line before extending
 /// its internal buffer.
 pub struct BoundedPipeLineReader {
     rx: pipe::Receiver,
@@ -119,14 +113,12 @@ impl BoundedPipeLineReader {
     }
 
     /// Read the next line (stripping trailing `\r\n` or `\n`), failing closed with
-    /// [`PipeLineRead::LineTooLong`] before growing `pending` past `max_line_bytes`.
+    /// [`PipeLineRead::LineTooLong`] before buffering a line longer than `max_line_bytes`.
     pub async fn next_line(&mut self, max_line_bytes: usize) -> PipeLineRead {
         loop {
             if let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
                 let mut line: Vec<u8> = self.pending.drain(..=pos).collect();
-                if line.last() == Some(&b'\n') {
-                    line.pop();
-                }
+                line.pop();
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
@@ -141,11 +133,13 @@ impl BoundedPipeLineReader {
             match self.rx.read(&mut self.read_buf).await {
                 Ok(0) | Err(_) => self.eof = true,
                 Ok(n) => {
-                    if self.pending.len().saturating_add(n) > max_line_bytes {
+                    let chunk = &self.read_buf[..n];
+                    let line_part = chunk.iter().position(|&b| b == b'\n').unwrap_or(n);
+                    if self.pending.len().saturating_add(line_part) > max_line_bytes {
                         self.pending.clear();
                         return PipeLineRead::LineTooLong;
                     }
-                    self.pending.extend_from_slice(&self.read_buf[..n]);
+                    self.pending.extend_from_slice(chunk);
                 }
             }
         }

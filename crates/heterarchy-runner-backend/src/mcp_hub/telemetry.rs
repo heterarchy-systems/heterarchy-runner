@@ -1,27 +1,28 @@
 //! Per-run MCP telemetry accumulation, live bridge event emission, and server status snapshots.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use heterarchy_runner_core::{
     CliActionKind, CliLiveEvent, McpServerRegistration, McpServerStatusItem,
-    McpServersListResponse, McpToolAccess, McpTransportConfig, MountedMcpExecutionSummary,
-    MountedMcpReceiptItem, MountedMcpServer, PinnedMcpTool, RunMcpExecutionReceipt,
+    McpServersListResponse, McpTransportConfig, MountedMcpExecutionSummary, MountedMcpReceiptItem,
+    MountedMcpServer, PinnedMcpTool, RunMcpExecutionReceipt,
 };
 
 use super::acl::filter_observed_tools_for_policy;
-use super::stdio_slot::SlotTelemetry;
+use super::stdio_slot::{PrewarmedStdioSlot, SlotTelemetry};
 use super::{
     RunnerMcpHub, ZERO_TOOLS_PROBE_DETAIL, ZERO_TOOLS_RECEIPT_ERROR, find_mcp_registration,
 };
 use crate::stream_hub::RunStreamJournal;
+use crate::sync::lock_or_recover;
 
 const MAX_TOOLS_CALLED_PER_SERVER: usize = 64;
 
-pub(super) struct PerServerRunTelemetry {
+struct PerServerRunTelemetry {
     item: MountedMcpReceiptItem,
     pinned_tools: Vec<PinnedMcpTool>,
     observed_tools_list_in_run: bool,
-    raw_tools_zero: bool,
     tool_calls_ok: u64,
     tool_calls_failed: u64,
     tools_called: Vec<String>,
@@ -32,8 +33,25 @@ pub(super) struct RunMcpTelemetryState {
     journal: Option<Arc<RunStreamJournal>>,
 }
 
+impl RunMcpTelemetryState {
+    fn server_mut(&mut self, server_id: &str) -> Option<&mut PerServerRunTelemetry> {
+        self.servers
+            .iter_mut()
+            .find(|server| server.item.server_id == server_id)
+    }
+}
+
 impl RunnerMcpHub {
-    /// Snapshot live mounted MCP server receipt items for `CliRunStartedEvent`.
+    fn slots_snapshot(&self) -> HashMap<String, Arc<PrewarmedStdioSlot>> {
+        lock_or_recover(&self.slots).clone()
+    }
+
+    fn run_telemetry(&self, key: &str) -> Option<Arc<StdMutex<RunMcpTelemetryState>>> {
+        lock_or_recover(&self.run_telemetry).get(key).cloned()
+    }
+
+    /// Snapshot live mounted MCP server receipt items for `CliRunStartedEvent`. `mounted` must
+    /// have been resolved from `registrations`.
     #[must_use]
     pub(crate) fn snapshot_mounted_receipt_items(
         &self,
@@ -41,86 +59,41 @@ impl RunnerMcpHub {
         registrations: &[McpServerRegistration],
         read_only_tools: bool,
     ) -> Vec<MountedMcpReceiptItem> {
-        let slot_map = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let slots = self.slots_snapshot();
         mounted
             .iter()
-            .map(|srv| {
-                let registration = find_mcp_registration(registrations, &srv.server_id);
-                let transport = registration.map_or_else(
-                    || {
-                        if srv.uses_bridge_auth {
-                            "stdio".to_owned()
-                        } else {
-                            "streamable_http".to_owned()
-                        }
-                    },
-                    |reg| match &reg.transport {
-                        McpTransportConfig::Stdio { .. } => "stdio".to_owned(),
-                        McpTransportConfig::StreamableHttp { .. } => "streamable_http".to_owned(),
-                    },
-                );
-                let telemetry = if srv.uses_bridge_auth {
-                    slot_map
-                        .get(&srv.server_id)
+            .filter_map(|server| {
+                let registration = find_mcp_registration(registrations, &server.server_id)?;
+                let telemetry = if server.uses_bridge_auth {
+                    slots
+                        .get(&server.server_id)
                         .map(|slot| slot.snapshot_telemetry())
                         .unwrap_or_default()
                 } else {
                     SlotTelemetry::default()
                 };
-                let (tools_count, available_tools) = if telemetry.tools_count.is_some() {
-                    let fallback_pins: Vec<PinnedMcpTool>;
-                    let pinned_tools: &[PinnedMcpTool] = if let Some(reg) = registration {
-                        reg.pinned_tools.as_slice()
-                    } else if read_only_tools {
-                        fallback_pins = srv
-                            .read_tool_pins
-                            .iter()
-                            .map(|pin| PinnedMcpTool {
-                                tool_name: pin.tool_name.clone(),
-                                input_schema_hash: pin.input_schema_hash.clone(),
-                                access: McpToolAccess::Read,
-                            })
-                            .collect();
-                        fallback_pins.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let (filtered_count, filtered_names) = filter_observed_tools_for_policy(
-                        &telemetry.observed_tools,
-                        pinned_tools,
-                        read_only_tools,
-                    );
-                    (Some(filtered_count), filtered_names)
-                } else {
-                    (None, Vec::new())
-                };
-                let last_error = if srv.uses_bridge_auth
-                    && telemetry.warm_running
-                    && telemetry.initialized
-                    && telemetry.tools_count == Some(0)
-                {
-                    telemetry
-                        .last_error
-                        .or_else(|| Some(ZERO_TOOLS_RECEIPT_ERROR.to_owned()))
-                } else {
-                    telemetry.last_error
-                };
-                MountedMcpReceiptItem {
-                    server_id: srv.server_id.clone(),
-                    transport,
-                    access_class: srv.access_class,
+                let (tools_count, available_tools) = telemetry
+                    .observed_tools
+                    .map(|observed| {
+                        filter_observed_tools_for_policy(
+                            &observed,
+                            &registration.pinned_tools,
+                            read_only_tools,
+                        )
+                    })
+                    .unzip();
+                Some(MountedMcpReceiptItem {
+                    server_id: server.server_id.clone(),
+                    transport: registration.transport.label().to_owned(),
+                    access_class: server.access_class,
                     read_only_tools,
-                    bridged: srv.uses_bridge_auth,
+                    bridged: server.uses_bridge_auth,
                     warm_running: telemetry.warm_running,
                     initialized: telemetry.initialized,
                     tools_count,
-                    available_tools,
-                    last_error,
-                }
+                    available_tools: available_tools.unwrap_or_default(),
+                    last_error: telemetry.last_error,
+                })
             })
             .collect()
     }
@@ -138,66 +111,48 @@ impl RunnerMcpHub {
         }
         let servers = items
             .into_iter()
-            .map(|item| {
-                let pinned_tools = find_mcp_registration(registrations, &item.server_id)
-                    .map_or_else(Vec::new, |reg| reg.pinned_tools.clone());
-                PerServerRunTelemetry {
-                    item,
-                    pinned_tools,
-                    observed_tools_list_in_run: false,
-                    raw_tools_zero: false,
-                    tool_calls_ok: 0,
-                    tool_calls_failed: 0,
-                    tools_called: Vec::new(),
-                }
+            .map(|item| PerServerRunTelemetry {
+                pinned_tools: find_mcp_registration(registrations, &item.server_id)
+                    .map_or_else(Vec::new, |registration| registration.pinned_tools.clone()),
+                item,
+                observed_tools_list_in_run: false,
+                tool_calls_ok: 0,
+                tool_calls_failed: 0,
+                tools_called: Vec::new(),
             })
             .collect();
-        let entry = Arc::new(StdMutex::new(RunMcpTelemetryState { servers, journal }));
-        let mut map = self
-            .run_telemetry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.insert(telemetry_key, entry);
+        lock_or_recover(&self.run_telemetry).insert(
+            telemetry_key,
+            Arc::new(StdMutex::new(RunMcpTelemetryState { servers, journal })),
+        );
     }
 
-    /// Update observed tool count and ACL-filtered tool names for a mounted server during an active turn.
-    pub(crate) fn record_run_mcp_tools_list(
+    /// Record the policy-filtered tool count and names one `tools/list` returned during a turn.
+    pub(super) fn record_run_mcp_tools_list(
         &self,
         turn_nonce: &str,
         server_id: &str,
-        tools_count: usize,
-        available_tools: Vec<String>,
-        raw_tools_zero: bool,
+        (tools_count, available_tools): (usize, Vec<String>),
+        server_has_no_tools: bool,
     ) {
-        let Some(handle) = self
-            .run_telemetry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(turn_nonce)
-            .cloned()
-        else {
+        let Some(run) = self.run_telemetry(turn_nonce) else {
             return;
         };
-        let mut telemetry = handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = telemetry
-            .servers
-            .iter_mut()
-            .find(|srv| srv.item.server_id == server_id)
-        {
-            entry.item.initialized = true;
-            entry.item.tools_count = Some(tools_count);
-            entry.item.available_tools = available_tools;
-            entry.observed_tools_list_in_run = true;
-            entry.raw_tools_zero = raw_tools_zero;
-            if raw_tools_zero {
-                if entry.item.last_error.is_none() {
-                    entry.item.last_error = Some(ZERO_TOOLS_RECEIPT_ERROR.to_owned());
-                }
-            } else if entry.tool_calls_failed == 0 {
-                entry.item.last_error = None;
-            }
+        let mut run = lock_or_recover(&run);
+        let Some(entry) = run.server_mut(server_id) else {
+            return;
+        };
+        entry.observed_tools_list_in_run = true;
+        entry.item.initialized = true;
+        entry.item.tools_count = Some(tools_count);
+        entry.item.available_tools = available_tools;
+        if server_has_no_tools {
+            entry
+                .item
+                .last_error
+                .get_or_insert_with(|| ZERO_TOOLS_RECEIPT_ERROR.to_owned());
+        } else if entry.tool_calls_failed == 0 {
+            entry.item.last_error = None;
         }
     }
 
@@ -211,54 +166,41 @@ impl RunnerMcpHub {
         status: &str,
         detail: Option<String>,
     ) {
-        let Some(handle) = self
-            .run_telemetry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(turn_nonce)
-            .cloned()
-        else {
+        let Some(run) = self.run_telemetry(turn_nonce) else {
             return;
         };
         let journal = {
-            let mut telemetry = handle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = telemetry
-                .servers
-                .iter_mut()
-                .find(|srv| srv.item.server_id == server_id)
-            {
+            let mut run = lock_or_recover(&run);
+            if let Some(entry) = run.server_mut(server_id) {
                 if status == "ok" {
-                    entry.tool_calls_ok = entry.tool_calls_ok.saturating_add(1);
+                    entry.tool_calls_ok += 1;
                 } else {
-                    entry.tool_calls_failed = entry.tool_calls_failed.saturating_add(1);
-                    if let Some(err_detail) = detail.as_ref() {
-                        entry.item.last_error = Some(err_detail.clone());
+                    entry.tool_calls_failed += 1;
+                    if detail.is_some() {
+                        entry.item.last_error.clone_from(&detail);
                     }
                 }
-                if !entry.tools_called.iter().any(|name| name == tool_name)
-                    && entry.tools_called.len() < MAX_TOOLS_CALLED_PER_SERVER
+                if entry.tools_called.len() < MAX_TOOLS_CALLED_PER_SERVER
+                    && !entry.tools_called.iter().any(|name| name == tool_name)
                 {
                     entry.tools_called.push(tool_name.to_owned());
                 }
             }
-            telemetry.journal.clone()
+            run.journal.clone()
         };
         if let Some(journal) = journal {
             let action_label = match status {
                 "ok" => "MCP 도구 호출 완료",
                 "denied" => "MCP 도구 호출 거부",
                 _ => "MCP 도구 호출 오류",
-            }
-            .to_owned();
+            };
             journal.record_live(CliLiveEvent {
                 sequence: 0,
                 event_type: "mcp_bridge".to_owned(),
                 item_type: Some(format!("mcp__{server_id}__{tool_name}")),
                 status: Some(status.to_owned()),
                 action_kind: CliActionKind::Tool,
-                action_label,
+                action_label: action_label.to_owned(),
                 detail,
                 reasoning_summary: None,
                 text_preview: None,
@@ -272,80 +214,20 @@ impl RunnerMcpHub {
         &self,
         telemetry_key: &str,
     ) -> Option<RunMcpExecutionReceipt> {
-        let handle = self
-            .run_telemetry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(telemetry_key)?;
-        let slot_map = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let telemetry = handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let servers: Vec<MountedMcpExecutionSummary> = telemetry
-            .servers
-            .iter()
+        let run = lock_or_recover(&self.run_telemetry).remove(telemetry_key)?;
+        let entries = std::mem::take(&mut lock_or_recover(&run).servers);
+        let slots = self.slots_snapshot();
+        let servers = entries
+            .into_iter()
             .map(|entry| {
-                let mut item = entry.item.clone();
-                let mut raw_tools_zero = entry.raw_tools_zero;
-                if item.bridged
-                    && let Some(slot) = slot_map.get(&item.server_id)
-                {
-                    let live = slot.snapshot_telemetry();
-                    item.warm_running = live.warm_running;
-                    item.initialized = item.initialized || live.initialized;
-                    if !entry.observed_tools_list_in_run && live.tools_count.is_some() {
-                        raw_tools_zero = live.tools_count == Some(0);
-                        let (filtered_count, filtered_names) = filter_observed_tools_for_policy(
-                            &live.observed_tools,
-                            &entry.pinned_tools,
-                            item.read_only_tools,
-                        );
-                        item.tools_count = Some(filtered_count);
-                        item.available_tools = filtered_names;
-                        if entry.tool_calls_failed == 0
-                            && !raw_tools_zero
-                            && item.last_error.as_deref().is_some_and(|err| {
-                                err == ZERO_TOOLS_PROBE_DETAIL || err == ZERO_TOOLS_RECEIPT_ERROR
-                            })
-                        {
-                            item.last_error = None;
-                        }
-                    }
-                    if item.last_error.is_none() {
-                        item.last_error = live.last_error;
-                    }
-                }
-                if item.bridged
-                    && item.warm_running
-                    && item.initialized
-                    && item.tools_count == Some(0)
-                    && raw_tools_zero
-                    && item.last_error.is_none()
-                {
-                    item.last_error = Some(ZERO_TOOLS_RECEIPT_ERROR.to_owned());
-                }
-                MountedMcpExecutionSummary {
-                    server_id: item.server_id,
-                    transport: item.transport,
-                    access_class: item.access_class,
-                    read_only_tools: item.read_only_tools,
-                    bridged: item.bridged,
-                    warm_running: item.warm_running,
-                    initialized: item.initialized,
-                    tools_count: item.tools_count,
-                    available_tools: item.available_tools,
-                    last_error: item.last_error,
-                    tool_calls_ok: entry.tool_calls_ok,
-                    tool_calls_failed: entry.tool_calls_failed,
-                    tools_called: entry.tools_called.clone(),
-                }
+                let live = slots
+                    .get(&entry.item.server_id)
+                    .filter(|_| entry.item.bridged)
+                    .map(|slot| slot.snapshot_telemetry());
+                summarize_server(entry, live)
             })
             .collect();
-        (!servers.is_empty()).then_some(RunMcpExecutionReceipt { servers })
+        Some(RunMcpExecutionReceipt { servers })
     }
 
     /// Build a redacted status snapshot of all configured MCP servers (`GET /v1/mcp/servers`).
@@ -355,52 +237,84 @@ impl RunnerMcpHub {
         registrations: &[McpServerRegistration],
         bridge_url_for: impl Fn(&str) -> String,
     ) -> McpServersListResponse {
-        let slot_map = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let mut servers = Vec::with_capacity(registrations.len());
-        for reg in registrations {
-            let telemetry = slot_map
-                .get(&reg.server_id)
-                .map(|slot| slot.snapshot_telemetry())
-                .unwrap_or_default();
-            let (transport, command, args, env_keys, url, bridge_url) = match &reg.transport {
-                McpTransportConfig::Stdio { command, args, .. } => (
-                    "stdio".to_owned(),
-                    Some(command.clone()),
-                    args.clone(),
-                    reg.env_keys(),
-                    None,
-                    Some(bridge_url_for(&reg.server_id)),
-                ),
-                McpTransportConfig::StreamableHttp { url } => (
-                    "streamable_http".to_owned(),
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Some(url.clone()),
-                    Some(bridge_url_for(&reg.server_id)),
-                ),
-            };
-            servers.push(McpServerStatusItem {
-                server_id: reg.server_id.clone(),
-                transport,
-                access_class: reg.access_class,
-                enabled: reg.enabled,
-                command,
-                args,
-                env_keys,
-                url,
-                bridge_url,
-                warm_running: telemetry.warm_running,
-                initialized: telemetry.initialized,
-                pid: telemetry.pid,
-                tools_count: telemetry.tools_count,
-                last_error: telemetry.last_error,
-            });
-        }
+        let slots = self.slots_snapshot();
+        let servers = registrations
+            .iter()
+            .map(|reg| {
+                let telemetry = slots
+                    .get(&reg.server_id)
+                    .map(|slot| slot.snapshot_telemetry())
+                    .unwrap_or_default();
+                let (command, args, url) = match &reg.transport {
+                    McpTransportConfig::Stdio { command, args, .. } => {
+                        (Some(command.clone()), args.clone(), None)
+                    }
+                    McpTransportConfig::StreamableHttp { url } => {
+                        (None, Vec::new(), Some(url.clone()))
+                    }
+                };
+                McpServerStatusItem {
+                    server_id: reg.server_id.clone(),
+                    transport: reg.transport.label().to_owned(),
+                    access_class: reg.access_class,
+                    enabled: reg.enabled,
+                    command,
+                    args,
+                    env_keys: reg.env_keys(),
+                    url,
+                    bridge_url: Some(bridge_url_for(&reg.server_id)),
+                    warm_running: telemetry.warm_running,
+                    initialized: telemetry.initialized,
+                    pid: telemetry.pid,
+                    tools_count: telemetry.tools_count(),
+                    last_error: telemetry.last_error,
+                }
+            })
+            .collect();
         McpServersListResponse { servers }
+    }
+}
+
+/// Merge what a run recorded with the bridged slot's final state.
+fn summarize_server(
+    entry: PerServerRunTelemetry,
+    live: Option<SlotTelemetry>,
+) -> MountedMcpExecutionSummary {
+    let mut item = entry.item;
+    if let Some(live) = live {
+        item.warm_running = live.warm_running;
+        item.initialized |= live.initialized;
+        if !entry.observed_tools_list_in_run
+            && let Some(observed) = &live.observed_tools
+        {
+            let (count, names) = filter_observed_tools_for_policy(
+                observed,
+                &entry.pinned_tools,
+                item.read_only_tools,
+            );
+            item.tools_count = Some(count);
+            item.available_tools = names;
+            if entry.tool_calls_failed == 0 && !observed.is_empty() {
+                item.last_error = item.last_error.filter(|err| {
+                    err != ZERO_TOOLS_PROBE_DETAIL && err != ZERO_TOOLS_RECEIPT_ERROR
+                });
+            }
+        }
+        item.last_error = item.last_error.or(live.last_error);
+    }
+    MountedMcpExecutionSummary {
+        server_id: item.server_id,
+        transport: item.transport,
+        access_class: item.access_class,
+        read_only_tools: item.read_only_tools,
+        bridged: item.bridged,
+        warm_running: item.warm_running,
+        initialized: item.initialized,
+        tools_count: item.tools_count,
+        available_tools: item.available_tools,
+        last_error: item.last_error,
+        tool_calls_ok: entry.tool_calls_ok,
+        tool_calls_failed: entry.tool_calls_failed,
+        tools_called: entry.tools_called,
     }
 }

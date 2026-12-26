@@ -47,6 +47,10 @@ const MAX_MCP_URL_BYTES: usize = 2_048;
 pub(super) const MAX_MCP_WORKSPACE_IDS: usize = 32;
 pub(super) const MAX_MCP_WORKSPACE_ID_CHARS: usize = 128;
 
+fn reject<T>(message: impl Into<String>) -> Result<T, InvalidRunRequestError> {
+    Err(InvalidRunRequestError::new(message))
+}
+
 const FORBIDDEN_MCP_ENV_KEYS: [&str; 11] = [
     "DYLD_FORCE_FLAT_NAMESPACE",
     "DYLD_FRAMEWORK_PATH",
@@ -96,24 +100,22 @@ pub fn validate_run_request_with_policy(
         None => is_retired_model_id(&request.model_id),
     };
     if is_retired {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "model_id {:?} is retired and cannot be executed",
             request.model_id
-        )));
+        ));
     }
     validate_effect_token(&request.effect)?;
     validate_prompt(&request.prompt)?;
     if request.timeout_ms == Some(0) {
-        return Err(InvalidRunRequestError::new(
-            "timeout_ms must be greater than zero when provided",
-        ));
+        return reject("timeout_ms must be greater than zero when provided");
     }
     if let Some(wait_ms) = request.acquire_timeout_ms
         && wait_ms > MAX_ACQUIRE_TIMEOUT_MS
     {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "acquire_timeout_ms exceeds MAX_ACQUIRE_TIMEOUT_MS ({MAX_ACQUIRE_TIMEOUT_MS}ms)"
-        )));
+        ));
     }
     if let Some(schema) = request.output_json_schema.as_ref() {
         validate_output_json_schema(schema)?;
@@ -121,17 +123,15 @@ pub fn validate_run_request_with_policy(
     if let Some(session_key) = request.session_key.as_deref() {
         validate_session_key(session_key)?;
         if session_key.starts_with("dag:") && request.driver_epoch.is_none() {
-            return Err(InvalidRunRequestError::new(
-                "driver_epoch is required for dag: warm session_key",
-            ));
+            return reject("driver_epoch is required for dag: warm session_key");
         }
     }
     if let Some(ttl_ms) = request.keep_alive_ttl_ms
         && (ttl_ms == 0 || ttl_ms > MAX_WARM_SESSION_TTL_MS)
     {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "keep_alive_ttl_ms must be within 1..={MAX_WARM_SESSION_TTL_MS}"
-        )));
+        ));
     }
     if let Some(resume_id) = request.resume_provider_session_id.as_deref() {
         validate_resume_session_id(resume_id)?;
@@ -145,16 +145,14 @@ pub fn validate_run_request_with_policy(
     if let Some(epoch) = request.driver_epoch
         && DriverEpoch::new(epoch).is_none()
     {
-        return Err(InvalidRunRequestError::new(
-            "driver_epoch must be >= 1 when provided",
-        ));
+        return reject("driver_epoch must be >= 1 when provided");
     }
     if let Some(first_ms) = request.first_event_timeout_ms
         && (first_ms == 0 || first_ms > MAX_FIRST_EVENT_TIMEOUT_MS)
     {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "first_event_timeout_ms must be within 1..={MAX_FIRST_EVENT_TIMEOUT_MS}"
-        )));
+        ));
     }
     if !request.image_paths.is_empty() {
         crate::path_guard::validate_image_paths_with_excluded(
@@ -174,16 +172,11 @@ pub fn validate_run_request_with_policy(
 /// # Errors
 /// Returns [`InvalidRunRequestError`] for malformed or nil UUID values.
 pub fn validate_runner_instance_id(instance_id: &str) -> Result<(), InvalidRunRequestError> {
-    if instance_id.len() > MAX_RUNNER_INSTANCE_ID_BYTES {
-        return Err(InvalidRunRequestError::new(
-            "target_runner_instance_id must be a non-nil UUID",
-        ));
-    }
     match Uuid::parse_str(instance_id) {
-        Ok(parsed) if !parsed.is_nil() => Ok(()),
-        _ => Err(InvalidRunRequestError::new(
-            "target_runner_instance_id must be a non-nil UUID",
-        )),
+        Ok(parsed) if !parsed.is_nil() && instance_id.len() <= MAX_RUNNER_INSTANCE_ID_BYTES => {
+            Ok(())
+        }
+        _ => reject("target_runner_instance_id must be a non-nil UUID"),
     }
 }
 
@@ -203,9 +196,7 @@ fn is_safe_bounded_ident(value: &str, max_bytes: usize, forbid_leading_dash: boo
 /// Returns [`InvalidRunRequestError`] if empty, oversized, or containing unsafe characters.
 pub fn validate_run_id(run_id: &str) -> Result<(), InvalidRunRequestError> {
     if !is_safe_bounded_ident(run_id, MAX_RUN_ID_BYTES, false) {
-        return Err(InvalidRunRequestError::new(
-            "run_id must be a bounded identifier of [A-Za-z0-9._:-]",
-        ));
+        return reject("run_id must be a bounded identifier of [A-Za-z0-9._:-]");
     }
     Ok(())
 }
@@ -224,18 +215,15 @@ pub(crate) fn normalized_model_base(model_id: &str) -> String {
 /// list (`gpt-5*`, `gpt-6-sol` [excluding `gpt-6.1-sol` and `gpt-6.2-sol`], or
 /// `gemini-3.8-flash*` / `gemini-3-8-flash*`). Used only when no authoritative
 /// [`ModelCatalogPolicy`] snapshot has been configured.
-#[must_use]
-pub fn is_retired_model_id(model_id: &str) -> bool {
+fn is_retired_model_id(model_id: &str) -> bool {
     let base = normalized_model_base(model_id);
-    base == "gpt-5"
-        || base.starts_with("gpt-5.")
-        || base.starts_with("gpt-5-")
-        || base == "gpt-6-sol"
-        || base.starts_with("gpt-6-sol-")
-        || base == "gemini-3.8-flash"
-        || base.starts_with("gemini-3.8-flash-")
-        || base == "gemini-3-8-flash"
-        || base.starts_with("gemini-3-8-flash-")
+    base.starts_with("gpt-5.")
+        || ["gpt-5", "gpt-6-sol", "gemini-3.8-flash", "gemini-3-8-flash"]
+            .iter()
+            .any(|retired| {
+                base.strip_prefix(retired)
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
+            })
 }
 
 pub(crate) fn strip_provider_namespace(model_id: &str) -> &str {
@@ -250,11 +238,7 @@ pub(crate) fn strip_provider_namespace(model_id: &str) -> &str {
 }
 
 /// Validate syntactic safety of a CLI model token against flag injection and bounds.
-///
-/// # Errors
-/// Returns [`InvalidRunRequestError`] if the token is empty, oversized, starts with `-`
-/// (before or after provider namespace stripping), or contains disallowed bytes.
-pub fn validate_model_token_syntax(model_id: &str) -> Result<(), InvalidRunRequestError> {
+fn validate_model_token_syntax(model_id: &str) -> Result<(), InvalidRunRequestError> {
     if model_id.is_empty()
         || model_id.len() > MAX_MODEL_ID_BYTES
         || model_id.starts_with('-')
@@ -262,25 +246,19 @@ pub fn validate_model_token_syntax(model_id: &str) -> Result<(), InvalidRunReque
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':' | b'+')
         })
     {
-        return Err(InvalidRunRequestError::new(
-            "model_id must be a bounded safe CLI model token",
-        ));
+        return reject("model_id must be a bounded safe CLI model token");
     }
     let stripped = strip_provider_namespace(model_id);
     if stripped.is_empty() || stripped.starts_with('-') {
-        return Err(InvalidRunRequestError::new(
+        return reject(
             "model_id must remain non-empty and not start with '-' after provider prefix stripping",
-        ));
+        );
     }
     Ok(())
 }
 
 /// Validate syntactic safety of a reasoning effect token against flag injection and bounds.
-///
-/// # Errors
-/// Returns [`InvalidRunRequestError`] if the token is empty, oversized, starts with `-`,
-/// or contains disallowed bytes.
-pub fn validate_effect_token(effect: &str) -> Result<(), InvalidRunRequestError> {
+fn validate_effect_token(effect: &str) -> Result<(), InvalidRunRequestError> {
     if effect.is_empty()
         || effect.len() > MAX_EFFECT_BYTES
         || effect.starts_with('-')
@@ -288,9 +266,7 @@ pub fn validate_effect_token(effect: &str) -> Result<(), InvalidRunRequestError>
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
     {
-        return Err(InvalidRunRequestError::new(
-            "effect must be a bounded safe reasoning tier token",
-        ));
+        return reject("effect must be a bounded safe reasoning tier token");
     }
     Ok(())
 }
@@ -310,62 +286,50 @@ pub fn validate_model_catalog_policy(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')))
     {
-        return Err(InvalidRunRequestError::new(
-            "catalog_policy.catalog_version must be a bounded safe version token",
-        ));
+        return reject("catalog_policy.catalog_version must be a bounded safe version token");
     }
     if policy.retired_model_ids.len() > MAX_CATALOG_POLICY_RETIRED {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "catalog_policy.retired_model_ids exceeds bound ({MAX_CATALOG_POLICY_RETIRED})"
-        )));
+        ));
     }
     for retired in &policy.retired_model_ids {
         validate_model_token_syntax(retired)?;
     }
     if policy.models.len() > MAX_CATALOG_POLICY_MODELS {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "catalog_policy.models exceeds bound ({MAX_CATALOG_POLICY_MODELS})"
-        )));
+        ));
     }
     for entry in &policy.models {
         validate_model_token_syntax(&entry.id)?;
         if entry.effects.len() > MAX_CATALOG_POLICY_EFFECTS_PER_MODEL {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "catalog_policy model {:?} effects exceed bound ({MAX_CATALOG_POLICY_EFFECTS_PER_MODEL})",
                 entry.id
-            )));
+            ));
         }
-        for eff in &entry.effects {
-            validate_effect_token(eff)?;
-        }
-        if let Some(max_eff) = entry.max_effect.as_deref() {
-            validate_effect_token(max_eff)?;
-        }
-        if let Some(def_eff) = entry.default_effect.as_deref() {
-            validate_effect_token(def_eff)?;
+        for effect in entry
+            .effects
+            .iter()
+            .chain(&entry.max_effect)
+            .chain(&entry.default_effect)
+        {
+            validate_effect_token(effect)?;
         }
     }
     Ok(())
 }
 
 /// Validate an optional `output_json_schema` object before passing it to CLI flags.
-///
-/// # Errors
-/// Returns [`InvalidRunRequestError`] if the value is not a JSON object, contains invalid
-/// top-level JSON Schema structural fields, nests deeper than `MAX_JSON_SCHEMA_DEPTH`, or
-/// exceeds `MAX_OUTPUT_JSON_SCHEMA_BYTES`.
-pub fn validate_output_json_schema(
-    schema: &serde_json::Value,
-) -> Result<(), InvalidRunRequestError> {
+fn validate_output_json_schema(schema: &serde_json::Value) -> Result<(), InvalidRunRequestError> {
     let Some(obj) = schema.as_object() else {
-        return Err(InvalidRunRequestError::new(
-            "output_json_schema must be a JSON object",
-        ));
+        return reject("output_json_schema must be a JSON object");
     };
     if !json_depth_within(schema, MAX_JSON_SCHEMA_DEPTH) {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "output_json_schema exceeds maximum nesting depth ({MAX_JSON_SCHEMA_DEPTH})"
-        )));
+        ));
     }
     if let Some(type_val) = obj.get("type") {
         let is_valid_primitive = |s: &str| {
@@ -382,9 +346,9 @@ pub fn validate_output_json_schema(
             _ => false,
         };
         if !valid_type {
-            return Err(InvalidRunRequestError::new(
+            return reject(
                 "output_json_schema.type must be a valid JSON Schema primitive type or non-empty array thereof",
-            ));
+            );
         }
     }
     if let Some(required_val) = obj.get("required") {
@@ -392,9 +356,7 @@ pub fn validate_output_json_schema(
             .as_array()
             .is_some_and(|arr| arr.iter().all(serde_json::Value::is_string));
         if !valid_required {
-            return Err(InvalidRunRequestError::new(
-                "output_json_schema.required must be an array of strings",
-            ));
+            return reject("output_json_schema.required must be an array of strings");
         }
     }
     if let Some(props_val) = obj.get("properties") {
@@ -402,22 +364,17 @@ pub fn validate_output_json_schema(
             .as_object()
             .is_some_and(|map| map.values().all(|v| v.is_object() || v.is_boolean()));
         if !valid_props {
-            return Err(InvalidRunRequestError::new(
+            return reject(
                 "output_json_schema.properties must map property names to JSON Schema objects",
-            ));
+            );
         }
     }
     let serialized = serde_json::to_string(schema).map_err(|err| {
         InvalidRunRequestError::new(format!("output_json_schema serialization failed: {err}"))
     })?;
     if serialized.len() > MAX_OUTPUT_JSON_SCHEMA_BYTES {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "output_json_schema exceeds MAX_OUTPUT_JSON_SCHEMA_BYTES ({MAX_OUTPUT_JSON_SCHEMA_BYTES} bytes)"
-        )));
-    }
-    if serialized.as_bytes().contains(&0) {
-        return Err(InvalidRunRequestError::new(
-            "output_json_schema cannot contain NUL bytes",
         ));
     }
     Ok(())
@@ -439,40 +396,29 @@ fn json_depth_within(value: &serde_json::Value, remaining: usize) -> bool {
 }
 
 /// Validate a warm `session_key` identifier.
-///
-/// # Errors
-/// Returns [`InvalidRunRequestError`] if empty, oversized, starting with `-`, or unsafe.
-pub fn validate_session_key(key: &str) -> Result<(), InvalidRunRequestError> {
+fn validate_session_key(key: &str) -> Result<(), InvalidRunRequestError> {
     if !is_safe_bounded_ident(key, MAX_SESSION_KEY_BYTES, true) {
-        return Err(InvalidRunRequestError::new(
+        return reject(
             "session_key must be a bounded identifier of [A-Za-z0-9._:-] not starting with '-'",
-        ));
+        );
     }
     Ok(())
 }
 
 /// Validate a provider-native `resume_provider_session_id` token against flag injection.
-///
-/// # Errors
-/// Returns [`InvalidRunRequestError`] if empty, oversized, starting with `-`, or unsafe.
-pub fn validate_resume_session_id(id: &str) -> Result<(), InvalidRunRequestError> {
+fn validate_resume_session_id(id: &str) -> Result<(), InvalidRunRequestError> {
     if !is_safe_bounded_ident(id, MAX_RESUME_SESSION_ID_BYTES, true) {
-        return Err(InvalidRunRequestError::new(
+        return reject(
             "resume_provider_session_id must be a bounded safe token not starting with '-'",
-        ));
+        );
     }
     Ok(())
 }
 
 /// Validate an opaque `mcp_profile_hash` token.
-///
-/// # Errors
-/// Returns [`InvalidRunRequestError`] if empty, oversized, or containing unsafe characters.
-pub fn validate_mcp_profile_hash(hash: &str) -> Result<(), InvalidRunRequestError> {
+fn validate_mcp_profile_hash(hash: &str) -> Result<(), InvalidRunRequestError> {
     if !is_safe_bounded_ident(hash, MAX_MCP_PROFILE_HASH_BYTES, false) {
-        return Err(InvalidRunRequestError::new(
-            "mcp_profile_hash must be a bounded identifier of [A-Za-z0-9._:-]",
-        ));
+        return reject("mcp_profile_hash must be a bounded identifier of [A-Za-z0-9._:-]");
     }
     Ok(())
 }
@@ -491,9 +437,7 @@ pub fn validate_mcp_server_id(server_id: &str) -> Result<(), InvalidRunRequestEr
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     {
-        return Err(InvalidRunRequestError::new(
-            "server_id must be a bounded identifier matching [A-Za-z0-9][A-Za-z0-9_-]*",
-        ));
+        return reject("server_id must be a bounded identifier matching [A-Za-z0-9][A-Za-z0-9_-]*");
     }
     Ok(())
 }
@@ -502,16 +446,16 @@ pub fn validate_mcp_server_id(server_id: &str) -> Result<(), InvalidRunRequestEr
 ///
 /// # Errors
 /// Returns [`InvalidRunRequestError`] if server count exceeds bounds or any ID is malformed.
-pub fn validate_mcp_mount_policy(policy: &McpMountPolicy) -> Result<(), InvalidRunRequestError> {
+pub(super) fn validate_mcp_mount_policy(
+    policy: &McpMountPolicy,
+) -> Result<(), InvalidRunRequestError> {
     if policy.scope_auto && !policy.server_ids.is_empty() {
-        return Err(InvalidRunRequestError::new(
-            "mcp_mount_policy cannot combine scope_auto=true with explicit server_ids",
-        ));
+        return reject("mcp_mount_policy cannot combine scope_auto=true with explicit server_ids");
     }
     if policy.server_ids.len() > MAX_MCP_SERVERS {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp_mount_policy.server_ids exceeds bound ({MAX_MCP_SERVERS})"
-        )));
+        ));
     }
     for server_id in &policy.server_ids {
         validate_mcp_server_id(server_id)?;
@@ -523,18 +467,18 @@ pub fn validate_mcp_mount_policy(policy: &McpMountPolicy) -> Result<(), InvalidR
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
     {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp_mount_policy.role must be 1..={MAX_MCP_MOUNT_ROLE_BYTES} characters of [A-Za-z0-9_-]"
-        )));
+        ));
     }
     if let Some(digest) = policy.tool_acl_digest.as_deref()
         && (digest.is_empty()
             || digest.len() > MAX_MCP_ACL_DIGEST_BYTES
             || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp_mount_policy.tool_acl_digest must be 1..={MAX_MCP_ACL_DIGEST_BYTES} ASCII hex chars"
-        )));
+        ));
     }
     Ok(())
 }
@@ -549,9 +493,9 @@ pub fn validate_mcp_server_registrations(
     configured_excluded_root: Option<&Path>,
 ) -> Result<Vec<McpServerRegistration>, InvalidRunRequestError> {
     if servers.len() > MAX_MCP_SERVERS {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp_servers exceeds maximum count ({MAX_MCP_SERVERS})"
-        )));
+        ));
     }
     let mut seen_ids = HashSet::with_capacity(servers.len());
     let mut normalized = Vec::with_capacity(servers.len());
@@ -559,10 +503,7 @@ pub fn validate_mcp_server_registrations(
         validate_mcp_server_id(&entry.server_id)?;
         let lowered = entry.server_id.to_ascii_lowercase();
         if !seen_ids.insert(lowered) {
-            return Err(InvalidRunRequestError::new(format!(
-                "duplicate mcp server_id {:?}",
-                entry.server_id
-            )));
+            return reject(format!("duplicate mcp server_id {:?}", entry.server_id));
         }
         let transport = match &entry.transport {
             McpTransportConfig::Stdio { command, args, env } => {
@@ -595,20 +536,20 @@ pub fn validate_mcp_server_registrations(
         if !pinned_tools.is_empty()
             && matches!(&transport, McpTransportConfig::StreamableHttp { url } if is_https_url(url))
         {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "mcp server {:?}: Runner cannot enforce pinned tools over HTTPS MCP endpoints",
                 entry.server_id
-            )));
+            ));
         }
         if entry.access_class == McpAccessClass::ReadOnly
             && pinned_tools
                 .iter()
                 .any(|pin| pin.access == McpToolAccess::Write)
         {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "mcp server {:?}: read_only MCP servers cannot contain WRITE tool pins",
                 entry.server_id
-            )));
+            ));
         }
         normalized.push(McpServerRegistration {
             server_id: entry.server_id.clone(),
@@ -628,9 +569,9 @@ fn validate_pinned_mcp_tools(
     pins: &[PinnedMcpTool],
 ) -> Result<Vec<PinnedMcpTool>, InvalidRunRequestError> {
     if pins.len() > MAX_MCP_PINNED_TOOLS {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp server {server_id:?} pinned_tools exceeds bound ({MAX_MCP_PINNED_TOOLS})"
-        )));
+        ));
     }
     let mut seen_names = HashSet::with_capacity(pins.len());
     let mut normalized = Vec::with_capacity(pins.len());
@@ -640,25 +581,24 @@ fn validate_pinned_mcp_tools(
             || trimmed_name != pin.tool_name
             || pin.tool_name.len() > MAX_MCP_TOOL_NAME_BYTES
             || pin.tool_name.chars().any(char::is_control)
-            || pin.tool_name.as_bytes().contains(&0)
         {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "mcp server {server_id:?} pinned_tools entry has invalid tool_name"
-            )));
+            ));
         }
         if !seen_names.insert(pin.tool_name.clone()) {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "mcp server {server_id:?} duplicate pinned tool {:?}",
                 pin.tool_name
-            )));
+            ));
         }
         if pin.input_schema_hash.len() != 64
             || !pin.input_schema_hash.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "mcp server {server_id:?} pinned tool {:?} requires 64-char hex input_schema_hash",
                 pin.tool_name
-            )));
+            ));
         }
         normalized.push(PinnedMcpTool {
             tool_name: pin.tool_name.clone(),
@@ -677,17 +617,17 @@ fn validate_mcp_scope_workspaces(
     match scope {
         McpScope::Global => {
             if !workspace_ids.is_empty() {
-                return Err(InvalidRunRequestError::new(format!(
+                return reject(format!(
                     "mcp server {server_id:?}: global MCP server must not declare workspace_ids"
-                )));
+                ));
             }
             Ok(Vec::new())
         }
         McpScope::Workspace => {
             if workspace_ids.is_empty() || workspace_ids.len() > MAX_MCP_WORKSPACE_IDS {
-                return Err(InvalidRunRequestError::new(format!(
+                return reject(format!(
                     "mcp server {server_id:?} workspace scope requires 1..={MAX_MCP_WORKSPACE_IDS} workspace_ids"
-                )));
+                ));
             }
             let mut seen = HashSet::with_capacity(workspace_ids.len());
             let mut normalized = Vec::with_capacity(workspace_ids.len());
@@ -697,9 +637,9 @@ fn validate_mcp_scope_workspaces(
                     || trimmed.chars().count() > MAX_MCP_WORKSPACE_ID_CHARS
                     || trimmed.chars().any(char::is_control)
                 {
-                    return Err(InvalidRunRequestError::new(format!(
+                    return reject(format!(
                         "mcp server {server_id:?} contains an empty, oversized, or control-character workspace_id"
-                    )));
+                    ));
                 }
                 if seen.insert(trimmed.to_ascii_lowercase()) {
                     normalized.push(trimmed.to_owned());
@@ -712,15 +652,15 @@ fn validate_mcp_scope_workspaces(
 
 fn validate_mcp_stdio_args(server_id: &str, args: &[String]) -> Result<(), InvalidRunRequestError> {
     if args.len() > MAX_MCP_ARGS {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp server {server_id:?} args exceed bound ({MAX_MCP_ARGS})"
-        )));
+        ));
     }
     for arg in args {
         if arg.len() > MAX_MCP_ARG_BYTES || arg.as_bytes().contains(&0) {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "mcp server {server_id:?} contains an oversized or NUL argument"
-            )));
+            ));
         }
     }
     Ok(())
@@ -731,9 +671,9 @@ fn validate_mcp_stdio_env(
     env: &BTreeMap<String, String>,
 ) -> Result<(), InvalidRunRequestError> {
     if env.len() > MAX_MCP_ENV_ENTRIES {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp server {server_id:?} env exceeds bound ({MAX_MCP_ENV_ENTRIES})"
-        )));
+        ));
     }
     for (key, value) in env {
         let bytes = key.as_bytes();
@@ -744,19 +684,19 @@ fn validate_mcp_stdio_env(
                 .iter()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
         if !valid_key {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "mcp server {server_id:?} has invalid env key {key:?}"
-            )));
+            ));
         }
         if FORBIDDEN_MCP_ENV_KEYS.contains(&key.as_str()) {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "mcp server {server_id:?} cannot override protected env key {key:?}"
-            )));
+            ));
         }
         if value.len() > MAX_MCP_ENV_VALUE_BYTES || value.as_bytes().contains(&0) {
-            return Err(InvalidRunRequestError::new(format!(
+            return reject(format!(
                 "mcp server {server_id:?} env value for {key:?} is oversized or contains NUL"
-            )));
+            ));
         }
     }
     Ok(())
@@ -770,54 +710,52 @@ fn validate_mcp_http_url(server_id: &str, raw_url: &str) -> Result<String, Inval
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'"' | b'\''))
     {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp server {server_id:?} url is empty, oversized, or contains unsafe characters"
-        )));
+        ));
     }
     let (is_http, after_scheme) = if let Some(rest) = trimmed.strip_prefix("http://") {
         (true, rest)
     } else if let Some(rest) = trimmed.strip_prefix("https://") {
         (false, rest)
     } else {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp server {server_id:?} url must use http:// (loopback) or https://"
-        )));
+        ));
     };
     let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
     let Some((host, _port)) = crate::mcp_acl::parse_authority_host_port(authority) else {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp server {server_id:?} url must have a valid authority/port without embedded credentials"
-        )));
+        ));
     };
     if is_http && !crate::mcp_acl::is_canonical_loopback_host(host) {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp server {server_id:?} plaintext http:// url is restricted to loopback hosts"
-        )));
+        ));
     }
     if crate::mcp_acl::is_forbidden_gateway_admin_mcp_url(trimmed) {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "mcp server {server_id:?} url targets internal gateway control MCP and is forbidden"
-        )));
+        ));
     }
     Ok(trimmed.to_owned())
 }
 
 fn validate_prompt(prompt: &str) -> Result<(), InvalidRunRequestError> {
     if prompt.trim().is_empty() {
-        return Err(InvalidRunRequestError::new("prompt cannot be empty"));
+        return reject("prompt cannot be empty");
     }
     if prompt.len() > MAX_CLI_PROMPT_BYTES {
-        return Err(InvalidRunRequestError::new(format!(
+        return reject(format!(
             "prompt exceeds MAX_CLI_PROMPT_BYTES ({MAX_CLI_PROMPT_BYTES} bytes)"
-        )));
+        ));
     }
     if prompt.as_bytes().contains(&0) {
-        return Err(InvalidRunRequestError::new(
-            "prompt cannot contain NUL bytes",
-        ));
+        return reject("prompt cannot contain NUL bytes");
     }
     Ok(())
 }
@@ -838,16 +776,12 @@ fn validate_context_id(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
     {
-        return Err(InvalidRunRequestError::new(format!(
-            "env_context.{field} contains invalid characters"
-        )));
+        return reject(format!("env_context.{field} contains invalid characters"));
     }
     if let Ok(parsed) = Uuid::parse_str(trimmed)
         && parsed.is_nil()
     {
-        return Err(InvalidRunRequestError::new(format!(
-            "env_context.{field} cannot be nil UUID"
-        )));
+        return reject(format!("env_context.{field} cannot be nil UUID"));
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -859,9 +793,7 @@ fn validate_env_context(
     let dag_run_id = validate_context_id(context.dag_run_id.as_deref(), "dag_run_id")?;
     let dag_member_id = validate_context_id(context.dag_member_id.as_deref(), "dag_member_id")?;
     if dag_member_id.is_some() && dag_run_id.is_none() {
-        return Err(InvalidRunRequestError::new(
-            "env_context.dag_member_id requires env_context.dag_run_id",
-        ));
+        return reject("env_context.dag_member_id requires env_context.dag_run_id");
     }
     let orchestration_backend_addr = match context.orchestration_backend_addr.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
@@ -871,9 +803,9 @@ fn validate_env_context(
                 )
             })?;
             if !addr.ip().is_loopback() || addr.port() == 0 {
-                return Err(InvalidRunRequestError::new(
+                return reject(
                     "env_context.orchestration_backend_addr must be a non-zero loopback address",
-                ));
+                );
             }
             Some(addr)
         }
@@ -890,18 +822,17 @@ fn validate_env_context(
 /// Truncate a string to at most `max_chars` leading Unicode scalar values.
 #[must_use]
 pub fn truncate_prefix_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => text[..end].to_owned(),
+        None => text.to_owned(),
     }
-    text.chars().take(max_chars).collect()
 }
 
 /// Truncate a string to at most `max_chars` trailing Unicode scalar values.
 #[must_use]
 pub fn truncate_suffix_chars(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_owned();
+    match text.char_indices().nth_back(max_chars) {
+        Some((dropped, ch)) => text[dropped + ch.len_utf8()..].to_owned(),
+        None => text.to_owned(),
     }
-    text.chars().skip(count - max_chars).collect()
 }

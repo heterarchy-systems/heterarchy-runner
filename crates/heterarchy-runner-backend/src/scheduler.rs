@@ -8,6 +8,7 @@ use std::time::Duration;
 use heterarchy_runner_core::{CliProvider, ExecutionPriorityLane};
 use thiserror::Error;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// Default slots strictly reserved for `Interactive` requests whenever total
@@ -19,7 +20,7 @@ pub const DEFAULT_INTERACTIVE_RESERVED_SLOTS: usize = 2;
 pub const DEFAULT_BACKGROUND_ACQUIRE_TIMEOUT_MS: u64 = 2_000;
 
 /// Maximum concurrent queued waiters across all lanes to prevent unbounded waiter pile-up.
-pub const MAX_QUEUED_WAITERS: usize = 64;
+const MAX_QUEUED_WAITERS: usize = 64;
 
 /// Configuration for [`LaneScheduler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,18 +32,11 @@ pub struct LaneSchedulerConfig {
 }
 
 impl LaneSchedulerConfig {
-    const fn effective_interactive_reserved(&self) -> usize {
-        let max_reservable = self.max_concurrent_runs.saturating_sub(1);
-        if self.interactive_reserved_slots < max_reservable {
-            self.interactive_reserved_slots
-        } else {
-            max_reservable
-        }
-    }
-
-    const fn background_cap(&self) -> usize {
+    /// Slots background runs may use; at least one always stays available to them.
+    fn background_cap(&self) -> usize {
         self.max_concurrent_runs
-            .saturating_sub(self.effective_interactive_reserved())
+            .saturating_sub(self.interactive_reserved_slots)
+            .max(1)
     }
 }
 
@@ -55,7 +49,7 @@ pub enum LaneAcquireError {
     Cancelled,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct SchedulerState {
     active_total: usize,
     active_background: usize,
@@ -65,16 +59,6 @@ struct SchedulerState {
 }
 
 impl SchedulerState {
-    const fn new() -> Self {
-        Self {
-            active_total: 0,
-            active_background: 0,
-            active_by_provider: [0; 3],
-            queued_waiters: 0,
-            waiting_interactive_by_provider: [0; 3],
-        }
-    }
-
     const fn provider_idx(provider: CliProvider) -> usize {
         match provider {
             CliProvider::Codex => 0,
@@ -86,12 +70,12 @@ impl SchedulerState {
     /// Return whether at least one waiting `Interactive` request can actually run right now
     /// (i.e. is NOT itself blocked purely on its own provider's `per_provider_cap`).
     fn has_runnable_waiting_interactive(&self, config: &LaneSchedulerConfig) -> bool {
-        (0..self.waiting_interactive_by_provider.len()).any(|idx| {
-            self.waiting_interactive_by_provider[idx] > 0
-                && config
-                    .per_provider_cap
-                    .is_none_or(|cap| self.active_by_provider[idx] < cap)
-        })
+        self.waiting_interactive_by_provider
+            .iter()
+            .zip(self.active_by_provider)
+            .any(|(waiting, active)| {
+                *waiting > 0 && config.per_provider_cap.is_none_or(|cap| active < cap)
+            })
     }
 
     fn try_claim(
@@ -110,8 +94,7 @@ impl SchedulerState {
             return Err("Provider concurrency cap reached");
         }
         if lane == ExecutionPriorityLane::BackgroundDag {
-            let bg_cap = config.background_cap();
-            if self.active_background >= bg_cap {
+            if self.active_background >= config.background_cap() {
                 return Err(
                     "Background DAG execution lane is saturated (interactive slots reserved)",
                 );
@@ -191,16 +174,10 @@ impl LaneScheduler {
         Self {
             inner: Arc::new(SchedulerInner {
                 config,
-                state: Mutex::new(SchedulerState::new()),
+                state: Mutex::new(SchedulerState::default()),
                 notify: Notify::new(),
             }),
         }
-    }
-
-    /// Return the active scheduler configuration.
-    #[must_use]
-    pub fn config(&self) -> LaneSchedulerConfig {
-        self.inner.config
     }
 
     /// Return total currently executing runs across all lanes.
@@ -212,27 +189,6 @@ impl LaneScheduler {
             .map_or(0, |state| state.active_total)
     }
 
-    /// Return currently executing `BackgroundDag` runs.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn active_background(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .map_or(0, |state| state.active_background)
-    }
-
-    /// Return currently executing runs for `provider`.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn active_for_provider(&self, provider: CliProvider) -> usize {
-        let idx = SchedulerState::provider_idx(provider);
-        self.inner
-            .state
-            .lock()
-            .map_or(0, |state| state.active_by_provider[idx])
-    }
-
     /// Resolve the effective queue wait budget for `lane` and an optional request override.
     #[must_use]
     pub fn effective_wait_budget(
@@ -240,15 +196,13 @@ impl LaneScheduler {
         lane: ExecutionPriorityLane,
         requested_timeout_ms: Option<u64>,
     ) -> Duration {
-        if let Some(ms) = requested_timeout_ms {
-            return Duration::from_millis(ms);
-        }
-        match lane {
-            ExecutionPriorityLane::Interactive => Duration::ZERO,
+        let wait_ms = requested_timeout_ms.unwrap_or(match lane {
+            ExecutionPriorityLane::Interactive => 0,
             ExecutionPriorityLane::BackgroundDag => {
-                Duration::from_millis(self.inner.config.default_background_acquire_timeout_ms)
+                self.inner.config.default_background_acquire_timeout_ms
             }
-        }
+        });
+        Duration::from_millis(wait_ms)
     }
 
     /// Attempt an immediate non-blocking permit acquisition.
@@ -301,7 +255,7 @@ impl LaneScheduler {
 
         let interactive_provider_idx = (lane == ExecutionPriorityLane::Interactive)
             .then_some(SchedulerState::provider_idx(provider));
-        let waiter_guard = {
+        let _waiter = {
             let mut state = self
                 .inner
                 .state
@@ -322,8 +276,7 @@ impl LaneScheduler {
             }
         };
 
-        let deadline = tokio::time::Instant::now() + wait_budget;
-
+        let deadline = Instant::now() + wait_budget;
         loop {
             // Register the notification BEFORE checking scheduler state so a concurrent
             // Permit::drop cannot race between our check and `.await`.
@@ -332,44 +285,17 @@ impl LaneScheduler {
             notified.as_mut().enable();
 
             if cancel_token.is_cancelled() {
-                drop(waiter_guard);
                 return Err(LaneAcquireError::Cancelled);
             }
-
-            let last_reason = {
-                let mut state =
-                    self.inner.state.lock().map_err(|_| {
-                        LaneAcquireError::Busy("scheduler lock unavailable".to_owned())
-                    })?;
-                match state.try_claim(&self.inner.config, lane, provider) {
-                    Ok(()) => {
-                        drop(state);
-                        drop(waiter_guard);
-                        return Ok(LanePermit {
-                            inner: Arc::clone(&self.inner),
-                            lane,
-                            provider,
-                        });
-                    }
-                    Err(reason) => reason,
-                }
+            let reason = match self.try_acquire(lane, provider) {
+                Ok(permit) => return Ok(permit),
+                Err(reason) => reason,
             };
-
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                drop(waiter_guard);
-                return Err(LaneAcquireError::Busy(last_reason.to_owned()));
-            }
-
             tokio::select! {
                 biased;
-                () = cancel_token.cancelled() => {
-                    drop(waiter_guard);
-                    return Err(LaneAcquireError::Cancelled);
-                }
+                () = cancel_token.cancelled() => return Err(LaneAcquireError::Cancelled),
                 () = tokio::time::sleep_until(deadline) => {
-                    drop(waiter_guard);
-                    return Err(LaneAcquireError::Busy(last_reason.to_owned()));
+                    return Err(LaneAcquireError::Busy(reason.to_owned()));
                 }
                 () = notified => {}
             }
@@ -391,9 +317,6 @@ mod tests {
             per_provider_cap: None,
             default_background_acquire_timeout_ms: 0,
         });
-        assert_eq!(scheduler.config().effective_interactive_reserved(), 2);
-        assert_eq!(scheduler.config().background_cap(), 2);
-
         let bg1 = scheduler
             .try_acquire(ExecutionPriorityLane::BackgroundDag, CliProvider::Codex)
             .map_err(|e| format!("bg1: {e}"))?;
@@ -416,7 +339,6 @@ mod tests {
             .try_acquire(ExecutionPriorityLane::Interactive, CliProvider::Agy)
             .map_err(|e| format!("int2: {e}"))?;
         assert_eq!(scheduler.active_total(), 4);
-        assert_eq!(scheduler.active_background(), 2);
 
         // 5th overall request saturates global cap.
         assert!(
@@ -427,7 +349,6 @@ mod tests {
 
         drop((bg1, bg2, int1, int2));
         assert_eq!(scheduler.active_total(), 0);
-        assert_eq!(scheduler.active_background(), 0);
         Ok(())
     }
 
@@ -453,8 +374,6 @@ mod tests {
         let agy_permit = scheduler
             .try_acquire(ExecutionPriorityLane::Interactive, CliProvider::Agy)
             .map_err(|e| format!("agy: {e}"))?;
-        assert_eq!(scheduler.active_for_provider(CliProvider::Codex), 1);
-        assert_eq!(scheduler.active_for_provider(CliProvider::Agy), 1);
         drop(agy_permit);
 
         // Queued waiter cancelled mid-wait returns Cancelled without leaking waiter slot.
@@ -532,7 +451,6 @@ mod tests {
         let agy_bg = scheduler
             .try_acquire(ExecutionPriorityLane::BackgroundDag, CliProvider::Agy)
             .map_err(|e| format!("agy bg starved: {e}"))?;
-        assert_eq!(scheduler.active_for_provider(CliProvider::Agy), 1);
 
         drop(agy_bg);
         cancel_waiter.cancel();

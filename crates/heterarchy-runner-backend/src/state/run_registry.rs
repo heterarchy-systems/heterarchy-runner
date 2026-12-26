@@ -2,20 +2,21 @@
 
 mod lifecycle;
 
-#[cfg(test)]
-pub(super) use lifecycle::protected_process_identity_from_ownership;
-pub(super) use lifecycle::{recover_protected_receipts, run_boot_orphan_sweep};
+pub(super) use lifecycle::run_boot_orphan_sweep;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use heterarchy_runner_core::{
-    DriverEpoch, ProcessOwnershipIdentity, ProtectedProcessIdentity, ProtectedRunOutcome,
+    CliRunResponse, DriverEpoch, ProcessOwnershipIdentity, ProcessReclamationOutcome,
+    ProtectedProcessIdentity, ProtectedRunOutcome,
 };
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::persistence::{MAX_SPILLED_REAPED_RECEIPTS, SpillHandle};
+use crate::mcp_hub::DriverEpochRegistrationError;
+use crate::persistence::{MAX_RECEIPT_JOURNAL_RECORDS, SpillHandle};
+use crate::sync::lock_or_recover;
 
 pub(super) const MAX_PROTECTED_RUN_RECEIPTS: usize = 4_096;
 const MAX_SPILL_RETRY_ATTEMPTS: usize = 16;
@@ -32,6 +33,17 @@ pub enum ActiveRunRegistrationError {
     RegistryUnavailable,
     #[error("stale driver_epoch {requested} rejected (current {current})")]
     StaleDriverEpoch { requested: i64, current: i64 },
+}
+
+impl From<DriverEpochRegistrationError> for ActiveRunRegistrationError {
+    fn from(error: DriverEpochRegistrationError) -> Self {
+        match error {
+            DriverEpochRegistrationError::Stale { requested, current } => {
+                Self::StaleDriverEpoch { requested, current }
+            }
+            DriverEpochRegistrationError::LockPoisoned => Self::RegistryUnavailable,
+        }
+    }
 }
 
 /// Failure to register a protected run without weakening retained evidence.
@@ -51,18 +63,31 @@ pub enum ProtectedRunRegistrationError {
     StaleDriverEpoch { requested: i64, current: i64 },
 }
 
+impl From<DriverEpochRegistrationError> for ProtectedRunRegistrationError {
+    fn from(error: DriverEpochRegistrationError) -> Self {
+        match error {
+            DriverEpochRegistrationError::Stale { requested, current } => {
+                Self::StaleDriverEpoch { requested, current }
+            }
+            DriverEpochRegistrationError::LockPoisoned => Self::RegistryUnavailable,
+        }
+    }
+}
+
+/// Warm session process that outlives the turn it served.
+#[derive(Debug)]
+pub(super) struct RetainedWarmProcess {
+    pub(super) ledger_key: String,
+    pub(super) ownership: ProcessOwnershipIdentity,
+}
+
 #[derive(Debug)]
 pub(super) enum ProtectedRunEntry {
     NoDispatch,
-    PendingCold {
+    Pending {
         cancel_token: Option<CancellationToken>,
         process_identity: Option<ProtectedProcessIdentity>,
-    },
-    PendingWarmRetained {
-        cancel_token: Option<CancellationToken>,
-        process_identity: Option<ProtectedProcessIdentity>,
-        ledger_key: String,
-        ownership: ProcessOwnershipIdentity,
+        retained: Option<RetainedWarmProcess>,
     },
     Reaped {
         process_identity: Option<ProtectedProcessIdentity>,
@@ -71,23 +96,18 @@ pub(super) enum ProtectedRunEntry {
 }
 
 impl ProtectedRunEntry {
-    pub(super) const fn outcome(&self) -> ProtectedRunOutcome {
+    const fn outcome(&self) -> ProtectedRunOutcome {
         match self {
             Self::NoDispatch => ProtectedRunOutcome::NoDispatch,
-            Self::PendingCold { .. } | Self::PendingWarmRetained { .. } => {
-                ProtectedRunOutcome::Pending
-            }
+            Self::Pending { .. } => ProtectedRunOutcome::Pending,
             Self::Reaped { .. } => ProtectedRunOutcome::Reaped,
         }
     }
 
-    pub(super) fn process_identity(&self) -> Option<&ProtectedProcessIdentity> {
+    const fn process_identity(&self) -> Option<&ProtectedProcessIdentity> {
         match self {
             Self::NoDispatch => None,
-            Self::PendingCold {
-                process_identity, ..
-            }
-            | Self::PendingWarmRetained {
+            Self::Pending {
                 process_identity, ..
             }
             | Self::Reaped {
@@ -99,18 +119,35 @@ impl ProtectedRunEntry {
     pub(super) const fn is_spilling(&self) -> bool {
         matches!(self, Self::Reaped { spilling: true, .. })
     }
+
+    const fn is_warm_retained(&self) -> bool {
+        matches!(
+            self,
+            Self::Pending {
+                retained: Some(_),
+                ..
+            }
+        )
+    }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct DagEpochFence {
+#[derive(Debug)]
+struct DagEpochFence {
     dag_run_id: String,
     driver_epoch: DriverEpoch,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct ActiveRunEntry {
     cancel_token: CancellationToken,
     fencing: Option<DagEpochFence>,
+}
+
+/// `Reaped` receipt selected to move out of memory; its entry stays marked `spilling` until settled.
+#[derive(Debug)]
+pub(super) struct SpillCandidate {
+    pub(super) run_id: String,
+    pub(super) process_identity: Option<ProtectedProcessIdentity>,
 }
 
 #[derive(Debug, Default)]
@@ -126,43 +163,53 @@ pub(super) struct RunRegistry {
 }
 
 impl RunRegistry {
-    pub(super) fn with_recovery(
-        recovered_unknown: BTreeSet<String>,
-        receipt_recovery_blocked: bool,
-    ) -> Self {
+    pub(super) fn with_recovery(recovered: Option<BTreeSet<String>>) -> Self {
         Self {
-            recovered_unknown,
-            receipt_recovery_blocked,
+            receipt_recovery_blocked: recovered.is_none(),
+            recovered_unknown: recovered.unwrap_or_default(),
             ..Self::default()
         }
     }
 
-    fn collect_lower_epoch_cancellations(
-        &self,
-        new_run_id: &str,
+    /// Add an active run and return the tokens of older-epoch runs of the same DAG it supersedes.
+    fn insert_active(
+        &mut self,
+        run_id: &str,
+        cancel_token: CancellationToken,
         dag_run_id: Option<&str>,
         driver_epoch: Option<DriverEpoch>,
     ) -> Vec<CancellationToken> {
-        let (Some(dag_id), Some(new_epoch)) = (dag_run_id, driver_epoch) else {
-            return Vec::new();
-        };
-        self.active_runs
-            .iter()
-            .filter(|(id, entry)| {
-                id.as_str() != new_run_id
-                    && entry
-                        .fencing
-                        .as_ref()
-                        .is_some_and(|f| f.dag_run_id == dag_id && f.driver_epoch < new_epoch)
-            })
-            .map(|(_, entry)| entry.cancel_token.clone())
-            .collect()
+        let fencing = dag_run_id
+            .zip(driver_epoch)
+            .map(|(dag_run_id, driver_epoch)| DagEpochFence {
+                dag_run_id: dag_run_id.to_owned(),
+                driver_epoch,
+            });
+        let superseded = fencing.as_ref().map_or_else(Vec::new, |new| {
+            self.active_runs
+                .values()
+                .filter(|entry| {
+                    entry.fencing.as_ref().is_some_and(|old| {
+                        old.dag_run_id == new.dag_run_id && old.driver_epoch < new.driver_epoch
+                    })
+                })
+                .map(|entry| entry.cancel_token.clone())
+                .collect()
+        });
+        self.active_runs.insert(
+            run_id.to_owned(),
+            ActiveRunEntry {
+                cancel_token,
+                fencing,
+            },
+        );
+        superseded
     }
 
     pub(super) fn pending_warm_retained_receipts(&self) -> usize {
         self.protected_runs
             .values()
-            .filter(|entry| matches!(entry, ProtectedRunEntry::PendingWarmRetained { .. }))
+            .filter(|entry| entry.is_warm_retained())
             .count()
     }
 
@@ -190,20 +237,6 @@ impl RunRegistry {
         }
     }
 
-    fn remember_reaped_warm_process(&mut self, ledger_key: String) {
-        if self
-            .recent_warm_reaps
-            .iter()
-            .any(|recent| recent == &ledger_key)
-        {
-            return;
-        }
-        if self.recent_warm_reaps.len() >= MAX_RECENT_WARM_REAPS {
-            self.recent_warm_reaps.pop_front();
-        }
-        self.recent_warm_reaps.push_back(ledger_key);
-    }
-
     fn was_warm_process_reaped(&self, ledger_key: &str) -> bool {
         self.recent_warm_reaps
             .iter()
@@ -214,96 +247,191 @@ impl RunRegistry {
         &mut self,
         ledger_key: &str,
         ownership: &ProcessOwnershipIdentity,
-    ) -> usize {
-        let reaped_run_ids: Vec<String> = self
-            .protected_runs
-            .iter()
-            .filter(|(_, entry)| {
-                matches!(
-                    entry,
-                    ProtectedRunEntry::PendingWarmRetained {
-                        ledger_key: entry_key,
-                        ownership: entry_ownership,
-                        ..
-                    } if entry_key == ledger_key && entry_ownership == ownership
-                )
-            })
-            .map(|(run_id, _)| run_id.clone())
-            .collect();
-        for run_id in &reaped_run_ids {
-            if let Some(entry) = self.protected_runs.get_mut(run_id) {
-                let identity = entry.process_identity().cloned();
-                *entry = ProtectedRunEntry::Reaped {
-                    process_identity: identity,
-                    spilling: false,
-                };
-                self.reaped_fifo.push_back(run_id.clone());
+    ) {
+        let mut turn_in_flight = false;
+        for (run_id, entry) in &mut self.protected_runs {
+            let ProtectedRunEntry::Pending {
+                process_identity,
+                retained,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            match retained {
+                None => turn_in_flight = true,
+                Some(warm) if warm.ledger_key == ledger_key && warm.ownership == *ownership => {
+                    *entry = ProtectedRunEntry::Reaped {
+                        process_identity: process_identity.take(),
+                        spilling: false,
+                    };
+                    self.reaped_fifo.push_back(run_id.clone());
+                }
+                Some(_) => {}
             }
         }
-        if self
-            .protected_runs
-            .values()
-            .any(|entry| matches!(entry, ProtectedRunEntry::PendingCold { .. }))
-        {
-            self.remember_reaped_warm_process(ledger_key.to_owned());
+        // A turn still in flight may report this process as retained after the reap.
+        if turn_in_flight && !self.was_warm_process_reaped(ledger_key) {
+            if self.recent_warm_reaps.len() >= MAX_RECENT_WARM_REAPS {
+                self.recent_warm_reaps.pop_front();
+            }
+            self.recent_warm_reaps.push_back(ledger_key.to_owned());
         }
         self.note_warm_reap_progress();
-        reaped_run_ids.len()
     }
 
-    pub(super) fn select_reaped_spill_candidate(
+    pub(super) fn record_warm_turn_retained(
         &mut self,
-    ) -> Option<(String, Option<ProtectedProcessIdentity>)> {
+        run_id: &str,
+        ledger_key: String,
+        ownership: ProcessOwnershipIdentity,
+    ) {
+        let already_reaped = self.was_warm_process_reaped(&ledger_key);
+        let Some(entry) = self.protected_runs.get_mut(run_id) else {
+            return;
+        };
+        let ProtectedRunEntry::Pending {
+            process_identity,
+            retained,
+            ..
+        } = entry
+        else {
+            return;
+        };
+        if process_identity
+            .as_ref()
+            .is_some_and(|known| *known != protected_identity(&ownership))
+        {
+            return;
+        }
+        if already_reaped {
+            *entry = ProtectedRunEntry::Reaped {
+                process_identity: process_identity.take(),
+                spilling: false,
+            };
+            self.reaped_fifo.push_back(run_id.to_owned());
+        } else {
+            *retained = Some(RetainedWarmProcess {
+                ledger_key,
+                ownership,
+            });
+        }
+        self.note_warm_reap_progress();
+    }
+
+    fn complete_protected_run(&mut self, response: &CliRunResponse) {
+        let Some(entry) = self.protected_runs.get(&response.run_id) else {
+            return;
+        };
+        let was_reaped = matches!(entry, ProtectedRunEntry::Reaped { .. });
+        let reaped = match response.process_reclamation {
+            ProcessReclamationOutcome::NotStarted => {
+                self.protected_runs
+                    .insert(response.run_id.clone(), ProtectedRunEntry::NoDispatch);
+                self.note_warm_reap_progress();
+                return;
+            }
+            ProcessReclamationOutcome::Reaped => true,
+            ProcessReclamationOutcome::WarmRetained | ProcessReclamationOutcome::Unconfirmed => {
+                was_reaped
+                    || matches!(
+                        entry,
+                        ProtectedRunEntry::Pending { retained: Some(warm), .. }
+                            if self.was_warm_process_reaped(&warm.ledger_key)
+                    )
+            }
+        };
+        let identity = entry
+            .process_identity()
+            .cloned()
+            .or_else(|| response_identity(response));
+        let Some(entry) = self.protected_runs.get_mut(&response.run_id) else {
+            return;
+        };
+        if reaped {
+            *entry = ProtectedRunEntry::Reaped {
+                process_identity: identity,
+                spilling: entry.is_spilling(),
+            };
+            if !was_reaped {
+                self.reaped_fifo.push_back(response.run_id.clone());
+            }
+        } else if let ProtectedRunEntry::Pending {
+            cancel_token,
+            process_identity,
+            ..
+        } = entry
+        {
+            *cancel_token = None;
+            *process_identity = identity;
+        }
+        self.note_warm_reap_progress();
+    }
+
+    pub(super) fn select_reaped_spill_candidate(&mut self) -> Option<SpillCandidate> {
         let spilling_count = self
             .protected_runs
             .values()
             .filter(|entry| entry.is_spilling())
             .count();
-        let available_spill_slots =
-            MAX_SPILLED_REAPED_RECEIPTS.saturating_sub(self.recovered_unknown.len());
-        if self.spilled_reaped.len().saturating_add(spilling_count) >= available_spill_slots {
+        if self.recovered_unknown.len() + self.spilled_reaped.len() + spilling_count
+            >= MAX_RECEIPT_JOURNAL_RECORDS
+        {
             return None;
         }
-        while let Some(candidate_id) = self.reaped_fifo.pop_front() {
-            let Some(ProtectedRunEntry::Reaped {
+        while let Some(run_id) = self.reaped_fifo.pop_front() {
+            if let Some(ProtectedRunEntry::Reaped {
                 process_identity,
-                spilling,
-            }) = self.protected_runs.get_mut(&candidate_id)
-            else {
-                continue;
-            };
-            if *spilling {
-                continue;
+                spilling: spilling @ false,
+            }) = self.protected_runs.get_mut(&run_id)
+            {
+                *spilling = true;
+                return Some(SpillCandidate {
+                    process_identity: process_identity.clone(),
+                    run_id,
+                });
             }
-            *spilling = true;
-            return Some((candidate_id, process_identity.clone()));
         }
         None
     }
 
-    fn commit_spilled_reaped(&mut self, run_id: String, handle: SpillHandle) {
-        if matches!(
-            self.protected_runs.get(&run_id),
-            Some(ProtectedRunEntry::Reaped { .. })
-        ) {
+    /// Replace a spilled entry by its journal handle, or make it eligible again after a failure.
+    fn settle_spill(&mut self, run_id: String, handle: Option<SpillHandle>) {
+        let Some(ProtectedRunEntry::Reaped { spilling, .. }) = self.protected_runs.get_mut(&run_id)
+        else {
+            return;
+        };
+        if let Some(handle) = handle {
             self.protected_runs.remove(&run_id);
             self.spilled_reaped.insert(run_id, handle);
-        }
-    }
-
-    fn rollback_spilled_reaped(&mut self, run_id: String) {
-        if let Some(ProtectedRunEntry::Reaped { spilling, .. }) =
-            self.protected_runs.get_mut(&run_id)
-        {
+        } else {
             *spilling = false;
             self.reaped_fifo.push_front(run_id);
         }
     }
 }
 
+fn protected_identity(ownership: &ProcessOwnershipIdentity) -> ProtectedProcessIdentity {
+    ProtectedProcessIdentity {
+        pid: ownership.pid,
+        pgid: ownership.pgid,
+        boot_id: ownership.boot_id.clone(),
+        process_start_time: ownership.start_time.clone(),
+    }
+}
+
+fn response_identity(response: &CliRunResponse) -> Option<ProtectedProcessIdentity> {
+    Some(ProtectedProcessIdentity {
+        pid: response.pid?,
+        pgid: response.pgid?,
+        boot_id: response.boot_id.clone()?,
+        process_start_time: response.process_start_time.clone()?,
+    })
+}
+
 pub(super) enum RegisterAttempt {
-    Reserved((CancellationToken, ActiveRunGuard, Vec<CancellationToken>)),
-    NeedSpill(String, Option<ProtectedProcessIdentity>),
+    Reserved(CancellationToken, ActiveRunGuard),
+    NeedSpill(SpillCandidate),
 }
 
 /// RAII guard removing `run_id` from the active cancellation map when a run ends.
@@ -315,10 +443,8 @@ pub struct ActiveRunGuard {
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.active_runs.remove(&self.run_id);
+        lock_or_recover(&self.registry)
+            .active_runs
+            .remove(&self.run_id);
     }
 }

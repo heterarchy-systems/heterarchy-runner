@@ -7,7 +7,6 @@ pub use config_and_quotas::*;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroI64;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -139,12 +138,9 @@ impl DriverEpoch {
     /// Construct a [`DriverEpoch`] when `raw >= 1`.
     #[must_use]
     pub const fn new(raw: i64) -> Option<Self> {
-        if raw < 1 {
-            return None;
-        }
         match NonZeroI64::new(raw) {
-            Some(nz) => Some(Self(nz)),
-            None => None,
+            Some(epoch) if epoch.is_positive() => Some(Self(epoch)),
+            _ => None,
         }
     }
 
@@ -198,31 +194,6 @@ impl fmt::Debug for WriteIntentLedgerWire {
             .field("dag_run_id", &self.dag_run_id)
             .field("workspace_id", &self.workspace_id)
             .finish()
-    }
-}
-
-/// Explicit CLI execution deadline replacing `Option<u64>` sentinel interpretation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutionDeadline {
-    Bounded(Duration),
-    Unbounded,
-}
-
-impl ExecutionDeadline {
-    /// Return the bounded duration when finite.
-    #[must_use]
-    pub const fn duration(self) -> Option<Duration> {
-        match self {
-            Self::Bounded(dur) => Some(dur),
-            Self::Unbounded => None,
-        }
-    }
-
-    /// Return the bounded duration in milliseconds when finite.
-    #[must_use]
-    pub fn millis(self) -> Option<u64> {
-        self.duration()
-            .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
     }
 }
 
@@ -289,12 +260,6 @@ impl CapabilityScope {
             Self::Interactive { driver_epoch, .. } => *driver_epoch,
             Self::Dag { driver_epoch, .. } => Some(*driver_epoch),
         }
-    }
-
-    /// Return whether this capability belongs to a DAG execution.
-    #[must_use]
-    pub const fn is_dag(&self) -> bool {
-        matches!(self, Self::Dag { .. })
     }
 }
 
@@ -384,44 +349,27 @@ impl CliRunRequest {
         }
     }
 
-    /// Resolve the typed execution deadline for this request.
-    #[must_use]
-    pub const fn execution_deadline(&self) -> ExecutionDeadline {
-        match self.effective_timeout_ms() {
-            Some(ms) => ExecutionDeadline::Bounded(Duration::from_millis(ms)),
-            None => ExecutionDeadline::Unbounded,
-        }
-    }
-
     /// Resolve whether disconnecting the initial SSE stream should cancel the run.
     #[must_use]
     pub fn effective_cancel_on_disconnect(&self) -> bool {
-        if let Some(explicit) = self.cancel_on_disconnect {
-            return explicit;
-        }
-        let is_protected = self.target_runner_instance_id.is_some();
-        let is_dag = self
-            .env_context
+        self.cancel_on_disconnect
+            .unwrap_or_else(|| self.target_runner_instance_id.is_none() && !self.is_dag_run())
+    }
+
+    fn is_dag_run(&self) -> bool {
+        self.env_context
             .as_ref()
-            .is_some_and(|ctx| ctx.dag_run_id.is_some());
-        !(is_protected || is_dag)
+            .is_some_and(|ctx| ctx.dag_run_id.is_some())
     }
 
     /// Resolve the effective scheduling priority lane for this request.
     #[must_use]
     pub fn effective_priority_lane(&self) -> ExecutionPriorityLane {
-        if let Some(explicit) = self.priority_lane {
-            return explicit;
-        }
-        let is_dag = self
-            .env_context
-            .as_ref()
-            .is_some_and(|ctx| ctx.dag_run_id.is_some());
-        if is_dag {
+        self.priority_lane.unwrap_or(if self.is_dag_run() {
             ExecutionPriorityLane::BackgroundDag
         } else {
             ExecutionPriorityLane::Interactive
-        }
+        })
     }
 
     /// Resolve whether mounted MCP servers must satisfy read-only confinement.

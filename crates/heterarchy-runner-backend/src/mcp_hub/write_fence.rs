@@ -1,30 +1,28 @@
 //! DAG driver-epoch fencing, local write-intent ledger, and orchestration-synchronized write execution.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::MutexGuard as StdMutexGuard;
 use std::time::Duration;
 
-use heterarchy_runner_core::{
-    CapabilityScope, DriverEpoch, McpServerRegistration, McpTransportConfig,
-    McpTurnActivationState, ProcessLedgerSink,
-};
+use heterarchy_runner_core::{CapabilityScope, DriverEpoch};
+use hyper::StatusCode;
 use serde_json::{Map, Value};
 use tokio::sync::MutexGuard;
 use uuid::Uuid;
 
-use super::stdio_slot::{PrewarmedStdioSlot, StdioSlotState};
-use super::{McpBridgeReply, McpHubError, McpHubRuntimeContext, RunnerMcpHub};
+use super::stdio_slot::{SlotCall, StdioSlotState};
+use super::{McpBridgeReply, McpHubError, RunnerMcpHub};
 use crate::mcp_security::{
     DagWriteIntentContext, HubWriteIntent, HubWriteIntentStatus, McpCapabilityClaims,
-    OrchestrationBeginOutcome, RunWriteFenceSummary, begin_orchestration_write_intent,
-    current_epoch_ms, transition_orchestration_write_intent,
+    OrchestrationBeginOutcome, RunWriteFenceSummary, TransitionError,
+    begin_orchestration_write_intent, current_epoch_ms, transition_orchestration_write_intent,
 };
+use crate::sync::lock_or_recover;
 
 /// Failure returned when validating or advancing the driver epoch watermark during run registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverEpochRegistrationError {
-    Stale { current: i64 },
+    Stale { requested: i64, current: i64 },
     LockPoisoned,
 }
 
@@ -52,19 +50,45 @@ struct RunFenceRecord {
 }
 
 impl RunFenceRecord {
-    fn summary(&self, run_id: &str) -> RunWriteFenceSummary {
-        let unresolved_intents = self
-            .intents
+    fn unresolved_intents(&self) -> usize {
+        self.intents
             .iter()
             .filter(|intent| intent.status.is_unresolved())
-            .count();
+            .count()
+    }
+
+    fn summary(&self, run_id: &str) -> RunWriteFenceSummary {
         RunWriteFenceSummary {
             run_id: run_id.to_owned(),
             frozen: self.frozen,
             indeterminate: self.indeterminate,
             highest_epoch: self.highest_epoch,
-            unresolved_intents,
+            unresolved_intents: self.unresolved_intents(),
         }
+    }
+
+    const fn ensure_current_epoch(&self, requested: i64) -> Result<(), McpHubError> {
+        if requested < self.highest_epoch {
+            return Err(McpHubError::StaleDriverEpoch {
+                requested,
+                current: Some(self.highest_epoch),
+            });
+        }
+        Ok(())
+    }
+
+    fn ensure_writable(&self, run_key: &str, driver_epoch: i64) -> Result<(), McpHubError> {
+        if self.indeterminate {
+            return Err(McpHubError::RunIndeterminate {
+                run_id: run_key.to_owned(),
+            });
+        }
+        if self.frozen {
+            return Err(McpHubError::WriteFrozen {
+                run_id: run_key.to_owned(),
+            });
+        }
+        self.ensure_current_epoch(driver_epoch)
     }
 }
 
@@ -147,14 +171,10 @@ impl RunContextStore {
     }
 }
 
-struct WriteIntentParams<'a> {
-    run_key: &'a str,
-    intent_id: &'a str,
-    driver_epoch: DriverEpoch,
-    idempotency_key: &'a str,
-    server_id: &'a str,
-    tool_name: &'a str,
-    now_ms: i64,
+/// An admitted local intent and, for DAG runs, the durable ledger that must agree with it.
+pub(super) struct FencedWrite {
+    ledger: Option<DagWriteIntentContext>,
+    intent: HubWriteIntent,
 }
 
 impl RunnerMcpHub {
@@ -169,23 +189,21 @@ impl RunnerMcpHub {
         driver_epoch: DriverEpoch,
         ctx: DagWriteIntentContext,
     ) -> Result<(), McpHubError> {
-        let mut store = self.run_contexts.lock().map_err(|_| {
-            McpHubError::WriteLedgerUnavailable("run context store mutex poisoned".to_owned())
-        })?;
-        store.insert(run_id, driver_epoch, ctx);
+        self.lock_contexts()?.insert(run_id, driver_epoch, ctx);
         Ok(())
     }
 
-    fn get_run_context(
-        &self,
-        run_id: &str,
-        dag_run_id: &str,
-        driver_epoch: DriverEpoch,
-    ) -> Result<Option<DagWriteIntentContext>, McpHubError> {
-        let store = self.run_contexts.lock().map_err(|_| {
+    /// Fences fail closed: a poisoned store must never look like an open one.
+    fn lock_fences(&self) -> Result<StdMutexGuard<'_, RunFenceStore>, McpHubError> {
+        self.run_fences.lock().map_err(|_| {
+            McpHubError::WriteLedgerUnavailable("run fence store mutex poisoned".to_owned())
+        })
+    }
+
+    fn lock_contexts(&self) -> Result<StdMutexGuard<'_, RunContextStore>, McpHubError> {
+        self.run_contexts.lock().map_err(|_| {
             McpHubError::WriteLedgerUnavailable("run context store mutex poisoned".to_owned())
-        })?;
-        Ok(store.get(run_id, dag_run_id, driver_epoch))
+        })
     }
 
     pub(super) fn check_driver_epoch(
@@ -193,19 +211,12 @@ impl RunnerMcpHub {
         run_key: &str,
         epoch: Option<DriverEpoch>,
     ) -> Result<(), McpHubError> {
-        let store = self.run_fences.lock().map_err(|_| {
-            McpHubError::WriteLedgerUnavailable("run fence store mutex poisoned".to_owned())
-        })?;
-        if let Some(rec) = store.entries.get(run_key) {
-            let requested = epoch.map_or(0, DriverEpoch::get);
-            if requested < rec.highest_epoch {
-                return Err(McpHubError::StaleDriverEpoch {
-                    requested,
-                    current: Some(rec.highest_epoch),
-                });
-            }
-        }
-        Ok(())
+        self.lock_fences()?
+            .entries
+            .get(run_key)
+            .map_or(Ok(()), |record| {
+                record.ensure_current_epoch(epoch.map_or(0, DriverEpoch::get))
+            })
     }
 
     /// Reject lower `driver_epoch` values for an active run family or advance its epoch watermark.
@@ -217,39 +228,38 @@ impl RunnerMcpHub {
         run_key: &str,
         epoch: DriverEpoch,
     ) -> Result<(), DriverEpochRegistrationError> {
-        self.with_driver_epoch_registration(run_key, Some(epoch), || ())
+        self.with_driver_epoch_registration(run_key, Some(epoch), || Ok(()))
     }
 
     /// Hold the epoch watermark stable while a synchronous run registration is committed.
     ///
     /// # Errors
     /// Returns [`DriverEpochRegistrationError`] if `epoch` is stale or the watermark lock is poisoned.
-    pub(crate) fn with_driver_epoch_registration<T>(
+    pub(crate) fn with_driver_epoch_registration<T, E: From<DriverEpochRegistrationError>>(
         &self,
         run_key: &str,
         epoch: Option<DriverEpoch>,
-        register: impl FnOnce() -> T,
-    ) -> Result<T, DriverEpochRegistrationError> {
+        register: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let Some(epoch) = epoch else {
-            return Ok(register());
+            return register();
         };
-        let Ok(mut store) = self.run_fences.lock() else {
-            return Err(DriverEpochRegistrationError::LockPoisoned);
-        };
+        let mut store = self
+            .run_fences
+            .lock()
+            .map_err(|_| DriverEpochRegistrationError::LockPoisoned)?;
         let rec = store.get_or_create_mut(run_key);
         let raw_epoch = epoch.get();
         if raw_epoch < rec.highest_epoch {
             return Err(DriverEpochRegistrationError::Stale {
+                requested: raw_epoch,
                 current: rec.highest_epoch,
-            });
+            }
+            .into());
         }
-        if raw_epoch > rec.highest_epoch {
-            rec.highest_epoch = raw_epoch;
-        }
+        rec.highest_epoch = raw_epoch;
         // Registration only reserves state here. Callers cancel collected runs after this lock drops.
-        let result = register();
-        drop(store);
-        Ok(result)
+        register()
     }
 
     /// Apply an explicit [`FreezeWritesCommand`] to `run_key`, failing closed if the fence lock is poisoned.
@@ -262,39 +272,24 @@ impl RunnerMcpHub {
         run_key: &str,
         command: FreezeWritesCommand,
     ) -> Result<RunWriteFenceSummary, McpHubError> {
-        let mut store = self.run_fences.lock().map_err(|_| {
-            McpHubError::WriteLedgerUnavailable("run fence store mutex poisoned".to_owned())
-        })?;
+        let mut store = self.lock_fences()?;
         let rec = store.get_or_create_mut(run_key);
         match command {
             FreezeWritesCommand::OperatorFreeze { min_driver_epoch } => {
                 rec.frozen = true;
-                if let Some(epoch) = min_driver_epoch
-                    && epoch.get() > rec.highest_epoch
-                {
-                    rec.highest_epoch = epoch.get();
-                }
+                rec.highest_epoch = rec
+                    .highest_epoch
+                    .max(min_driver_epoch.map_or(0, DriverEpoch::get));
             }
             FreezeWritesCommand::AdvanceEpochFence {
                 expected_driver_epoch,
             } => {
-                let raw = expected_driver_epoch.get();
-                if raw < rec.highest_epoch {
-                    return Err(McpHubError::StaleDriverEpoch {
-                        requested: raw,
-                        current: Some(rec.highest_epoch),
-                    });
-                }
-                rec.highest_epoch = raw;
+                let epoch = expected_driver_epoch.get();
+                rec.ensure_current_epoch(epoch)?;
+                rec.highest_epoch = epoch;
             }
         }
-        if rec
-            .intents
-            .iter()
-            .any(|intent| intent.status.is_unresolved())
-        {
-            rec.indeterminate = true;
-        }
+        rec.indeterminate |= rec.unresolved_intents() > 0;
         Ok(rec.summary(run_key))
     }
 
@@ -306,247 +301,143 @@ impl RunnerMcpHub {
         &self,
         run_key: &str,
     ) -> Result<(RunWriteFenceSummary, Vec<HubWriteIntent>), McpHubError> {
-        let store = self.run_fences.lock().map_err(|_| {
-            McpHubError::WriteLedgerUnavailable("run fence store mutex poisoned".to_owned())
-        })?;
+        let store = self.lock_fences()?;
         Ok(match store.entries.get(run_key) {
             Some(rec) => (rec.summary(run_key), rec.intents.clone()),
-            None => (
-                RunWriteFenceSummary {
-                    run_id: run_key.to_owned(),
-                    frozen: false,
-                    indeterminate: false,
-                    highest_epoch: 0,
-                    unresolved_intents: 0,
-                },
-                Vec::new(),
-            ),
+            None => (RunFenceRecord::default().summary(run_key), Vec::new()),
         })
     }
 
-    fn resolve_write_scope(
+    /// Admit one external write locally, resolving the durable ledger a DAG run must also use.
+    pub(super) fn begin_fenced_write(
         &self,
         claims: &McpCapabilityClaims,
-    ) -> Result<(Option<DagWriteIntentContext>, i64, Option<DriverEpoch>), McpHubError> {
-        match &claims.scope {
+        server_id: &str,
+        tool_name: &str,
+        idempotency_key: &str,
+    ) -> Result<FencedWrite, McpHubError> {
+        let ledger = match &claims.scope {
             CapabilityScope::Dag {
                 dag_run_id,
                 driver_epoch,
                 ..
             } => {
-                let ctx = self
-                    .get_run_context(&claims.run_id, dag_run_id, *driver_epoch)?
-                    .ok_or_else(|| {
-                        McpHubError::WriteLedgerUnavailable(
-                            "missing orchestration write-intent context for DAG run".to_owned(),
-                        )
-                    })?;
-                Ok((Some(ctx), driver_epoch.get(), Some(*driver_epoch)))
+                let ledger = self
+                    .lock_contexts()?
+                    .get(&claims.run_id, dag_run_id, *driver_epoch);
+                Some(ledger.ok_or_else(|| {
+                    McpHubError::WriteLedgerUnavailable(
+                        "missing orchestration write-intent context for DAG run".to_owned(),
+                    )
+                })?)
             }
-            CapabilityScope::Interactive { driver_epoch, .. } => {
-                Ok((None, driver_epoch.map_or(0, DriverEpoch::get), None))
-            }
-        }
+            CapabilityScope::Interactive { .. } => None,
+        };
+        let intent = self.begin_local_write_intent(
+            claims.run_key(),
+            claims.driver_epoch().map_or(0, DriverEpoch::get),
+            idempotency_key,
+            server_id,
+            tool_name,
+        )?;
+        Ok(FencedWrite { ledger, intent })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn execute_fenced_write_tool_call(
+    /// Send an admitted write exactly once, recording `Sent` before it can reach the server.
+    pub(super) async fn execute_fenced_write<'a>(
         &self,
-        mut guard: MutexGuard<'_, StdioSlotState>,
-        slot: &Arc<PrewarmedStdioSlot>,
-        claims: &McpCapabilityClaims,
-        registration: &McpServerRegistration,
-        caller_obj: &Map<String, Value>,
-        caller_id: Value,
-        tool_name: &str,
-        idempotency_key: &str,
-        runtime: &McpHubRuntimeContext,
-        ledger_sink: &ProcessLedgerSink,
-        active_turn: &McpTurnActivationState,
+        call: SlotCall<'a>,
+        mut state: MutexGuard<'a, StdioSlotState>,
+        write: FencedWrite,
+        request: &Map<String, Value>,
+        caller_id: &Value,
     ) -> Result<McpBridgeReply, McpHubError> {
-        if !active_turn.is_active() {
-            return Err(McpHubError::InactiveTurn);
+        let FencedWrite { ledger, intent } = write;
+        if let Err(err) = call.turn.ensure_active() {
+            self.remove_local_intended_write(&intent);
+            return Err(err);
         }
-        let run_key = claims.run_key();
-        let (orch_ctx, local_epoch_raw, dag_epoch) = self.resolve_write_scope(claims)?;
-
-        let now_ms = current_epoch_ms();
-        let intent_id = self.begin_local_write_intent(
-            run_key,
-            local_epoch_raw,
-            idempotency_key,
-            &registration.server_id,
-            tool_name,
-            now_ms,
-        )?;
-
         let mut sent_ms = current_epoch_ms();
-        if let (Some(ctx), Some(driver_epoch)) = (orch_ctx.as_ref(), dag_epoch) {
-            let intent = WriteIntentParams {
-                run_key,
-                intent_id: &intent_id,
-                driver_epoch,
-                idempotency_key,
-                server_id: &registration.server_id,
-                tool_name,
-                now_ms,
-            };
-            if !active_turn.is_active() {
-                self.remove_local_intended_write(run_key, &intent_id);
-                return Err(McpHubError::InactiveTurn);
-            }
-            drop(guard);
-            self.begin_orchestration_write_phase(ctx, &intent).await?;
-            guard = slot.gate.lock().await;
+        if let Some(ledger) = &ledger {
+            // The ledger round trip must not hold up other callers of this server.
+            drop(state);
+            self.begin_ledger_intent(ledger, &intent).await?;
+            state = call.slot.gate.lock().await;
             sent_ms = self
-                .commit_orchestration_sent_phase(
-                    &mut guard,
-                    slot,
-                    ctx,
-                    &intent,
-                    registration,
-                    runtime,
-                    ledger_sink,
-                    active_turn,
-                )
+                .commit_ledger_sent(call, &mut state, ledger, &intent)
                 .await?;
         }
-
-        if !active_turn.is_active() {
-            if let Some(ctx) = orch_ctx.as_ref() {
-                self.abort_intent_unknown(
-                    ctx,
-                    run_key,
-                    &intent_id,
-                    HubWriteIntentStatus::Sent,
-                    "CLI turn ended before upstream send",
-                )
-                .await;
-            } else {
-                self.remove_local_intended_write(run_key, &intent_id);
-            }
-            return Err(McpHubError::InactiveTurn);
-        }
-
-        self.transition_local_write_intent(
-            run_key,
-            &intent_id,
-            HubWriteIntentStatus::Sent,
-            None,
-            sent_ms,
-        );
-
-        let rpc_result = self
-            .dispatch_authorized_request(
-                &mut guard,
-                slot,
-                registration,
-                caller_obj,
-                caller_id,
-                runtime,
-                ledger_sink,
-                false,
-                active_turn,
-            )
+        self.transition_local_write_intent(&intent, HubWriteIntentStatus::Sent, None, sent_ms);
+        let reply = call
+            .send_request(&mut state, request, caller_id, false)
             .await;
-        drop(guard);
+        drop(state);
 
-        self.settle_write_intent_outcome(run_key, &intent_id, orch_ctx.as_ref(), rpc_result)
-            .await
-    }
-
-    async fn begin_orchestration_write_phase(
-        &self,
-        ctx: &DagWriteIntentContext,
-        intent: &WriteIntentParams<'_>,
-    ) -> Result<(), McpHubError> {
-        let outcome = begin_orchestration_write_intent(
-            ctx,
-            intent.intent_id,
-            intent.driver_epoch,
-            intent.idempotency_key,
-            intent.server_id,
-            intent.tool_name,
-            intent.now_ms,
+        let (outcome, detail) = match &reply {
+            Ok(_) => (HubWriteIntentStatus::Confirmed, None),
+            Err(err) => (HubWriteIntentStatus::Unknown, Some(err.to_string())),
+        };
+        self.settle_intent(
+            ledger.as_ref(),
+            &intent,
+            HubWriteIntentStatus::Sent,
+            outcome,
+            detail,
         )
         .await;
-        match outcome {
-            OrchestrationBeginOutcome::Accepted { .. } => Ok(()),
-            OrchestrationBeginOutcome::Duplicate => {
-                self.remove_local_intended_write(intent.run_key, intent.intent_id);
-                Err(McpHubError::DuplicateWriteIntent {
-                    idempotency_key: intent.idempotency_key.to_owned(),
-                })
-            }
-            OrchestrationBeginOutcome::StaleEpoch { current_epoch } => {
-                self.remove_local_intended_write(intent.run_key, intent.intent_id);
-                Err(McpHubError::StaleDriverEpoch {
-                    requested: intent.driver_epoch.get(),
-                    current: current_epoch,
-                })
-            }
-            OrchestrationBeginOutcome::WriteFrozen => {
-                self.remove_local_intended_write(intent.run_key, intent.intent_id);
-                let _ = self.apply_freeze_command(
-                    intent.run_key,
-                    FreezeWritesCommand::AdvanceEpochFence {
-                        expected_driver_epoch: intent.driver_epoch,
-                    },
-                );
-                Err(McpHubError::WriteFrozen {
-                    run_id: intent.run_key.to_owned(),
-                })
-            }
-            OrchestrationBeginOutcome::RunIndeterminate => {
-                self.remove_local_intended_write(intent.run_key, intent.intent_id);
-                Err(McpHubError::RunIndeterminate {
-                    run_id: intent.run_key.to_owned(),
-                })
-            }
-            OrchestrationBeginOutcome::TransportError(msg) => {
-                self.remove_local_intended_write(intent.run_key, intent.intent_id);
-                Err(McpHubError::WriteLedgerUnavailable(msg))
-            }
-        }
+        reply
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn commit_orchestration_sent_phase(
+    async fn begin_ledger_intent(
         &self,
-        guard: &mut StdioSlotState,
-        slot: &PrewarmedStdioSlot,
-        ctx: &DagWriteIntentContext,
-        intent: &WriteIntentParams<'_>,
-        registration: &McpServerRegistration,
-        runtime: &McpHubRuntimeContext,
-        ledger_sink: &ProcessLedgerSink,
-        active_turn: &McpTurnActivationState,
-    ) -> Result<i64, McpHubError> {
-        let pre_send_err = if self.shutting_down.load(Ordering::Acquire) {
-            Some(McpHubError::ShuttingDown)
-        } else if guard.removed {
-            Some(McpHubError::ServerDisabled {
-                server_id: registration.server_id.clone(),
-            })
-        } else if !active_turn.is_active() {
-            Some(McpHubError::InactiveTurn)
-        } else if let Err(err) = self.recheck_local_fence(intent.run_key, intent.driver_epoch.get())
-        {
-            Some(err)
-        } else if matches!(registration.transport, McpTransportConfig::Stdio { .. }) {
-            self.ensure_live_child(guard, slot, registration, runtime, ledger_sink)
-                .await
-                .err()
-        } else {
-            None
+        ledger: &DagWriteIntentContext,
+        intent: &HubWriteIntent,
+    ) -> Result<(), McpHubError> {
+        let run_id = intent.run_id.clone();
+        let refusal = match begin_orchestration_write_intent(ledger, intent).await {
+            OrchestrationBeginOutcome::Accepted => return Ok(()),
+            OrchestrationBeginOutcome::Duplicate => McpHubError::DuplicateWriteIntent {
+                idempotency_key: intent.idempotency_key.clone(),
+            },
+            OrchestrationBeginOutcome::StaleEpoch { current_epoch } => {
+                McpHubError::StaleDriverEpoch {
+                    requested: intent.driver_epoch,
+                    current: current_epoch,
+                }
+            }
+            OrchestrationBeginOutcome::WriteFrozen => McpHubError::WriteFrozen { run_id },
+            OrchestrationBeginOutcome::RunIndeterminate => McpHubError::RunIndeterminate { run_id },
+            OrchestrationBeginOutcome::TransportError(message) => {
+                McpHubError::WriteLedgerUnavailable(message)
+            }
         };
-        if let Some(err) = pre_send_err {
-            self.abort_intent_unknown(
-                ctx,
-                intent.run_key,
-                intent.intent_id,
+        self.remove_local_intended_write(intent);
+        if matches!(refusal, McpHubError::WriteFrozen { .. }) {
+            self.advance_epoch_fence(intent);
+        }
+        Err(refusal)
+    }
+
+    /// Recheck every admission condition, then persist `Sent` in the durable ledger.
+    async fn commit_ledger_sent(
+        &self,
+        call: SlotCall<'_>,
+        state: &mut StdioSlotState,
+        ledger: &DagWriteIntentContext,
+        intent: &HubWriteIntent,
+    ) -> Result<i64, McpHubError> {
+        let ready = async {
+            self.ensure_slot_open(state, call.registration)?;
+            call.turn.ensure_active()?;
+            self.recheck_local_fence(intent)?;
+            call.ensure_live_child(state).await
+        };
+        if let Err(err) = ready.await {
+            self.abort_ledger_intent(
+                ledger,
+                intent,
                 HubWriteIntentStatus::Intended,
-                &err.to_string(),
+                err.to_string(),
             )
             .await;
             return Err(err);
@@ -554,8 +445,8 @@ impl RunnerMcpHub {
 
         let sent_ms = current_epoch_ms();
         if let Err(err) = transition_orchestration_write_intent(
-            ctx,
-            intent.intent_id,
+            ledger,
+            &intent.intent_id,
             HubWriteIntentStatus::Intended,
             HubWriteIntentStatus::Sent,
             None,
@@ -563,125 +454,85 @@ impl RunnerMcpHub {
         )
         .await
         {
-            self.remove_local_intended_write(intent.run_key, intent.intent_id);
-            let lower = err.to_ascii_lowercase();
-            if err.contains("409") || lower.contains("frozen") || lower.contains("indeterminate") {
-                let _ = self.apply_freeze_command(
-                    intent.run_key,
-                    FreezeWritesCommand::AdvanceEpochFence {
-                        expected_driver_epoch: intent.driver_epoch,
-                    },
-                );
+            self.remove_local_intended_write(intent);
+            if matches!(err, TransitionError::Rejected(StatusCode::CONFLICT)) {
+                self.advance_epoch_fence(intent);
                 return Err(McpHubError::WriteFrozen {
-                    run_id: intent.run_key.to_owned(),
+                    run_id: intent.run_id.clone(),
                 });
             }
-            return Err(McpHubError::WriteLedgerUnavailable(err));
+            return Err(McpHubError::WriteLedgerUnavailable(err.to_string()));
         }
-        if let Err(err) = self.recheck_local_fence(intent.run_key, intent.driver_epoch.get()) {
-            self.abort_intent_unknown(
-                ctx,
-                intent.run_key,
-                intent.intent_id,
+        let still_valid = self
+            .recheck_local_fence(intent)
+            .map_err(|err| (err, "aborted locally before upstream send"))
+            .and_then(|()| {
+                call.turn
+                    .ensure_active()
+                    .map_err(|err| (err, "CLI turn ended before upstream send"))
+            });
+        if let Err((err, detail)) = still_valid {
+            self.abort_ledger_intent(
+                ledger,
+                intent,
                 HubWriteIntentStatus::Sent,
-                "aborted locally before upstream send",
+                detail.to_owned(),
             )
             .await;
             return Err(err);
         }
-        if !active_turn.is_active() {
-            self.abort_intent_unknown(
-                ctx,
-                intent.run_key,
-                intent.intent_id,
-                HubWriteIntentStatus::Sent,
-                "CLI turn ended before upstream send",
-            )
-            .await;
-            return Err(McpHubError::InactiveTurn);
-        }
         Ok(sent_ms)
     }
 
-    async fn abort_intent_unknown(
+    async fn abort_ledger_intent(
         &self,
-        ctx: &DagWriteIntentContext,
-        run_key: &str,
-        intent_id: &str,
-        expected_from: HubWriteIntentStatus,
-        detail: &str,
+        ledger: &DagWriteIntentContext,
+        intent: &HubWriteIntent,
+        ledger_status: HubWriteIntentStatus,
+        detail: String,
     ) {
-        let fail_ms = current_epoch_ms();
-        self.transition_local_write_intent(
-            run_key,
-            intent_id,
-            HubWriteIntentStatus::Unknown,
-            Some(detail.to_owned()),
-            fail_ms,
-        );
-        transition_orchestration_with_retry(
-            ctx,
-            intent_id,
-            expected_from,
+        self.settle_intent(
+            Some(ledger),
+            intent,
+            ledger_status,
             HubWriteIntentStatus::Unknown,
             Some(detail),
-            fail_ms,
         )
         .await;
     }
 
-    async fn settle_write_intent_outcome(
+    async fn settle_intent(
         &self,
-        run_key: &str,
-        intent_id: &str,
-        orch_ctx: Option<&DagWriteIntentContext>,
-        rpc_result: Result<McpBridgeReply, McpHubError>,
-    ) -> Result<McpBridgeReply, McpHubError> {
-        let done_ms = current_epoch_ms();
-        match rpc_result {
-            Ok(reply) => {
-                self.transition_local_write_intent(
-                    run_key,
-                    intent_id,
-                    HubWriteIntentStatus::Confirmed,
-                    None,
-                    done_ms,
-                );
-                if let Some(ctx) = orch_ctx {
-                    transition_orchestration_with_retry(
-                        ctx,
-                        intent_id,
-                        HubWriteIntentStatus::Sent,
-                        HubWriteIntentStatus::Confirmed,
-                        None,
-                        done_ms,
-                    )
-                    .await;
-                }
-                Ok(reply)
-            }
-            Err(err) => {
-                let diag = err.to_string();
-                self.transition_local_write_intent(
-                    run_key,
-                    intent_id,
-                    HubWriteIntentStatus::Unknown,
-                    Some(diag.clone()),
-                    done_ms,
-                );
-                if let Some(ctx) = orch_ctx {
-                    transition_orchestration_with_retry(
-                        ctx,
-                        intent_id,
-                        HubWriteIntentStatus::Sent,
-                        HubWriteIntentStatus::Unknown,
-                        Some(&diag),
-                        done_ms,
-                    )
-                    .await;
-                }
-                Err(err)
-            }
+        ledger: Option<&DagWriteIntentContext>,
+        intent: &HubWriteIntent,
+        ledger_status: HubWriteIntentStatus,
+        outcome: HubWriteIntentStatus,
+        detail: Option<String>,
+    ) {
+        let now_ms = current_epoch_ms();
+        self.transition_local_write_intent(intent, outcome, detail.clone(), now_ms);
+        if let Some(ledger) = ledger {
+            transition_orchestration_with_retry(
+                ledger,
+                &intent.intent_id,
+                ledger_status,
+                outcome,
+                detail.as_deref(),
+                now_ms,
+            )
+            .await;
+        }
+    }
+
+    /// Best effort: a newer local epoch already fences the owner that orchestration rejected.
+    fn advance_epoch_fence(&self, intent: &HubWriteIntent) {
+        if let Some(expected_driver_epoch) = DriverEpoch::new(intent.driver_epoch) {
+            let _ = self.apply_freeze_command(
+                &intent.run_id,
+                FreezeWritesCommand::AdvanceEpochFence {
+                    expected_driver_epoch,
+                },
+            );
         }
     }
 
@@ -692,31 +543,11 @@ impl RunnerMcpHub {
         idempotency_key: &str,
         server_id: &str,
         tool_name: &str,
-        now_ms: i64,
-    ) -> Result<String, McpHubError> {
-        let mut store = self.run_fences.lock().map_err(|_| {
-            McpHubError::WriteLedgerUnavailable("run fence store mutex poisoned".to_owned())
-        })?;
+    ) -> Result<HubWriteIntent, McpHubError> {
+        let mut store = self.lock_fences()?;
         let rec = store.get_or_create_mut(run_key);
-        if rec.indeterminate {
-            return Err(McpHubError::RunIndeterminate {
-                run_id: run_key.to_owned(),
-            });
-        }
-        if rec.frozen {
-            return Err(McpHubError::WriteFrozen {
-                run_id: run_key.to_owned(),
-            });
-        }
-        if driver_epoch < rec.highest_epoch {
-            return Err(McpHubError::StaleDriverEpoch {
-                requested: driver_epoch,
-                current: Some(rec.highest_epoch),
-            });
-        }
-        if driver_epoch > rec.highest_epoch {
-            rec.highest_epoch = driver_epoch;
-        }
+        rec.ensure_writable(run_key, driver_epoch)?;
+        rec.highest_epoch = driver_epoch;
         if rec
             .intents
             .iter()
@@ -727,20 +558,20 @@ impl RunnerMcpHub {
             });
         }
         if rec.intents.len() >= MAX_INTENTS_PER_RUN {
-            let Some(evict_idx) = rec
+            let evict_idx = rec
                 .intents
                 .iter()
                 .position(|intent| !intent.status.is_unresolved())
-            else {
-                return Err(McpHubError::WriteLedgerUnavailable(
-                    "local write-intent buffer saturated with unresolved intents".to_owned(),
-                ));
-            };
+                .ok_or_else(|| {
+                    McpHubError::WriteLedgerUnavailable(
+                        "local write-intent buffer saturated with unresolved intents".to_owned(),
+                    )
+                })?;
             rec.intents.remove(evict_idx);
         }
-        let intent_id = Uuid::now_v7().to_string();
-        rec.intents.push(HubWriteIntent {
-            intent_id: intent_id.clone(),
+        let now_ms = current_epoch_ms();
+        let intent = HubWriteIntent {
+            intent_id: Uuid::now_v7().to_string(),
             run_id: run_key.to_owned(),
             driver_epoch,
             idempotency_key: idempotency_key.to_owned(),
@@ -750,71 +581,55 @@ impl RunnerMcpHub {
             detail: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
-        });
-        Ok(intent_id)
+        };
+        rec.intents.push(intent.clone());
+        Ok(intent)
     }
 
-    fn recheck_local_fence(&self, run_key: &str, driver_epoch: i64) -> Result<(), McpHubError> {
-        let store = self.run_fences.lock().map_err(|_| {
-            McpHubError::WriteLedgerUnavailable("run fence store mutex poisoned".to_owned())
-        })?;
-        if let Some(rec) = store.entries.get(run_key) {
-            if rec.indeterminate {
-                return Err(McpHubError::RunIndeterminate {
-                    run_id: run_key.to_owned(),
-                });
-            }
-            if rec.frozen {
-                return Err(McpHubError::WriteFrozen {
-                    run_id: run_key.to_owned(),
-                });
-            }
-            if driver_epoch < rec.highest_epoch {
-                return Err(McpHubError::StaleDriverEpoch {
-                    requested: driver_epoch,
-                    current: Some(rec.highest_epoch),
-                });
-            }
-        }
-        Ok(())
+    fn recheck_local_fence(&self, intent: &HubWriteIntent) -> Result<(), McpHubError> {
+        self.lock_fences()?
+            .entries
+            .get(&intent.run_id)
+            .map_or(Ok(()), |record| {
+                record.ensure_writable(&intent.run_id, intent.driver_epoch)
+            })
     }
 
-    fn remove_local_intended_write(&self, run_key: &str, intent_id: &str) {
-        let mut store = self
-            .run_fences
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(rec) = store.entries.get_mut(run_key) {
-            rec.intents.retain(|i| {
-                !(i.intent_id == intent_id && i.status == HubWriteIntentStatus::Intended)
+    fn remove_local_intended_write(&self, intent: &HubWriteIntent) {
+        if let Some(rec) = lock_or_recover(&self.run_fences)
+            .entries
+            .get_mut(&intent.run_id)
+        {
+            rec.intents.retain(|existing| {
+                existing.intent_id != intent.intent_id
+                    || existing.status != HubWriteIntentStatus::Intended
             });
         }
     }
 
     pub(super) fn transition_local_write_intent(
         &self,
-        run_key: &str,
-        intent_id: &str,
+        intent: &HubWriteIntent,
         next_status: HubWriteIntentStatus,
         detail: Option<String>,
         now_ms: i64,
     ) {
-        let mut store = self
-            .run_fences
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(rec) = store.entries.get_mut(run_key)
-            && let Some(intent) = rec.intents.iter_mut().find(|i| i.intent_id == intent_id)
+        let mut store = lock_or_recover(&self.run_fences);
+        let Some(rec) = store.entries.get_mut(&intent.run_id) else {
+            return;
+        };
+        if let Some(recorded) = rec
+            .intents
+            .iter_mut()
+            .find(|existing| existing.intent_id == intent.intent_id)
         {
-            let intent_epoch = intent.driver_epoch;
-            intent.status = next_status;
+            recorded.status = next_status;
             if detail.is_some() {
-                intent.detail = detail;
+                recorded.detail = detail;
             }
-            intent.updated_at_ms = now_ms;
-            if next_status.is_unresolved() && (rec.frozen || intent_epoch < rec.highest_epoch) {
-                rec.indeterminate = true;
-            }
+            recorded.updated_at_ms = now_ms;
+            rec.indeterminate |= next_status.is_unresolved()
+                && (rec.frozen || recorded.driver_epoch < rec.highest_epoch);
         }
     }
 }

@@ -1,8 +1,6 @@
 use std::fs;
 
-use super::telemetry::{
-    classify_failure_detailed, extract_rate_limit_detail_from_text, merge_rate_limit_details,
-};
+use super::telemetry::classify_failure_detailed;
 use super::*;
 use crate::path_guard::TempIsolatedCwd;
 use crate::types::{
@@ -11,6 +9,20 @@ use crate::types::{
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn home_dirs(home: &TempIsolatedCwd) -> AgyDirs<'_> {
+    AgyDirs {
+        home: Some(home.path()),
+        gemini: None,
+    }
+}
+
+fn project_one(projector: &mut LiveCliStreamProjector, line: &str) -> Option<CliLiveEvent> {
+    projector
+        .project_line_events(line.as_bytes(), &mut 0)
+        .into_iter()
+        .next()
+}
 
 #[test]
 fn parse_codex_output_extracts_reply_reasoning_and_error_diagnostics() -> TestResult {
@@ -82,19 +94,13 @@ fn project_codex_surfaces_file_change_web_search_mcp_and_code_mode_tools() -> Te
         ),
     ];
 
-    for (idx, (line, expected_kind, expected_detail)) in cases.iter().enumerate() {
-        let evt = projector
-            .project_line(line.as_bytes(), u64::try_from(idx + 1)?)
-            .ok_or("expected projected Codex event")?;
-        assert_eq!(evt.action_kind, *expected_kind);
-        assert_eq!(evt.detail.as_deref(), Some(*expected_detail));
+    for (line, expected_kind, expected_detail) in cases {
+        let evt = project_one(&mut projector, line).ok_or("expected projected Codex event")?;
+        assert_eq!(evt.action_kind, expected_kind);
+        assert_eq!(evt.detail.as_deref(), Some(expected_detail));
     }
 
-    let shell_evt = projector
-        .project_line(
-            br#"{"type":"item.started","item":{"type":"local_shell_call","action":{"command":["cargo","test","-p","heterarchy-runner-core"]}}}"#,
-            8,
-        )
+    let shell_evt = project_one(&mut projector, r#"{"type":"item.started","item":{"type":"local_shell_call","action":{"command":["cargo","test","-p","heterarchy-runner-core"]}}}"#)
         .ok_or("expected local_shell_call event")?;
     assert_eq!(shell_evt.action_kind, CliActionKind::Files);
     assert_eq!(
@@ -135,9 +141,7 @@ fn parse_agy_output_and_projector_tail_transcript_thinking() -> TestResult {
     let init_line = format!(
         r#"{{"event":"init","conversation_id":"{cid}","init":{{"model":"gemini-4-hydrogen"}}}}"#
     );
-    let first_evt = projector
-        .project_line(init_line.as_bytes(), 1)
-        .ok_or("expected init event")?;
+    let first_evt = project_one(&mut projector, &init_line).ok_or("expected init event")?;
     assert_eq!(
         first_evt.reasoning_summary.as_deref(),
         Some("First thought from transcript")
@@ -159,18 +163,16 @@ fn parse_agy_output_and_projector_tail_transcript_thinking() -> TestResult {
 
     let tool_active = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"status":"ACTIVE","tool_name":"read_file","tool_info":{"parameters":{"path":"src/lib.rs"}}}}"#;
     let tool_done = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"status":"DONE","tool_name":"read_file"}}"#;
-    let active_evt = projector
-        .project_line(tool_active.as_bytes(), 3)
-        .ok_or("expected active tool")?;
+    let active_evt = project_one(&mut projector, tool_active).ok_or("expected active tool")?;
     assert_eq!(active_evt.action_kind, CliActionKind::Files);
     assert_eq!(active_evt.detail.as_deref(), Some("src/lib.rs"));
-    assert!(projector.project_line(tool_done.as_bytes(), 4).is_none());
+    assert!(project_one(&mut projector, tool_done).is_none());
 
     let stdout = format!(
         "{init_line}\n{{\"event\":\"result\",\"conversation_id\":\"{cid}\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Done!\"}}}}\n"
     );
-    let parsed = parse_agy_output_with_gemini_dir(stdout.as_bytes(), Some(home.path()), None)
-        .map_err(|_| "reply limit")?;
+    let parsed =
+        parse_agy_output(stdout.as_bytes(), home_dirs(&home)).map_err(|_| "reply limit")?;
     assert!(parsed.terminal_success);
     assert_eq!(parsed.reply.as_deref(), Some("Done!"));
     assert_eq!(
@@ -203,9 +205,8 @@ fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_tool_step
             "\n",
         ),
     )?;
-    let no_reply =
-        parse_agy_recovery_output_with_gemini_dir(init_line.as_bytes(), Some(home.path()), None)
-            .map_err(|_| "reply limit")?;
+    let no_reply = parse_agy_recovery_output(init_line.as_bytes(), home_dirs(&home))
+        .map_err(|_| "reply limit")?;
     assert_eq!(no_reply.reply, None);
 
     let mut content = fs::read_to_string(&transcript)?;
@@ -214,9 +215,8 @@ fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_tool_step
     );
     content.push('\n');
     fs::write(&transcript, content)?;
-    let recovered =
-        parse_agy_recovery_output_with_gemini_dir(init_line.as_bytes(), Some(home.path()), None)
-            .map_err(|_| "reply limit")?;
+    let recovered = parse_agy_recovery_output(init_line.as_bytes(), home_dirs(&home))
+        .map_err(|_| "reply limit")?;
     assert_eq!(recovered.reply.as_deref(), Some("Recovered final answer"));
     assert_eq!(
         recovered.reasoning_summary.as_deref(),
@@ -342,21 +342,20 @@ fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() -> TestR
     );
 
     assert_eq!(
-        classify_failure_detailed(
-            Some("HTTP 429 Too Many Requests; Retry-After: 45s (requests per minute)"),
+        resolve_cli_failure(
+            Some("HTTP 429 Too Many Requests; try again in 2m 30s (requests per minute)"),
+            None,
             None,
         ),
-        (ExecutionStatus::Unavailable, CliErrorCode::CliRateLimited)
-    );
-    assert_eq!(
-        extract_rate_limit_detail_from_text(Some(
-            "HTTP 429 Too Many Requests; try again in 2m 30s (requests per minute)"
-        )),
-        Some(CliRateLimitDetail {
-            retry_after_sec: Some(150),
-            resets_at_sec: None,
-            window_kind: Some("requests_per_minute".to_owned()),
-        })
+        (
+            ExecutionStatus::Unavailable,
+            CliErrorCode::CliRateLimited,
+            Some(CliRateLimitDetail {
+                retry_after_sec: Some(150),
+                resets_at_sec: None,
+                window_kind: Some("requests_per_minute".to_owned()),
+            })
+        )
     );
     assert_eq!(
         classify_failure_detailed(Some("compilation error at line 14290"), None),
@@ -396,14 +395,15 @@ fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() -> TestR
         r#"{"event":"result","result":{"status":"ERROR","error_code":"RESOURCE_EXHAUSTED","error":"Model quota exhausted; resets at 2026-11-22T00:00:00Z","retry_after_seconds":90,"quota_bucket":"gemini-5h"}}"#,
         "\n"
     );
-    let parsed_agy = parse_agy_output_with_gemini_dir(agy_exhausted.as_bytes(), None, None)
+    let parsed_agy = parse_agy_output(agy_exhausted.as_bytes(), AgyDirs::default())
         .map_err(|_| "reply limit")?;
-    let merged_agy = merge_rate_limit_details(
-        parsed_agy.rate_limit.clone(),
-        extract_rate_limit_detail_from_text(parsed_agy.diagnostic.as_deref()),
+    let (_, _, agy_detail) = resolve_cli_failure(
+        parsed_agy.diagnostic.as_deref(),
+        parsed_agy.rate_limit_kind,
+        parsed_agy.rate_limit,
     );
     assert_eq!(
-        merged_agy,
+        agy_detail,
         Some(CliRateLimitDetail {
             retry_after_sec: Some(90),
             resets_at_sec: Some(1_795_305_600),
@@ -484,8 +484,8 @@ fn usage_receipt_parsers_extract_model_tokens_cache_tools_and_cost_for_all_provi
         r#"{"event":"result","result":{"status":"SUCCESS","model":"gemini-4-hydrogen","response":"Shipped","total_cost_usd":0.015,"usage":{"promptTokenCount":2000,"cachedContentTokenCount":1500,"candidatesTokenCount":300,"thoughtsTokenCount":110}}}"#,
         "\n"
     );
-    let agy = parse_agy_output_with_gemini_dir(agy_stream.as_bytes(), None, None)
-        .map_err(|_| "reply limit")?;
+    let agy =
+        parse_agy_output(agy_stream.as_bytes(), AgyDirs::default()).map_err(|_| "reply limit")?;
     let agy_receipt = agy.usage_receipt.ok_or("missing agy usage receipt")?;
     assert_eq!(
         agy_receipt.observed_model_id.as_deref(),
@@ -516,8 +516,8 @@ fn agy_context_usage_prefers_last_step_and_fails_closed_on_unknown_or_overflow()
         r#"{"event":"result","result":{"conversation_id":"conv-multi","status":"SUCCESS","num_turns":2,"response":"Done","usage":{"input_tokens":22000,"output_tokens":150,"cache_read_tokens":1200,"thinking_tokens":40,"total_tokens":22150}}}"#,
         "\n"
     );
-    let parsed = parse_agy_output_with_gemini_dir(multi_step.as_bytes(), None, None)
-        .map_err(|_| "reply limit")?;
+    let parsed =
+        parse_agy_output(multi_step.as_bytes(), AgyDirs::default()).map_err(|_| "reply limit")?;
     let ctx = parsed
         .usage_receipt
         .ok_or("missing receipt")?
@@ -533,7 +533,7 @@ fn agy_context_usage_prefers_last_step_and_fails_closed_on_unknown_or_overflow()
         "\n"
     );
     assert!(
-        parse_agy_output_with_gemini_dir(unknown_model.as_bytes(), None, None)
+        parse_agy_output(unknown_model.as_bytes(), AgyDirs::default())
             .map_err(|_| "reply limit")?
             .usage_receipt
             .is_some_and(|r| r.context_usage.is_none())
@@ -546,7 +546,7 @@ fn agy_context_usage_prefers_last_step_and_fails_closed_on_unknown_or_overflow()
         "\n"
     );
     assert!(
-        parse_agy_output_with_gemini_dir(overflow.as_bytes(), None, None)
+        parse_agy_output(overflow.as_bytes(), AgyDirs::default())
             .map_err(|_| "reply limit")?
             .usage_receipt
             .is_some_and(|r| r.context_usage.is_none())
@@ -590,4 +590,18 @@ fn parsers_extract_provider_session_ids_and_claude_structured_output() -> TestRe
     assert_eq!(parsed_json["verdict"], "PASS");
     assert_eq!(parsed_json["score"], 10);
     Ok(())
+}
+
+#[test]
+fn reasoning_log_stays_bounded_and_keeps_the_newest_text() {
+    let mut log = ReasoningLog::default();
+    assert!(log.push("first"));
+    assert!(!log.push(" first "));
+    for block in 0..200 {
+        assert!(log.push(&format!("{block}:{}", "가".repeat(1_000))));
+        assert!(log.joined.len() <= 8 * MAX_CLI_SUMMARY_CHARS);
+    }
+    let summary = log.summary().unwrap_or_default();
+    assert_eq!(summary.chars().count(), MAX_CLI_SUMMARY_CHARS);
+    assert!(summary.contains("199:"));
 }

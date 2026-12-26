@@ -1,35 +1,21 @@
 //! Loopback Axum HTTP and native SSE server for `heterarchy-runner`.
 
-pub mod mcp_hub;
-pub mod mcp_security;
+mod loopback_http;
+mod mcp_hub;
+mod mcp_security;
 mod persistence;
-pub mod routes;
-pub mod scheduler;
-pub mod state;
+mod routes;
+mod scheduler;
+mod state;
 mod stream_hub;
+mod sync;
 
 use tokio::net::TcpListener;
 
-pub use mcp_hub::{
-    DriverEpochRegistrationError, FreezeWritesCommand, McpBridgeReply, McpHubError,
-    McpHubRuntimeContext, RunnerMcpHub,
-};
-pub use mcp_security::{
-    DagWriteIntentContext, HubWriteIntent, HubWriteIntentStatus, McpCapError, McpCapabilityClaims,
-    RunWriteFenceSummary,
-};
+pub use mcp_security::{McpCapabilityClaims, RunWriteFenceSummary};
 pub use persistence::ActiveProcessLedgerEntry;
 pub use routes::build_router;
-pub use scheduler::{
-    DEFAULT_BACKGROUND_ACQUIRE_TIMEOUT_MS, DEFAULT_INTERACTIVE_RESERVED_SLOTS, LaneAcquireError,
-    LanePermit, LaneScheduler, LaneSchedulerConfig, MAX_QUEUED_WAITERS,
-};
-pub use state::{
-    ActiveRunGuard, BACKGROUND_ACQUIRE_TIMEOUT_MS_ENV, BackendError, DEFAULT_MAX_CONCURRENCY,
-    DEFAULT_MAX_WARM_SESSIONS, DEFAULT_RUNNER_BIND_ADDR, INTERACTIVE_RESERVED_SLOTS_ENV,
-    MAX_WARM_SESSIONS_ENV, PER_PROVIDER_CAP_ENV, RUNNER_EPHEMERAL_STATE_ENV, RUNNER_STATE_DIR_ENV,
-    RunnerConfig, RunnerState, RuntimeStateMode, WARM_IDLE_TTL_MS_ENV,
-};
+pub use state::{BackendError, RunnerConfig, RunnerState, RuntimeStateMode};
 
 /// Bind the configured loopback TCP listener and serve HTTP + SSE requests
 /// until `SIGINT` or `SIGTERM` triggers graceful shutdown of active child
@@ -60,7 +46,7 @@ pub async fn serve(config: RunnerConfig) -> Result<(), BackendError> {
 ///
 /// # Errors
 /// Returns [`BackendError`] if the Axum server encounters a fatal I/O error.
-pub async fn serve_with_listener(
+async fn serve_with_listener(
     listener: TcpListener,
     state: RunnerState,
 ) -> Result<(), BackendError> {

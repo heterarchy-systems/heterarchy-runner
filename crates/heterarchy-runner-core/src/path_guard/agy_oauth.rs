@@ -2,43 +2,42 @@
 //! and atomic symlink-safe rotation write-back on drop.
 
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::temp_dirs::{
-    TempIsolatedCwd, read_bounded_regular_file, read_bounded_regular_file_with_mtime,
-    write_private_file,
+    TempIsolatedCwd, is_real_dir, read_bounded_regular_file, seed_auth_files, write_private_file,
 };
-use crate::quota::parse_rfc3339_unix_sec;
+use crate::rfc3339::parse_rfc3339_unix_sec;
 
 const MAX_AGY_SEED_FILE_BYTES: u64 = 64 * 1024;
 pub(super) const AGY_OAUTH_TOKENS_FILE: &str = "mcp_oauth_tokens.json";
-const AGY_SEED_AUTH_FILES: [(&str, &str); 5] = [
-    ("antigravity-cli", "jetski_state.pbtxt"),
-    ("antigravity-cli", "installation_id"),
-    ("antigravity", "antigravity_state.pbtxt"),
-    ("antigravity", "onboarding.json"),
-    ("antigravity", "installation_id"),
+/// `agy` keeps one copy of its OAuth tokens per app; both must stay in step.
+const AGY_OAUTH_SUBDIRS: [&str; 2] = ["antigravity-cli", "antigravity"];
+/// Serializes the read-merge-write of the host token files between runs of this process.
+static HOST_OAUTH_WRITE_BACK: Mutex<()> = Mutex::new(());
+const AGY_CLI_SEED_FILES: [(&str, u64); 2] = [
+    ("jetski_state.pbtxt", MAX_AGY_SEED_FILE_BYTES),
+    ("installation_id", MAX_AGY_SEED_FILE_BYTES),
+];
+const AGY_APP_SEED_FILES: [(&str, u64); 3] = [
+    ("antigravity_state.pbtxt", MAX_AGY_SEED_FILE_BYTES),
+    ("onboarding.json", MAX_AGY_SEED_FILE_BYTES),
+    ("installation_id", MAX_AGY_SEED_FILE_BYTES),
 ];
 
 fn expiry_from_json_object(obj: &Map<String, Value>) -> Option<i64> {
-    for key in ["expiry", "expires_at", "expiresAt"] {
-        if let Some(val) = obj.get(key) {
-            if let Some(raw) = val.as_str() {
-                if let Some(ts) = parse_rfc3339_unix_sec(raw, true) {
-                    return Some(ts);
-                }
-            } else if let Some(ts) = val.as_i64() {
-                return Some(ts);
-            }
-        }
-    }
-    None
+    ["expiry", "expires_at", "expiresAt"]
+        .into_iter()
+        .find_map(|key| match obj.get(key)? {
+            Value::String(raw) => parse_rfc3339_unix_sec(raw, true),
+            other => other.as_i64(),
+        })
 }
 
 fn extract_oauth_entry_expiry_utc(entry: &Value) -> Option<i64> {
@@ -50,12 +49,8 @@ fn extract_oauth_entry_expiry_utc(entry: &Value) -> Option<i64> {
 }
 
 fn extract_oauth_entry_client_id(entry: &Value) -> Option<&str> {
-    let obj = entry.as_object()?;
-    obj.get("client_id")
-        .or_else(|| obj.get("clientId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|cid| !cid.is_empty())
+    let client_id = entry.get("client_id").or_else(|| entry.get("clientId"))?;
+    Some(client_id.as_str()?.trim()).filter(|id| !id.is_empty())
 }
 
 fn is_fresher_oauth_entry(
@@ -78,165 +73,127 @@ fn is_fresher_oauth_entry(
     }
 }
 
-fn merge_oauth_token_objects(
-    primary: &Map<String, Value>,
-    primary_mtime: Option<SystemTime>,
-    secondary: &Map<String, Value>,
-    secondary_mtime: Option<SystemTime>,
-) -> Map<String, Value> {
-    let mut merged = primary.clone();
-    for (key, sec_val) in secondary {
-        if !sec_val.is_object() {
-            continue;
-        }
-        match merged.get(key) {
-            None => {
-                merged.insert(key.clone(), sec_val.clone());
-            }
-            Some(curr_val)
-                if curr_val.is_object()
-                    && is_fresher_oauth_entry(
-                        sec_val,
-                        secondary_mtime,
-                        curr_val,
-                        primary_mtime,
-                    ) =>
-            {
-                merged.insert(key.clone(), sec_val.clone());
-            }
-            Some(_) => {}
-        }
-    }
-    merged
+struct HostOauthTokens {
+    bytes: Vec<u8>,
+    modified: Option<SystemTime>,
+    entries: Option<Map<String, Value>>,
 }
 
-fn read_host_oauth_tokens(
-    host_gemini: &Path,
-    subdir: &str,
-) -> Option<(Vec<u8>, Option<SystemTime>)> {
+fn read_host_oauth_tokens(host_gemini: &Path, subdir: &str) -> Option<HostOauthTokens> {
     let src_dir = host_gemini.join(subdir);
-    let src_dir_meta = fs::symlink_metadata(&src_dir).ok()?;
-    if !src_dir_meta.file_type().is_dir() {
+    if !is_real_dir(&src_dir) {
         return None;
     }
-    read_bounded_regular_file_with_mtime(
+    let (bytes, modified) = read_bounded_regular_file(
         &src_dir.join(AGY_OAUTH_TOKENS_FILE),
         MAX_AGY_SEED_FILE_BYTES,
-    )
+    )?;
+    let entries = parse_oauth_json_object(&bytes);
+    Some(HostOauthTokens {
+        bytes,
+        modified,
+        entries,
+    })
 }
 
 fn parse_oauth_json_object(bytes: &[u8]) -> Option<Map<String, Value>> {
-    match serde_json::from_slice::<Value>(bytes).ok()? {
-        Value::Object(map) => Some(map),
-        _ => None,
-    }
+    serde_json::from_slice(bytes).ok()
 }
 
-fn write_oauth_pair(
-    dst_root: &Path,
-    cli_bytes: &[u8],
-    app_bytes: &[u8],
-) -> Result<(), std::io::Error> {
-    write_private_file(
-        &dst_root.join("antigravity-cli").join(AGY_OAUTH_TOKENS_FILE),
-        cli_bytes,
-    )?;
-    write_private_file(
-        &dst_root.join("antigravity").join(AGY_OAUTH_TOKENS_FILE),
-        app_bytes,
-    )
-}
-
-fn seed_merged_oauth_subdir(
-    dst_root: &Path,
-    subdir: &str,
-    original_bytes: &[u8],
-    original_map: &Map<String, Value>,
-    original_mtime: Option<SystemTime>,
-    peer_map: &Map<String, Value>,
-    peer_mtime: Option<SystemTime>,
-) -> Result<(), std::io::Error> {
-    let merged = merge_oauth_token_objects(original_map, original_mtime, peer_map, peer_mtime);
-    let dst_path = dst_root.join(subdir).join(AGY_OAUTH_TOKENS_FILE);
-    if merged == *original_map {
-        write_private_file(&dst_path, original_bytes)
-    } else {
-        let encoded = serde_json::to_vec(&merged)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        write_private_file(&dst_path, &encoded)
-    }
-}
-
-fn seed_agy_oauth_tokens_files(host_gemini: &Path, dst_root: &Path) -> Result<(), std::io::Error> {
-    let cli = read_host_oauth_tokens(host_gemini, "antigravity-cli");
-    let app = read_host_oauth_tokens(host_gemini, "antigravity");
-    match (cli, app) {
-        (None, None) => Ok(()),
-        (Some((bytes, _)), None) | (None, Some((bytes, _))) => {
-            write_oauth_pair(dst_root, &bytes, &bytes)
-        }
-        (Some((cli_bytes, cli_mtime)), Some((app_bytes, app_mtime))) => {
-            match (
-                parse_oauth_json_object(&cli_bytes),
-                parse_oauth_json_object(&app_bytes),
-            ) {
-                (Some(cli_map), Some(app_map)) => {
-                    seed_merged_oauth_subdir(
-                        dst_root,
-                        "antigravity-cli",
-                        &cli_bytes,
-                        &cli_map,
-                        cli_mtime,
-                        &app_map,
-                        app_mtime,
-                    )?;
-                    seed_merged_oauth_subdir(
-                        dst_root,
-                        "antigravity",
-                        &app_bytes,
-                        &app_map,
-                        app_mtime,
-                        &cli_map,
-                        cli_mtime,
-                    )
-                }
-                (Some(_), None) => write_oauth_pair(dst_root, &cli_bytes, &cli_bytes),
-                (None, Some(_)) => write_oauth_pair(dst_root, &app_bytes, &app_bytes),
-                (None, None) => write_oauth_pair(dst_root, &cli_bytes, &app_bytes),
-            }
+/// Token file to stage for one app: its own entries plus any the peer app holds fresher.
+/// A missing or corrupt file is replaced by the peer's.
+fn staged_oauth_bytes(
+    own: Option<&HostOauthTokens>,
+    peer: Option<&HostOauthTokens>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let (Some(own), Some(peer)) = (own, peer) else {
+        return Ok(own.or(peer).map(|tokens| tokens.bytes.clone()));
+    };
+    let (Some(own_entries), Some(peer_entries)) = (&own.entries, &peer.entries) else {
+        let usable = if own.entries.is_none() && peer.entries.is_some() {
+            peer
+        } else {
+            own
+        };
+        return Ok(Some(usable.bytes.clone()));
+    };
+    let mut merged = own_entries.clone();
+    for (key, candidate) in peer_entries.iter().filter(|(_, entry)| entry.is_object()) {
+        let replace = merged.get(key).is_none_or(|current| {
+            current.is_object()
+                && is_fresher_oauth_entry(candidate, peer.modified, current, own.modified)
+        });
+        if replace {
+            merged.insert(key.clone(), candidate.clone());
         }
     }
+    if merged == *own_entries {
+        return Ok(Some(own.bytes.clone()));
+    }
+    Ok(Some(serde_json::to_vec(&merged)?))
 }
 
 fn atomic_write_private_oauth_file(host_subdir: &Path, bytes: &[u8]) {
-    let Ok(sub_meta) = fs::symlink_metadata(host_subdir) else {
-        return;
-    };
-    if !sub_meta.file_type().is_dir() {
-        return;
-    }
     let target_path = host_subdir.join(AGY_OAUTH_TOKENS_FILE);
-    if let Ok(target_meta) = fs::symlink_metadata(&target_path)
-        && !target_meta.file_type().is_file()
-    {
+    let target_is_replaceable =
+        fs::symlink_metadata(&target_path).map_or(true, |meta| meta.is_file());
+    if !is_real_dir(host_subdir) || !target_is_replaceable {
         return;
     }
     let tmp_path = host_subdir.join(format!(".mcp_oauth_tokens.{}.tmp", Uuid::new_v4()));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, &target_path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
+    let write_result = write_private_file(&tmp_path, bytes)
+        .and_then(|()| fs::File::open(&tmp_path)?.sync_all())
+        .and_then(|()| fs::rename(&tmp_path, &target_path));
+    if let Err(err) = write_result {
+        tracing::warn!(%err, "failed to write rotated AGY OAuth tokens back to the host");
         let _ = fs::remove_file(&tmp_path);
     }
+}
+
+/// Whether `current` is known to expire after `candidate`, so `candidate` must not replace it.
+fn expires_later(current: &Value, candidate: &Value) -> bool {
+    matches!(
+        (
+            extract_oauth_entry_expiry_utc(current),
+            extract_oauth_entry_expiry_utc(candidate),
+        ),
+        (Some(current), Some(candidate)) if current > candidate
+    )
+}
+
+/// Merge one app's token file into the host's current one and return the entries `agy` rotated.
+/// Entries the run did not touch keep the host's value, which another run may have rotated.
+fn write_back_oauth_entries(
+    host_gemini: &Path,
+    subdir: &str,
+    staged: Option<&[u8]>,
+    updated_bytes: &[u8],
+) -> Option<Map<String, Value>> {
+    let updated = parse_oauth_json_object(updated_bytes)?;
+    let staged = staged.and_then(parse_oauth_json_object).unwrap_or_default();
+    let host = read_host_oauth_tokens(host_gemini, subdir).and_then(|tokens| tokens.entries);
+
+    let mut merged = host.unwrap_or_default();
+    // An entry `agy` removed goes only while the host still holds the value it was staged with.
+    merged.retain(|key, entry| updated.contains_key(key) || staged.get(key) != Some(entry));
+    for (key, entry) in &updated {
+        let replace = merged
+            .get(key)
+            .is_none_or(|current| staged.get(key) != Some(entry) && !expires_later(current, entry));
+        if replace {
+            merged.insert(key.clone(), entry.clone());
+        }
+    }
+    let encoded = if merged == updated {
+        updated_bytes.to_vec()
+    } else {
+        serde_json::to_vec(&merged).ok()?
+    };
+    atomic_write_private_oauth_file(&host_gemini.join(subdir), &encoded);
+
+    let mut rotated = updated;
+    rotated.retain(|key, entry| staged.get(key) != Some(entry));
+    Some(rotated)
 }
 
 fn sync_rotated_oauth_entries_to_peer(
@@ -244,10 +201,9 @@ fn sync_rotated_oauth_entries_to_peer(
     peer_subdir: &str,
     updated_obj: &Map<String, Value>,
 ) {
-    let Some((peer_bytes, _)) = read_host_oauth_tokens(host_gemini, peer_subdir) else {
-        return;
-    };
-    let Some(mut peer_obj) = parse_oauth_json_object(&peer_bytes) else {
+    let Some(mut peer_obj) =
+        read_host_oauth_tokens(host_gemini, peer_subdir).and_then(|tokens| tokens.entries)
+    else {
         return;
     };
     let mut changed = false;
@@ -260,13 +216,7 @@ fn sync_rotated_oauth_entries_to_peer(
         };
         if extract_oauth_entry_client_id(peer_entry) != Some(updated_cid)
             || peer_entry == updated_entry
-        {
-            continue;
-        }
-        if let (Some(peer_exp), Some(updated_exp)) = (
-            extract_oauth_entry_expiry_utc(peer_entry),
-            extract_oauth_entry_expiry_utc(updated_entry),
-        ) && peer_exp > updated_exp
+            || expires_later(peer_entry, updated_entry)
         {
             continue;
         }
@@ -278,112 +228,75 @@ fn sync_rotated_oauth_entries_to_peer(
     }
 }
 
-fn seed_agy_host_auth_files(agy_home_dir: &Path, dst_root: &Path) -> Result<(), std::io::Error> {
-    let host_gemini = agy_home_dir.join(".gemini");
-    for (subdir, file_name) in AGY_SEED_AUTH_FILES {
-        let src_dir = host_gemini.join(subdir);
-        let Ok(src_dir_meta) = fs::symlink_metadata(&src_dir) else {
-            continue;
-        };
-        if !src_dir_meta.file_type().is_dir() {
-            continue;
-        }
-        let src_path = src_dir.join(file_name);
-        let Some(bytes) = read_bounded_regular_file(&src_path, MAX_AGY_SEED_FILE_BYTES) else {
-            continue;
-        };
-        let dst_path = dst_root.join(subdir).join(file_name);
-        write_private_file(&dst_path, &bytes)?;
-    }
-    seed_agy_oauth_tokens_files(&host_gemini, dst_root)
-}
-
-/// RAII temporary isolated AGY `--gemini_dir` directory created strictly inside a
-/// private `/tmp` directory (`0o700` dir/subdirs, `0o600` config/auth files) so
-/// `agy` mounts only Runner-approved `config/mcp_config.json` servers with bounded
-/// host auth state and cleans up automatically on drop.
+/// Isolated AGY `--gemini_dir` in a private `/tmp` directory, so `agy` mounts only
+/// Runner-approved MCP servers while keeping the host login.
+///
+/// On drop, OAuth tokens that `agy` rotated are written back to the host before removal.
 #[derive(Debug)]
-pub struct TempAgyGeminiDir {
+pub(crate) struct TempAgyGeminiDir {
     dir: TempIsolatedCwd,
     host_gemini_dir: Option<PathBuf>,
-    seeded_oauth_snapshots: [(&'static str, Option<Vec<u8>>); 2],
+    staged_oauth: [Option<Vec<u8>>; 2],
 }
 
 impl TempAgyGeminiDir {
-    /// Materialize an isolated AGY `--gemini_dir` directory containing
-    /// `config/mcp_config.json` (`0o600`), bootstrap marker files, and bounded
-    /// (`<= 64 KiB`) non-symlink regular auth files seeded from `agy_home_dir/.gemini`.
+    /// Write `config/mcp_config.json` and bootstrap markers, and copy bounded (`<= 64 KiB`)
+    /// non-symlink auth files from `agy_home_dir/.gemini`.
     ///
     /// # Errors
     /// Returns an I/O error if directory/file creation, JSON encoding, permission
     /// hardening, or writing fails.
-    pub fn create(
-        agy_home_dir: Option<&Path>,
-        mcp_config: &serde_json::Value,
-    ) -> Result<Self, std::io::Error> {
-        let dir = TempIsolatedCwd::new("heterarchy-runner-agy-gemini-")?;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-
+    pub(crate) fn create(agy_home_dir: Option<&Path>, mcp_config: &Value) -> std::io::Result<Self> {
+        let dir = TempIsolatedCwd::new_private("heterarchy-runner-agy-gemini-")?;
+        let root = dir.path();
         for subdir in ["config", "antigravity-cli", "antigravity"] {
-            let sub_path = dir.path().join(subdir);
-            fs::create_dir(&sub_path)?;
-            fs::set_permissions(&sub_path, fs::Permissions::from_mode(0o700))?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(root.join(subdir))?;
         }
-
-        write_private_file(&dir.path().join("config").join(".migrated"), b"")?;
+        write_private_file(&root.join("config/.migrated"), b"")?;
+        write_private_file(&root.join("antigravity-cli/settings.json"), b"{}\n")?;
+        write_private_file(&root.join("antigravity-cli/last_check.timestamp"), b"")?;
         write_private_file(
-            &dir.path().join("antigravity-cli").join("settings.json"),
-            b"{}\n",
-        )?;
-        write_private_file(
-            &dir.path()
-                .join("antigravity-cli")
-                .join("last_check.timestamp"),
-            b"",
+            &root.join("config/mcp_config.json"),
+            &serde_json::to_vec(mcp_config)?,
         )?;
 
-        let encoded_mcp = serde_json::to_vec(mcp_config)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-        write_private_file(
-            &dir.path().join("config").join("mcp_config.json"),
-            &encoded_mcp,
-        )?;
-
-        let host_gemini_dir = if let Some(home_dir) = agy_home_dir {
-            seed_agy_host_auth_files(home_dir, dir.path())?;
-            Some(home_dir.join(".gemini"))
-        } else {
-            None
-        };
-        let seeded_oauth_snapshots = [
-            (
-                "antigravity-cli",
-                read_bounded_regular_file(
-                    &dir.path()
-                        .join("antigravity-cli")
-                        .join(AGY_OAUTH_TOKENS_FILE),
-                    MAX_AGY_SEED_FILE_BYTES,
-                ),
-            ),
-            (
-                "antigravity",
-                read_bounded_regular_file(
-                    &dir.path().join("antigravity").join(AGY_OAUTH_TOKENS_FILE),
-                    MAX_AGY_SEED_FILE_BYTES,
-                ),
-            ),
-        ];
-
+        let host_gemini_dir = agy_home_dir.map(|home| home.join(".gemini"));
+        let mut staged_oauth = [None, None];
+        if let Some(host_gemini) = &host_gemini_dir {
+            let [cli_dir, app_dir] = AGY_OAUTH_SUBDIRS;
+            seed_auth_files(
+                &host_gemini.join(cli_dir),
+                &root.join(cli_dir),
+                &AGY_CLI_SEED_FILES,
+            )?;
+            seed_auth_files(
+                &host_gemini.join(app_dir),
+                &root.join(app_dir),
+                &AGY_APP_SEED_FILES,
+            )?;
+            let [cli, app] =
+                AGY_OAUTH_SUBDIRS.map(|subdir| read_host_oauth_tokens(host_gemini, subdir));
+            staged_oauth = [
+                staged_oauth_bytes(cli.as_ref(), app.as_ref())?,
+                staged_oauth_bytes(app.as_ref(), cli.as_ref())?,
+            ];
+            for (subdir, staged) in AGY_OAUTH_SUBDIRS.iter().zip(&staged_oauth) {
+                if let Some(bytes) = staged {
+                    write_private_file(&root.join(subdir).join(AGY_OAUTH_TOKENS_FILE), bytes)?;
+                }
+            }
+        }
         Ok(Self {
             dir,
             host_gemini_dir,
-            seeded_oauth_snapshots,
+            staged_oauth,
         })
     }
 
     /// Root path to pass to `agy --gemini_dir <path>`.
-    #[must_use]
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.dir.path()
     }
 }
@@ -393,32 +306,31 @@ impl Drop for TempAgyGeminiDir {
         let Some(host_gemini) = self.host_gemini_dir.as_deref() else {
             return;
         };
-        let Ok(gemini_meta) = fs::symlink_metadata(host_gemini) else {
-            return;
-        };
-        if !gemini_meta.file_type().is_dir() {
+        if !is_real_dir(host_gemini) {
             return;
         }
-        for (subdir, original_bytes) in &self.seeded_oauth_snapshots {
+        let _write_back = HOST_OAUTH_WRITE_BACK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let [cli_dir, app_dir] = AGY_OAUTH_SUBDIRS;
+        for ((subdir, peer_subdir), staged) in [(cli_dir, app_dir), (app_dir, cli_dir)]
+            .into_iter()
+            .zip(&self.staged_oauth)
+        {
             let staged_path = self.dir.path().join(subdir).join(AGY_OAUTH_TOKENS_FILE);
-            let Some(updated_bytes) =
+            let Some((updated_bytes, _)) =
                 read_bounded_regular_file(&staged_path, MAX_AGY_SEED_FILE_BYTES)
             else {
                 continue;
             };
-            if original_bytes.as_deref() == Some(updated_bytes.as_slice()) {
+            if staged.as_ref() == Some(&updated_bytes) {
                 continue;
             }
-            let Some(updated_obj) = parse_oauth_json_object(&updated_bytes) else {
-                continue;
-            };
-            atomic_write_private_oauth_file(&host_gemini.join(subdir), &updated_bytes);
-            let peer_subdir = if *subdir == "antigravity-cli" {
-                "antigravity"
-            } else {
-                "antigravity-cli"
-            };
-            sync_rotated_oauth_entries_to_peer(host_gemini, peer_subdir, &updated_obj);
+            if let Some(rotated) =
+                write_back_oauth_entries(host_gemini, subdir, staged.as_deref(), &updated_bytes)
+            {
+                sync_rotated_oauth_entries_to_peer(host_gemini, peer_subdir, &rotated);
+            }
         }
     }
 }

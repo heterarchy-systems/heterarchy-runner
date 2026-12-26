@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,9 +10,8 @@ use serde_json::Value;
 
 use crate::command::build_scrubbed_env_base_from_with_excluded;
 use crate::path_guard::{
-    active_excluded_build_roots, has_codex_runtime_companions_with_excluded,
-    is_excluded_build_path, is_valid_cli_executable_with_excluded, scrub_search_path_with_roots,
-    validate_cli_executable_path_with_excluded, validate_codex_executable_path_with_excluded,
+    active_excluded_build_roots, has_codex_runtime_companion, is_excluded_build_path,
+    scrub_search_path_with_roots, validate_provider_executable_path,
 };
 use crate::process::run_isolated_probe_command;
 use crate::types::{
@@ -27,54 +25,27 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(6_000);
 const PROBE_LINE_MAX_CHARS: usize = 200;
 const PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-/// Return well-known local directories that commonly install `codex` or `agy`.
-#[must_use]
-pub fn known_cli_directories(home_dir: Option<&Path>) -> Vec<PathBuf> {
+/// Well-known local directories that commonly install the supported CLIs.
+fn known_cli_directories(home_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = SYSTEM_CLI_DIRECTORIES.iter().map(PathBuf::from).collect();
     if let Some(home) = home_dir {
-        dirs.push(
-            home.join(".local")
-                .join("share")
-                .join("heterarchy-orchestration")
-                .join("bin"),
+        dirs.extend(
+            [
+                ".local/share/heterarchy-orchestration/bin",
+                ".local/bin",
+                ".cargo/bin",
+                ".npm-global/bin",
+                ".antigravity/bin",
+            ]
+            .map(|dir| home.join(dir)),
         );
-        dirs.push(home.join(".local").join("bin"));
-        dirs.push(home.join(".cargo").join("bin"));
-        dirs.push(home.join(".npm-global").join("bin"));
-        dirs.push(home.join(".antigravity").join("bin"));
     }
     dirs
 }
 
-fn is_valid_provider_executable(
-    provider: CliProvider,
-    path: &Path,
-    configured_excluded_root: Option<&Path>,
-) -> bool {
-    is_valid_cli_executable_with_excluded(path, configured_excluded_root)
-        && (provider != CliProvider::Codex
-            || has_codex_runtime_companions_with_excluded(path, configured_excluded_root))
-}
-
-fn validate_provider_executable_path(
-    provider: CliProvider,
-    raw: &str,
-    configured_excluded_root: Option<&Path>,
-) -> Result<PathBuf, crate::types::InvalidCliPathError> {
-    match provider {
-        CliProvider::Codex => {
-            validate_codex_executable_path_with_excluded(raw, configured_excluded_root)
-        }
-        CliProvider::Agy | CliProvider::Claude => {
-            validate_cli_executable_path_with_excluded(raw, configured_excluded_root)
-        }
-    }
-}
-
 /// Resolve all valid candidate executables for `provider` while enforcing an
 /// optional runtime `configured_excluded_root`.
-#[must_use]
-pub fn collect_cli_candidates_with_excluded(
+fn collect_cli_candidates_with_excluded(
     provider: CliProvider,
     login_paths: &BTreeMap<String, PathBuf>,
     ambient_path: Option<&OsStr>,
@@ -86,20 +57,19 @@ pub fn collect_cli_candidates_with_excluded(
     let excluded_roots = active_excluded_build_roots(configured_excluded_root);
 
     let mut push_candidate = |candidate: PathBuf, source: CliResolutionSource| {
-        if is_excluded_build_path(&candidate, configured_excluded_root)
-            || !is_valid_provider_executable(provider, &candidate, configured_excluded_root)
-        {
-            return;
-        }
-        let Ok(canonical) = fs::canonicalize(&candidate) else {
+        let Some(text) = candidate.to_str() else {
             return;
         };
-        if is_excluded_build_path(&canonical, configured_excluded_root)
-            || !seen_canonical.insert(canonical)
-        {
+        let Ok(canonical) =
+            validate_provider_executable_path(provider, text, configured_excluded_root)
+        else {
             return;
-        }
-        if let Some(text) = candidate.to_str() {
+        };
+        // `codex` starts from the candidate path, so its companion must also sit there.
+        if (provider != CliProvider::Codex
+            || has_codex_runtime_companion(&candidate, configured_excluded_root))
+            && seen_canonical.insert(canonical)
+        {
             ordered.push((text.to_owned(), source));
         }
     };
@@ -130,8 +100,10 @@ pub fn collect_cli_candidates_with_excluded(
 
 /// Resolve the effective executable path for `provider` while enforcing an
 /// optional runtime `configured_excluded_root` and optional `home_override`.
+///
+/// Must run on a `spawn_blocking` thread: it reads the filesystem and may wait for a login shell.
 #[must_use]
-pub fn resolve_effective_cli_binary_with_excluded(
+pub(crate) fn resolve_effective_cli_binary_with_excluded(
     provider: CliProvider,
     configured_path: Option<&str>,
     configured_excluded_root: Option<&Path>,
@@ -147,25 +119,26 @@ pub fn resolve_effective_cli_binary_with_excluded(
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     let ambient_path = std::env::var_os("PATH");
-    let candidates_no_shell = collect_cli_candidates_with_excluded(
-        provider,
-        &BTreeMap::new(),
-        ambient_path.as_deref(),
-        home.as_deref(),
-        configured_excluded_root,
-    );
-    if let Some((first, _)) = candidates_no_shell.first() {
-        return Some(PathBuf::from(first));
-    }
-    let login_paths = resolve_login_shell_paths_blocking(configured_excluded_root, home_override);
-    let candidates = collect_cli_candidates_with_excluded(
-        provider,
-        &login_paths,
-        ambient_path.as_deref(),
-        home.as_deref(),
-        configured_excluded_root,
-    );
-    candidates.first().map(|(path, _)| PathBuf::from(path))
+    let first_candidate = |login_paths: &BTreeMap<String, PathBuf>| {
+        collect_cli_candidates_with_excluded(
+            provider,
+            login_paths,
+            ambient_path.as_deref(),
+            home.as_deref(),
+            configured_excluded_root,
+        )
+        .into_iter()
+        .next()
+        .map(|(path, _)| PathBuf::from(path))
+    };
+    // Starting a login shell is slow, so ask it only when nothing else matches.
+    first_candidate(&BTreeMap::new()).or_else(|| {
+        let env = build_probe_env(configured_excluded_root, home_override);
+        first_candidate(
+            &tokio::runtime::Handle::current()
+                .block_on(resolve_login_shell_paths(&env, configured_excluded_root)),
+        )
+    })
 }
 
 /// Probe `codex`, `agy`, and `claude` CLI settings while enforcing an optional
@@ -177,46 +150,28 @@ pub async fn inspect_cli_settings_with_excluded(
     configured_excluded_root: Option<PathBuf>,
     home_override: Option<PathBuf>,
 ) -> CliSettingsResponse {
-    let excluded_ref = configured_excluded_root.as_deref();
-    let home_override_ref = home_override.as_deref();
-    let login_paths = resolve_login_shell_paths_async(excluded_ref, home_override_ref).await;
+    let excluded_root = configured_excluded_root.as_deref();
+    let env = build_probe_env(excluded_root, home_override.as_deref());
+    let login_paths = resolve_login_shell_paths(&env, excluded_root).await;
     let ambient_path = std::env::var_os("PATH");
-    let home_dir = home_override
-        .clone()
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-
-    let (codex_status, agy_status, claude_status) = tokio::join!(
-        build_tool_status(
-            CliProvider::Codex,
-            configured_codex,
+    let home_dir = home_override.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let status = |provider, configured| {
+        let candidates = collect_cli_candidates_with_excluded(
+            provider,
             &login_paths,
             ambient_path.as_deref(),
             home_dir.as_deref(),
-            home_override_ref,
-            excluded_ref,
-        ),
-        build_tool_status(
-            CliProvider::Agy,
-            configured_agy,
-            &login_paths,
-            ambient_path.as_deref(),
-            home_dir.as_deref(),
-            home_override_ref,
-            excluded_ref,
-        ),
-        build_tool_status(
-            CliProvider::Claude,
-            configured_claude,
-            &login_paths,
-            ambient_path.as_deref(),
-            home_dir.as_deref(),
-            home_override_ref,
-            excluded_ref,
-        ),
+            excluded_root,
+        );
+        build_tool_status(provider, configured, candidates, excluded_root, &env)
+    };
+    let (codex, agy, claude) = tokio::join!(
+        status(CliProvider::Codex, configured_codex),
+        status(CliProvider::Agy, configured_agy),
+        status(CliProvider::Claude, configured_claude),
     );
-
     CliSettingsResponse {
-        tools: vec![codex_status, agy_status, claude_status],
+        tools: vec![codex, agy, claude],
         detected_at_ms: epoch_ms(),
     }
 }
@@ -224,19 +179,10 @@ pub async fn inspect_cli_settings_with_excluded(
 async fn build_tool_status(
     provider: CliProvider,
     configured_override: CliPathOverrideState,
-    login_paths: &BTreeMap<String, PathBuf>,
-    ambient_path: Option<&OsStr>,
-    home_dir: Option<&Path>,
-    home_override: Option<&Path>,
+    candidates: Vec<(String, CliResolutionSource)>,
     configured_excluded_root: Option<&Path>,
+    env: &BTreeMap<String, OsString>,
 ) -> CliToolStatus {
-    let candidates = collect_cli_candidates_with_excluded(
-        provider,
-        login_paths,
-        ambient_path,
-        home_dir,
-        configured_excluded_root,
-    );
     let mut notes = Vec::new();
     let mut effective_path: Option<String> = None;
     let mut source = CliResolutionSource::NotFound;
@@ -272,10 +218,7 @@ async fn build_tool_status(
     }
 
     let (version, login_state, login_detail) = match effective_path.as_deref() {
-        Some(eff) => {
-            probe_provider_version_and_login(provider, eff, configured_excluded_root, home_override)
-                .await
-        }
+        Some(executable) => probe_provider_version_and_login(provider, executable, env).await,
         None => (
             None,
             CliLoginState::Unknown,
@@ -301,23 +244,14 @@ async fn build_tool_status(
 
 async fn probe_provider_version_and_login(
     provider: CliProvider,
-    eff: &str,
-    configured_excluded_root: Option<&Path>,
-    home_override: Option<&Path>,
+    executable: &str,
+    env: &BTreeMap<String, OsString>,
 ) -> (Option<String>, CliLoginState, String) {
     match provider {
         CliProvider::Codex => {
-            let (ver_code, ver_line) =
-                probe_cli_first_line(eff, &["--version"], configured_excluded_root, home_override)
-                    .await;
-            let version = (ver_code == 0 && !ver_line.is_empty()).then_some(ver_line);
-            let (login_code, login_line) = probe_cli_first_line(
-                eff,
-                &["login", "status"],
-                configured_excluded_root,
-                home_override,
-            )
-            .await;
+            let version = probe_version(executable, env).await;
+            let (login_code, login_line) =
+                probe_first_line(executable, &["login", "status"], env).await;
             let login_state = if login_code == 0 {
                 CliLoginState::LoggedIn
             } else {
@@ -330,226 +264,159 @@ async fn probe_provider_version_and_login(
             };
             (version, login_state, login_detail)
         }
-        CliProvider::Agy => {
-            // agy starts a language server when executed; verify binary header without launching.
-            (
-                None,
-                CliLoginState::Unknown,
-                "agy starts a language server on execution; verified binary format without probing. Login state is checked at run time.".to_owned(),
-            )
-        }
+        // agy starts a language server when executed; verify binary header without launching.
+        CliProvider::Agy => (
+            None,
+            CliLoginState::Unknown,
+            "agy starts a language server on execution; verified binary format without probing. Login state is checked at run time.".to_owned(),
+        ),
         CliProvider::Claude => {
-            let ((ver_code, ver_line), (auth_state, auth_detail)) = tokio::join!(
-                probe_cli_first_line(eff, &["--version"], configured_excluded_root, home_override),
-                probe_claude_auth_status(eff, configured_excluded_root, home_override),
+            let (version, (login_state, login_detail)) = tokio::join!(
+                probe_version(executable, env),
+                probe_claude_auth_status(executable, env),
             );
-            let version = (ver_code == 0 && !ver_line.is_empty()).then_some(ver_line);
-            (version, auth_state, auth_detail)
+            (version, login_state, login_detail)
         }
     }
 }
 
-async fn probe_cli_first_line(
-    executable: &str,
+async fn run_probe(
+    executable: impl Into<PathBuf>,
     args: &[&str],
-    configured_excluded_root: Option<&Path>,
-    home_override: Option<&Path>,
-) -> (i32, String) {
-    let env = build_probe_env(configured_excluded_root, home_override);
-    let arg_vec: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let Ok((code, stdout, stderr)) = run_isolated_probe_command(
-        PathBuf::from(executable),
-        arg_vec,
+    env: &BTreeMap<String, OsString>,
+    timeout: Duration,
+) -> Option<(i32, Vec<u8>, Vec<u8>)> {
+    run_isolated_probe_command(
+        executable.into(),
+        args.iter().map(OsString::from).collect(),
         PathBuf::from("/tmp"),
-        env,
-        PROBE_TIMEOUT,
+        env.clone(),
+        timeout,
         PROBE_MAX_OUTPUT_BYTES,
     )
     .await
-    else {
+    .ok()
+}
+
+async fn probe_version(executable: &str, env: &BTreeMap<String, OsString>) -> Option<String> {
+    let (code, line) = probe_first_line(executable, &["--version"], env).await;
+    (code == 0 && !line.is_empty()).then_some(line)
+}
+
+async fn probe_first_line(
+    executable: &str,
+    args: &[&str],
+    env: &BTreeMap<String, OsString>,
+) -> (i32, String) {
+    let Some((code, stdout, stderr)) = run_probe(executable, args, env, PROBE_TIMEOUT).await else {
         return (-1, String::new());
     };
-
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    );
-    let first = combined
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
+    let first = stdout
         .lines()
+        .chain(stderr.lines())
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or("");
+        .unwrap_or_default();
     (code, truncate_prefix_chars(first, PROBE_LINE_MAX_CHARS))
 }
 
 async fn probe_claude_auth_status(
     executable: &str,
-    configured_excluded_root: Option<&Path>,
-    home_override: Option<&Path>,
+    env: &BTreeMap<String, OsString>,
 ) -> (CliLoginState, String) {
-    let env = build_probe_env(configured_excluded_root, home_override);
-    let arg_vec = vec![
-        OsString::from("auth"),
-        OsString::from("status"),
-        OsString::from("--json"),
-    ];
-    let Ok((code, stdout, _stderr)) = run_isolated_probe_command(
-        PathBuf::from(executable),
-        arg_vec,
-        PathBuf::from("/tmp"),
+    match run_probe(
+        executable,
+        &["auth", "status", "--json"],
         env,
         PROBE_TIMEOUT,
-        PROBE_MAX_OUTPUT_BYTES,
     )
     .await
-    else {
-        return (
+    {
+        Some((code, stdout, _)) => parse_claude_auth_status(code, &stdout),
+        None => (
             CliLoginState::Unknown,
             "claude auth status probe failed or timed out".to_owned(),
-        );
-    };
-    parse_claude_auth_status(code, &stdout)
+        ),
+    }
 }
 
 fn parse_claude_auth_status(exit_code: i32, stdout: &[u8]) -> (CliLoginState, String) {
-    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(stdout) {
-        if let Some(logged_in) = map.get("loggedIn").and_then(Value::as_bool) {
-            let auth_method = non_empty_str_field(&map, "authMethod");
-            if !logged_in {
-                let detail = match auth_method {
-                    Some(method) => format!("Not logged in to Claude Code ({method})"),
-                    None => "Not logged in to Claude Code (run `claude auth login`)".to_owned(),
-                };
-                return (
-                    CliLoginState::LoggedOut,
-                    truncate_prefix_chars(&detail, PROBE_LINE_MAX_CHARS),
-                );
-            }
-            let subscription = non_empty_str_field(&map, "subscriptionType");
-            let plan_tier = non_empty_str_field(&map, "planTier");
-            let plan_summary = match (subscription, plan_tier) {
+    let Ok(status @ Value::Object(_)) = serde_json::from_slice::<Value>(stdout) else {
+        return if exit_code == 0 {
+            (
+                CliLoginState::Unknown,
+                "claude auth status returned non-JSON output".to_owned(),
+            )
+        } else {
+            (
+                CliLoginState::LoggedOut,
+                format!("claude auth status exited with code {exit_code}"),
+            )
+        };
+    };
+    let field = |key| {
+        status
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let auth_method = field("authMethod");
+    let (login_state, detail) = match status.get("loggedIn").and_then(Value::as_bool) {
+        None => (
+            CliLoginState::Unknown,
+            "claude auth status returned unrecognized JSON".to_owned(),
+        ),
+        Some(false) => (
+            CliLoginState::LoggedOut,
+            match auth_method {
+                Some(method) => format!("Not logged in to Claude Code ({method})"),
+                None => "Not logged in to Claude Code (run `claude auth login`)".to_owned(),
+            },
+        ),
+        Some(true) => {
+            let plan = match (field("subscriptionType"), field("planTier")) {
                 (Some(sub), Some(tier)) if !sub.eq_ignore_ascii_case(tier) => {
                     Some(format!("{sub} / {tier}"))
                 }
-                (Some(sub), _) => Some(sub.to_owned()),
-                (None, Some(tier)) => Some(tier.to_owned()),
-                (None, None) => None,
+                (sub, tier) => sub.or(tier).map(str::to_owned),
             };
-            let detail = match (auth_method, plan_summary) {
+            let detail = match (auth_method, plan) {
                 (Some(method), Some(plan)) => format!("Logged in via {method} ({plan})"),
                 (Some(method), None) => format!("Logged in via {method}"),
                 (None, Some(plan)) => format!("Logged in ({plan})"),
                 (None, None) => "Logged in to Claude Code".to_owned(),
             };
-            return (
-                CliLoginState::LoggedIn,
-                truncate_prefix_chars(&detail, PROBE_LINE_MAX_CHARS),
-            );
+            (CliLoginState::LoggedIn, detail)
         }
-        return (
-            CliLoginState::Unknown,
-            "claude auth status returned unrecognized JSON".to_owned(),
-        );
-    }
-    if exit_code == 0 {
-        (
-            CliLoginState::Unknown,
-            "claude auth status returned non-JSON output".to_owned(),
-        )
-    } else {
-        (
-            CliLoginState::LoggedOut,
-            format!("claude auth status exited with code {exit_code}"),
-        )
-    }
-}
-
-fn non_empty_str_field<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
-    map.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-async fn resolve_login_shell_paths_async(
-    configured_excluded_root: Option<&Path>,
-    home_override: Option<&Path>,
-) -> BTreeMap<String, PathBuf> {
-    let Some(shell) = detect_user_login_shell() else {
-        return BTreeMap::new();
     };
-    let env = build_probe_env(configured_excluded_root, home_override);
-    let args = vec![
-        OsString::from("-lic"),
-        OsString::from("command -v agy antigravity codex claude"),
-    ];
-    let Ok((_code, stdout, _stderr)) = run_isolated_probe_command(
-        shell,
-        args,
-        PathBuf::from("/tmp"),
-        env,
-        LOGIN_SHELL_TIMEOUT,
-        PROBE_MAX_OUTPUT_BYTES,
+    (
+        login_state,
+        truncate_prefix_chars(&detail, PROBE_LINE_MAX_CHARS),
     )
-    .await
-    else {
-        return BTreeMap::new();
-    };
-    parse_login_shell_output(&stdout, configured_excluded_root)
 }
 
-fn resolve_login_shell_paths_blocking(
+async fn resolve_login_shell_paths(
+    env: &BTreeMap<String, OsString>,
     configured_excluded_root: Option<&Path>,
-    home_override: Option<&Path>,
-) -> BTreeMap<String, PathBuf> {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return resolve_login_shell_paths_sync(configured_excluded_root, home_override);
-    };
-    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-        tokio::task::block_in_place(|| {
-            handle.block_on(resolve_login_shell_paths_async(
-                configured_excluded_root,
-                home_override,
-            ))
-        })
-    } else {
-        resolve_login_shell_paths_sync(configured_excluded_root, home_override)
-    }
-}
-
-fn resolve_login_shell_paths_sync(
-    configured_excluded_root: Option<&Path>,
-    home_override: Option<&Path>,
 ) -> BTreeMap<String, PathBuf> {
     let Some(shell) = detect_user_login_shell() else {
         return BTreeMap::new();
     };
-    let env = build_probe_env(configured_excluded_root, home_override);
-    let Ok(output) = std::process::Command::new(shell)
-        .args(["-lic", "command -v agy antigravity codex claude"])
-        .current_dir("/tmp")
-        .env_clear()
-        .envs(env)
-        .stdin(std::process::Stdio::null())
-        .output()
-    else {
-        return BTreeMap::new();
-    };
-    parse_login_shell_output(&output.stdout, configured_excluded_root)
+    let args = ["-lic", "command -v agy antigravity codex claude"];
+    match run_probe(shell, &args, env, LOGIN_SHELL_TIMEOUT).await {
+        Some((_, stdout, _)) => parse_login_shell_output(&stdout, configured_excluded_root),
+        None => BTreeMap::new(),
+    }
 }
 
 fn detect_user_login_shell() -> Option<PathBuf> {
-    let raw = std::env::var_os("SHELL")
-        .and_then(|s| s.into_string().ok())
-        .unwrap_or_default();
-    let trimmed = raw.trim();
-    let shell_path = if trimmed.starts_with('/') && Path::new(trimmed).is_file() {
-        PathBuf::from(trimmed)
-    } else {
-        PathBuf::from("/bin/zsh")
-    };
-    shell_path.is_file().then_some(shell_path)
+    std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|shell| shell.is_absolute() && shell.is_file())
+        .or_else(|| Some(PathBuf::from("/bin/zsh")).filter(|shell| shell.is_file()))
 }
 
 fn parse_login_shell_output(
@@ -586,16 +453,14 @@ pub(crate) fn build_probe_env(
         home_override,
         configured_excluded_root,
     );
-    // Preserve standard CLI search directories in PATH for probe child execution.
-    let current_path = env
+    // Keep the standard CLI directories searchable for the probe child.
+    let mut entries: Vec<PathBuf> = env
         .get("PATH")
-        .cloned()
-        .unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut entries: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
-    for sys_dir in SYSTEM_CLI_DIRECTORIES {
-        let pb = PathBuf::from(sys_dir);
-        if !entries.contains(&pb) {
-            entries.push(pb);
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
+    for sys_dir in SYSTEM_CLI_DIRECTORIES.map(PathBuf::from) {
+        if !entries.contains(&sys_dir) {
+            entries.push(sys_dir);
         }
     }
     if let Ok(joined) = std::env::join_paths(entries) {
@@ -614,6 +479,7 @@ pub(crate) fn epoch_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -621,24 +487,23 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    fn write_script(path: &Path, body: &str) -> std::io::Result<()> {
+        fs::write(path, body)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    }
+
     #[test]
     fn collect_cli_candidates_discovers_and_deduplicates_without_excluded_entries() -> TestResult {
         let dir = TempIsolatedCwd::new("heterarchy-disc-test-")?;
         let excluded_dir = dir.path().join("excluded-build");
         fs::create_dir_all(&excluded_dir)?;
         let excluded_codex = excluded_dir.join("codex");
-        fs::write(&excluded_codex, "#!/bin/sh\necho excluded\n")?;
-        let mut excl_perms = fs::metadata(&excluded_codex)?.permissions();
-        excl_perms.set_mode(0o755);
-        fs::set_permissions(&excluded_codex, excl_perms)?;
+        write_script(&excluded_codex, "#!/bin/sh\necho excluded\n")?;
 
         let bin_dir = dir.path().join("bin");
         fs::create_dir_all(&bin_dir)?;
         let mock_codex = bin_dir.join("codex");
-        fs::write(&mock_codex, "#!/bin/sh\necho codex 1.0.0\n")?;
-        let mut perms = fs::metadata(&mock_codex)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_codex, perms)?;
+        write_script(&mock_codex, "#!/bin/sh\necho codex 1.0.0\n")?;
 
         let path_val = format!(
             "{}:{}",
@@ -681,32 +546,23 @@ mod tests {
     async fn inspect_cli_settings_probes_configured_codex_and_skips_executing_agy() -> TestResult {
         let dir = TempIsolatedCwd::new("heterarchy-settings-test-")?;
         let mock_codex = dir.path().join("mock-codex");
-        fs::write(
+        write_script(
             &mock_codex,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.9.1'; exit 0; fi\nif [ \"$1\" = \"login\" ] && [ \"$2\" = \"status\" ]; then echo 'Logged in as test@example.com'; exit 0; fi\nexit 1\n",
         )?;
-        let mut p1 = fs::metadata(&mock_codex)?.permissions();
-        p1.set_mode(0o755);
-        fs::set_permissions(&mock_codex, p1)?;
 
         let marker_file = dir.path().join("agy-executed-marker");
         let mock_agy = dir.path().join("mock-agy");
-        fs::write(
+        write_script(
             &mock_agy,
-            format!("#!/bin/sh\ntouch \"{}\"\n", marker_file.display()),
+            &format!("#!/bin/sh\ntouch \"{}\"\n", marker_file.display()),
         )?;
-        let mut p2 = fs::metadata(&mock_agy)?.permissions();
-        p2.set_mode(0o755);
-        fs::set_permissions(&mock_agy, p2)?;
 
         let mock_claude = dir.path().join("mock-claude");
-        fs::write(
+        write_script(
             &mock_claude,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.333 (Claude Code)'; exit 0; fi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\",\"planTier\":\"max_20x\",\"email\":\"secret@example.com\",\"orgId\":\"org-secret\"}'; exit 0; fi\nexit 1\n",
         )?;
-        let mut p3 = fs::metadata(&mock_claude)?.permissions();
-        p3.set_mode(0o755);
-        fs::set_permissions(&mock_claude, p3)?;
 
         let resp = inspect_cli_settings_with_excluded(
             CliPathOverrideState::Valid(mock_codex.to_str().ok_or("utf8")?.to_owned()),

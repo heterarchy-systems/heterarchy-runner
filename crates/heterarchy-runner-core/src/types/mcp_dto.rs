@@ -6,6 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::REDACTED_SECRET_PLACEHOLDER;
+use crate::mcp_acl::is_forbidden_gateway_admin_mcp_url;
 
 /// Return whether `url` starts with an ASCII case-insensitive `https://` scheme.
 #[must_use]
@@ -21,6 +22,15 @@ pub(crate) fn is_https_url(url: &str) -> bool {
 pub enum McpAccessClass {
     ReadOnly,
     WriteCapable,
+}
+
+impl McpAccessClass {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WriteCapable => "write_capable",
+        }
+    }
 }
 
 /// Access classification pinned onto an individual MCP tool.
@@ -68,13 +78,6 @@ pub enum McpScope {
     Workspace,
 }
 
-/// Borrowed visibility view pairing [`McpScope`] with its bound workspace allowlist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpVisibilityScope<'a> {
-    Global,
-    Workspace(&'a [String]),
-}
-
 impl McpScope {
     /// Canonical lowercase wire name.
     #[must_use]
@@ -100,6 +103,17 @@ pub enum McpTransportConfig {
     StreamableHttp {
         url: String,
     },
+}
+
+impl McpTransportConfig {
+    /// Return the wire tag of this transport.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Stdio { .. } => "stdio",
+            Self::StreamableHttp { .. } => "streamable_http",
+        }
+    }
 }
 
 impl fmt::Debug for McpTransportConfig {
@@ -132,7 +146,7 @@ const fn default_true() -> bool {
 /// One pre-registered MCP server managed by Runner's unified MCP hub.
 /// Unknown fields are rejected via `#[serde(flatten)]` delegating remaining
 /// keys to [`McpTransportConfig`], which enforces `deny_unknown_fields`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerRegistration {
     pub server_id: String,
     #[serde(flatten)]
@@ -146,21 +160,6 @@ pub struct McpServerRegistration {
     pub workspace_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_tools: Vec<PinnedMcpTool>,
-}
-
-impl fmt::Debug for McpServerRegistration {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("McpServerRegistration")
-            .field("server_id", &self.server_id)
-            .field("transport", &self.transport)
-            .field("access_class", &self.access_class)
-            .field("enabled", &self.enabled)
-            .field("scope", &self.scope)
-            .field("workspace_ids", &self.workspace_ids)
-            .field("pinned_tools", &self.pinned_tools)
-            .finish()
-    }
 }
 
 pub(crate) struct Fnv1a128(u128);
@@ -198,28 +197,13 @@ impl McpServerRegistration {
     /// Return a copy with all `stdio` env secret values masked as `"[REDACTED]"`.
     #[must_use]
     pub fn redacted(&self) -> Self {
-        let transport = match &self.transport {
-            McpTransportConfig::Stdio { command, args, env } => McpTransportConfig::Stdio {
-                command: command.clone(),
-                args: args.clone(),
-                env: env
-                    .keys()
-                    .map(|k| (k.clone(), REDACTED_SECRET_PLACEHOLDER.to_owned()))
-                    .collect(),
-            },
-            McpTransportConfig::StreamableHttp { url } => {
-                McpTransportConfig::StreamableHttp { url: url.clone() }
+        let mut copy = self.clone();
+        if let McpTransportConfig::Stdio { env, .. } = &mut copy.transport {
+            for value in env.values_mut() {
+                REDACTED_SECRET_PLACEHOLDER.clone_into(value);
             }
-        };
-        Self {
-            server_id: self.server_id.clone(),
-            transport,
-            access_class: self.access_class,
-            enabled: self.enabled,
-            scope: self.scope,
-            workspace_ids: self.workspace_ids.clone(),
-            pinned_tools: self.pinned_tools.clone(),
         }
+        copy
     }
 
     /// Return whether this registration uses a direct remote `https://` endpoint
@@ -232,10 +216,13 @@ impl McpServerRegistration {
         )
     }
 
-    /// Return whether this registration is routed through `RunnerMcpHub`'s loopback bridge.
+    /// Return whether this registration points at the Gateway's own control MCP.
     #[must_use]
-    pub fn is_bridged_transport(&self) -> bool {
-        !self.is_https_transport()
+    pub fn targets_gateway_admin(&self) -> bool {
+        matches!(
+            &self.transport,
+            McpTransportConfig::StreamableHttp { url } if is_forbidden_gateway_admin_mcp_url(url)
+        )
     }
 
     /// Return whether at least one tool on this registration is pinned with `READ` access.
@@ -246,29 +233,19 @@ impl McpServerRegistration {
             .any(|pin| pin.access == McpToolAccess::Read)
     }
 
-    /// Return the typed visibility scope view pairing `scope` and `workspace_ids`.
-    #[must_use]
-    pub fn visibility_scope(&self) -> McpVisibilityScope<'_> {
-        match self.scope {
-            McpScope::Global => McpVisibilityScope::Global,
-            McpScope::Workspace => McpVisibilityScope::Workspace(&self.workspace_ids),
-        }
-    }
-
     /// Return whether this registration is eligible to mount for `workspace_id`.
     #[must_use]
     pub fn matches_workspace(&self, workspace_id: Option<&str>) -> bool {
-        match self.visibility_scope() {
-            McpVisibilityScope::Global => true,
-            McpVisibilityScope::Workspace(workspace_ids) => {
-                let Some(trimmed) = workspace_id.map(str::trim).filter(|raw| !raw.is_empty())
-                else {
-                    return false;
-                };
-                workspace_ids
-                    .iter()
-                    .any(|id| id.trim().eq_ignore_ascii_case(trimmed))
-            }
+        match self.scope {
+            McpScope::Global => true,
+            McpScope::Workspace => workspace_id
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .is_some_and(|wanted| {
+                    self.workspace_ids
+                        .iter()
+                        .any(|id| id.trim().eq_ignore_ascii_case(wanted))
+                }),
         }
     }
 
@@ -288,13 +265,7 @@ impl McpServerRegistration {
     pub fn config_fingerprint(&self) -> String {
         let mut hasher = Fnv1a128::new();
         hasher.update_field("id", &self.server_id);
-        hasher.update_field(
-            "access",
-            match self.access_class {
-                McpAccessClass::ReadOnly => "read_only",
-                McpAccessClass::WriteCapable => "write_capable",
-            },
-        );
+        hasher.update_field("access", self.access_class.as_str());
         hasher.update_field("enabled", if self.enabled { "1" } else { "0" });
         hasher.update_field("scope", self.scope.as_str());
         let canonical_workspace_ids: BTreeSet<String> = self
@@ -306,9 +277,9 @@ impl McpServerRegistration {
         for workspace_id in canonical_workspace_ids {
             hasher.update_field("ws_id", &workspace_id);
         }
+        hasher.update_field("transport", self.transport.label());
         match &self.transport {
             McpTransportConfig::Stdio { command, args, env } => {
-                hasher.update_field("transport", "stdio");
                 hasher.update_field("command", command);
                 for arg in args {
                     hasher.update_field("arg", arg);
@@ -319,7 +290,6 @@ impl McpServerRegistration {
                 }
             }
             McpTransportConfig::StreamableHttp { url } => {
-                hasher.update_field("transport", "streamable_http");
                 hasher.update_field("url", url);
             }
         }
@@ -355,45 +325,6 @@ pub struct McpMountPolicy {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_acl_digest: Option<String>,
-}
-
-/// Validated server selection mode lowered from [`McpMountPolicy`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum McpServerSelection {
-    AutoScoped,
-    Explicit(Vec<String>),
-}
-
-/// Validated access confinement policy lowered from [`McpMountPolicy`] and request context.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum McpAccessPolicy {
-    ReadOnly,
-    AllowWrite { role: String },
-}
-
-impl McpAccessPolicy {
-    /// Return whether tools must remain strictly read-only.
-    #[must_use]
-    pub const fn is_read_only(&self) -> bool {
-        matches!(self, Self::ReadOnly)
-    }
-
-    /// Return the canonical role label for capability claims and ACL checks.
-    #[must_use]
-    pub fn role_str(&self) -> &str {
-        match self {
-            Self::ReadOnly => "read_only",
-            Self::AllowWrite { role } => role.as_str(),
-        }
-    }
-}
-
-/// Lowered, validated MCP mount policy eliminating mutually exclusive wire fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedMcpMountPolicy {
-    pub selection: McpServerSelection,
-    pub access_policy: McpAccessPolicy,
-    pub expected_tool_acl_digest: Option<String>,
 }
 
 /// Authoritative Runner-verified MCP isolation tuple carried into warm session keys.
@@ -550,12 +481,8 @@ pub fn compute_mcp_tool_acl_digest(
         buf.extend_from_slice(server_id.as_bytes());
         buf.push(b'\n');
         if let Some(reg) = registrations.iter().find(|r| r.server_id == server_id) {
-            let access_str = match reg.access_class {
-                McpAccessClass::ReadOnly => "read_only",
-                McpAccessClass::WriteCapable => "write_capable",
-            };
             buf.extend_from_slice(b"cls=");
-            buf.extend_from_slice(access_str.as_bytes());
+            buf.extend_from_slice(reg.access_class.as_str().as_bytes());
             buf.push(b'\n');
             let mut pins: Vec<&PinnedMcpTool> = reg.pinned_tools.iter().collect();
             pins.sort_by(|a, b| a.tool_name.cmp(&b.tool_name));
@@ -570,5 +497,5 @@ pub fn compute_mcp_tool_acl_digest(
             }
         }
     }
-    crate::mcp_acl::sha256_hex(&buf)
+    crate::crypto::sha256_hex(&buf)
 }

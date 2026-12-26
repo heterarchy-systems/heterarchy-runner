@@ -4,9 +4,6 @@ mod cli_config;
 mod mcp;
 mod runs;
 
-#[cfg(test)]
-mod tests;
-
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderName};
@@ -15,8 +12,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use heterarchy_runner_core::{
-    ErrorEnvelope, HealthResponse, is_canonical_loopback_host, parse_authority_host_port,
-    validate_run_id,
+    CliConfig, ErrorEnvelope, HealthResponse, is_canonical_loopback_host,
+    parse_authority_host_port, validate_run_id,
 };
 
 use self::cli_config::{get_cli_config, get_cli_quotas, get_cli_settings, put_cli_config};
@@ -30,14 +27,16 @@ use self::runs::{
 };
 use crate::state::{BackendError, RunnerState};
 
-pub use self::cli_config::CliPathQuery;
-
 const CONFIG_BODY_LIMIT_BYTES: usize = 64 * 1024;
 const RUN_BODY_LIMIT_BYTES: usize = 1536 * 1024;
 const MCP_BRIDGE_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
-const SEC_FETCH_SITE_HEADER: HeaderName = HeaderName::from_static("sec-fetch-site");
-const SEC_FETCH_MODE_HEADER: HeaderName = HeaderName::from_static("sec-fetch-mode");
-const SEC_FETCH_DEST_HEADER: HeaderName = HeaderName::from_static("sec-fetch-dest");
+/// Headers only a browser sends; no Runner client is a web page.
+const BROWSER_HEADERS: [HeaderName; 4] = [
+    header::ORIGIN,
+    HeaderName::from_static("sec-fetch-site"),
+    HeaderName::from_static("sec-fetch-mode"),
+    HeaderName::from_static("sec-fetch-dest"),
+];
 
 /// Construct the complete Axum router with bounded body limits and shared state.
 pub fn build_router(state: RunnerState) -> Router {
@@ -102,10 +101,9 @@ async fn enforce_local_request_guard(
     next: Next,
 ) -> Response {
     let headers = request.headers();
-    if headers.contains_key(header::ORIGIN)
-        || headers.contains_key(&SEC_FETCH_SITE_HEADER)
-        || headers.contains_key(&SEC_FETCH_MODE_HEADER)
-        || headers.contains_key(&SEC_FETCH_DEST_HEADER)
+    if BROWSER_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(name))
     {
         return error_envelope(
             StatusCode::FORBIDDEN,
@@ -114,14 +112,13 @@ async fn enforce_local_request_guard(
         )
         .into_response();
     }
-
     if !state.allow_non_loopback() {
-        let mut host_iter = headers.get_all(header::HOST).iter();
-        let host_valid = match (host_iter.next(), host_iter.next()) {
-            (Some(first_host), None) => first_host.to_str().is_ok_and(is_loopback_host_header),
-            _ => false,
-        };
-        if !host_valid {
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let is_single_loopback_host = hosts
+            .next()
+            .is_some_and(|host| host.to_str().is_ok_and(is_loopback_host_header))
+            && hosts.next().is_none();
+        if !is_single_loopback_host {
             return error_envelope(
                 StatusCode::FORBIDDEN,
                 "NON_LOOPBACK_HOST_REJECTED",
@@ -130,7 +127,6 @@ async fn enforce_local_request_guard(
             .into_response();
         }
     }
-
     next.run(request).await
 }
 
@@ -151,7 +147,7 @@ async fn get_healthz(State(state): State<RunnerState>) -> Json<HealthResponse> {
     })
 }
 
-pub(super) type RouteError = (StatusCode, Json<ErrorEnvelope>);
+type RouteError = (StatusCode, Json<ErrorEnvelope>);
 
 fn state_unavailable_error(error: &BackendError) -> RouteError {
     error_envelope(
@@ -161,11 +157,7 @@ fn state_unavailable_error(error: &BackendError) -> RouteError {
     )
 }
 
-fn error_envelope(
-    status: StatusCode,
-    code: &str,
-    message: impl Into<String>,
-) -> (StatusCode, Json<ErrorEnvelope>) {
+fn error_envelope(status: StatusCode, code: &str, message: impl Into<String>) -> RouteError {
     (
         status,
         Json(ErrorEnvelope {
@@ -175,7 +167,17 @@ fn error_envelope(
     )
 }
 
-fn validate_route_run_id(run_id: &str) -> Result<(), (StatusCode, Json<ErrorEnvelope>)> {
+fn invalid_run_request(message: impl Into<String>) -> RouteError {
+    error_envelope(StatusCode::BAD_REQUEST, "INVALID_RUN_REQUEST", message)
+}
+
+fn load_cli_config(state: &RunnerState) -> Result<CliConfig, RouteError> {
+    state
+        .cli_config()
+        .map_err(|err| state_unavailable_error(&err))
+}
+
+fn validate_route_run_id(run_id: &str) -> Result<(), RouteError> {
     validate_run_id(run_id).map_err(|error| {
         error_envelope(StatusCode::BAD_REQUEST, "INVALID_RUN_ID", error.to_string())
     })

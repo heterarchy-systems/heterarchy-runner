@@ -7,14 +7,14 @@ pub(super) use usage::UsageReceiptAccumulator;
 
 use serde_json::{Map, Value};
 
-use crate::quota::parse_rfc3339_unix_sec;
+use super::{AUTH_MARKERS, ROUTE_MARKERS, contains_any, is_timeout_diagnostic};
+use crate::rfc3339::{MAX_RESET_TIMESTAMP_SEC, parse_rfc3339_unix_sec};
 use crate::types::{CliErrorCode, CliRateLimitDetail, ExecutionStatus, truncate_prefix_chars};
 
 const MAX_WINDOW_KIND_CHARS: usize = 64;
-const MAX_RESET_TIMESTAMP_SEC: i64 = 253_402_300_799;
 const MILLIS_EPOCH_THRESHOLD: i64 = 1_000_000_000_000;
 
-const QUOTA_EXHAUSTED_MARKERS: [&str; 21] = [
+const QUOTA_EXHAUSTED_MARKERS: [&str; 23] = [
     "usage_limit_reached",
     "usage limit",
     "quota_exhausted",
@@ -36,6 +36,8 @@ const QUOTA_EXHAUSTED_MARKERS: [&str; 21] = [
     "plan limit",
     "hit your limit",
     "reached your limit",
+    "limit reached",
+    "exceeded your current quota",
 ];
 
 const RATE_LIMIT_MARKERS: [&str; 12] = [
@@ -72,35 +74,13 @@ const RATE_LIMIT_CODES: [&str; 6] = [
     "overloaded_error",
 ];
 
-/// Identify quota-exhaustion errors (usage/plan/credit/window exhaustion) from diagnostics.
-#[must_use]
-pub fn is_quota_exhausted_diagnostic(diagnostic: Option<&str>) -> bool {
-    let Some(text) = diagnostic else {
-        return false;
-    };
-    let lowered = text.to_ascii_lowercase();
-    if QUOTA_EXHAUSTED_MARKERS
-        .iter()
-        .any(|marker| lowered.contains(marker))
-    {
-        return true;
-    }
-    lowered.contains("limit reached")
-        || lowered.contains("exceeded your current quota")
+fn is_quota_exhausted_text(lowered: &str) -> bool {
+    contains_any(lowered, &QUOTA_EXHAUSTED_MARKERS)
         || (lowered.contains("resource_exhausted") && lowered.contains("quota"))
 }
 
-/// Identify HTTP 429 or transient rate-limiting errors from diagnostics.
-#[must_use]
-pub fn is_rate_limited_diagnostic(diagnostic: Option<&str>) -> bool {
-    let Some(text) = diagnostic else {
-        return false;
-    };
-    let lowered = text.to_ascii_lowercase();
-    RATE_LIMIT_MARKERS
-        .iter()
-        .any(|marker| lowered.contains(marker))
-        || contains_http_status_token(&lowered, "429")
+fn is_rate_limited_text(lowered: &str) -> bool {
+    contains_any(lowered, &RATE_LIMIT_MARKERS) || contains_http_status_token(lowered, "429")
 }
 
 /// Structured rate-limit vs quota-exhaustion classification from provider JSONL streams.
@@ -117,29 +97,27 @@ pub(crate) fn classify_failure_detailed(
     diagnostic: Option<&str>,
     structured_kind: Option<ObservedRateLimitKind>,
 ) -> (ExecutionStatus, CliErrorCode) {
-    if super::is_auth_diagnostic(diagnostic) {
-        return (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired);
-    }
-    if structured_kind == Some(ObservedRateLimitKind::QuotaExhausted)
-        || is_quota_exhausted_diagnostic(diagnostic)
+    let lowered = diagnostic.unwrap_or_default().to_ascii_lowercase();
+    if contains_any(&lowered, &AUTH_MARKERS) {
+        (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired)
+    } else if structured_kind == Some(ObservedRateLimitKind::QuotaExhausted)
+        || is_quota_exhausted_text(&lowered)
     {
-        return (
+        (
             ExecutionStatus::Unavailable,
             CliErrorCode::CliQuotaExhausted,
-        );
-    }
-    if structured_kind == Some(ObservedRateLimitKind::RateLimited)
-        || is_rate_limited_diagnostic(diagnostic)
+        )
+    } else if structured_kind == Some(ObservedRateLimitKind::RateLimited)
+        || is_rate_limited_text(&lowered)
     {
-        return (ExecutionStatus::Unavailable, CliErrorCode::CliRateLimited);
+        (ExecutionStatus::Unavailable, CliErrorCode::CliRateLimited)
+    } else if contains_any(&lowered, &ROUTE_MARKERS) {
+        (ExecutionStatus::Failed, CliErrorCode::CliRouteUnavailable)
+    } else if is_timeout_diagnostic(diagnostic) {
+        (ExecutionStatus::Failed, CliErrorCode::CliTimeout)
+    } else {
+        (ExecutionStatus::Failed, CliErrorCode::CliFailed)
     }
-    if super::is_route_diagnostic(diagnostic) {
-        return (ExecutionStatus::Failed, CliErrorCode::CliRouteUnavailable);
-    }
-    if super::is_timeout_diagnostic(diagnostic) {
-        return (ExecutionStatus::Failed, CliErrorCode::CliTimeout);
-    }
-    (ExecutionStatus::Failed, CliErrorCode::CliFailed)
 }
 
 /// Classify a CLI failure and resolve any accompanying rate-limit detail from
@@ -168,23 +146,18 @@ pub(crate) fn resolve_cli_failure(
 /// Combine JSON-extracted rate-limit fields with textual fallback extracted
 /// from stderr / diagnostic messages.
 #[must_use]
-pub fn merge_rate_limit_details(
+fn merge_rate_limit_details(
     primary: Option<CliRateLimitDetail>,
     fallback: Option<CliRateLimitDetail>,
 ) -> Option<CliRateLimitDetail> {
-    match (primary, fallback) {
-        (None, None) => None,
-        (Some(p), None) => (!p.is_empty()).then_some(p),
-        (None, Some(f)) => (!f.is_empty()).then_some(f),
-        (Some(p), Some(f)) => {
-            let merged = CliRateLimitDetail {
-                retry_after_sec: p.retry_after_sec.or(f.retry_after_sec),
-                resets_at_sec: p.resets_at_sec.or(f.resets_at_sec),
-                window_kind: p.window_kind.or(f.window_kind),
-            };
-            (!merged.is_empty()).then_some(merged)
-        }
-    }
+    let primary = primary.unwrap_or_default();
+    let fallback = fallback.unwrap_or_default();
+    let merged = CliRateLimitDetail {
+        retry_after_sec: primary.retry_after_sec.or(fallback.retry_after_sec),
+        resets_at_sec: primary.resets_at_sec.or(fallback.resets_at_sec),
+        window_kind: primary.window_kind.or(fallback.window_kind),
+    };
+    (!merged.is_empty()).then_some(merged)
 }
 
 /// Structured rate-limit signal observed from one JSONL event object.
@@ -197,17 +170,9 @@ pub(super) struct ObservedRateLimitSignal {
 impl ObservedRateLimitSignal {
     pub(super) fn merge(&mut self, other: Self) {
         self.detail = merge_rate_limit_details(other.detail, self.detail.take());
-        self.kind = match (self.kind, other.kind) {
-            (Some(ObservedRateLimitKind::QuotaExhausted), _)
-            | (_, Some(ObservedRateLimitKind::QuotaExhausted)) => {
-                Some(ObservedRateLimitKind::QuotaExhausted)
-            }
-            (Some(ObservedRateLimitKind::RateLimited), _)
-            | (_, Some(ObservedRateLimitKind::RateLimited)) => {
-                Some(ObservedRateLimitKind::RateLimited)
-            }
-            (None, None) => None,
-        };
+        if let Some(kind) = other.kind {
+            self.set_kind(kind);
+        }
     }
 
     fn set_kind(&mut self, next: ObservedRateLimitKind) {
@@ -239,7 +204,7 @@ pub(super) fn observe_rate_limit_json(obj: &Map<String, Value>) -> ObservedRateL
             } else {
                 signal.set_kind(ObservedRateLimitKind::RateLimited);
             }
-            signal.detail = merge_rate_limit_details(detail, signal.detail);
+            signal.detail = detail;
         }
         return signal;
     }
@@ -251,9 +216,10 @@ pub(super) fn observe_rate_limit_json(obj: &Map<String, Value>) -> ObservedRateL
         .and_then(Value::as_object)
         .or_else(|| nested_error.and_then(|e| e.get("details").and_then(Value::as_object)));
 
-    for candidate in [Some(obj), nested_error, nested_result, nested_details]
-        .into_iter()
-        .flatten()
+    for candidate in std::iter::once(obj)
+        .chain(nested_error)
+        .chain(nested_result)
+        .chain(nested_details)
     {
         if let Some(code) = super::string_field(candidate, &["code", "error_code", "type"]) {
             let lowered = code.to_ascii_lowercase();
@@ -280,7 +246,7 @@ pub(super) fn observe_rate_limit_json(obj: &Map<String, Value>) -> ObservedRateL
 
 /// Extract rate-limit timing and window metadata from raw diagnostic text.
 #[must_use]
-pub fn extract_rate_limit_detail_from_text(diagnostic: Option<&str>) -> Option<CliRateLimitDetail> {
+fn extract_rate_limit_detail_from_text(diagnostic: Option<&str>) -> Option<CliRateLimitDetail> {
     let text = diagnostic?.trim();
     if text.is_empty() {
         return None;
@@ -343,27 +309,25 @@ fn extract_rate_limit_fields(obj: &Map<String, Value>) -> Option<CliRateLimitDet
 
 fn is_quota_window_kind(kind: &str) -> bool {
     let lowered = kind.to_ascii_lowercase();
-    lowered.contains("five_hour")
-        || lowered.contains("5h")
-        || lowered.contains("seven_day")
-        || lowered.contains("weekly")
-        || lowered.contains("daily")
-        || lowered.contains("monthly")
-        || lowered.contains("session")
-        || lowered.contains("overage")
-        || lowered.contains("quota")
+    contains_any(
+        &lowered,
+        &[
+            "five_hour",
+            "5h",
+            "seven_day",
+            "weekly",
+            "daily",
+            "monthly",
+            "session",
+            "overage",
+            "quota",
+        ],
+    )
 }
 
 fn extract_u64_seconds(obj: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
-    for key in keys {
-        let Some(val) = obj.get(*key) else {
-            continue;
-        };
-        if let Some(secs) = value_as_u64_seconds(val) {
-            return Some(secs);
-        }
-    }
-    None
+    keys.iter()
+        .find_map(|key| value_as_u64_seconds(obj.get(*key)?))
 }
 
 fn value_as_u64_seconds(val: &Value) -> Option<u64> {

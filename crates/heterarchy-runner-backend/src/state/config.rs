@@ -2,7 +2,9 @@
 
 use std::env::VarError;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::PathBuf;
+use std::str::FromStr;
 
 use heterarchy_runner_core::{
     ChildTimingConfig, DEFAULT_WARM_SESSION_IDLE_TTL_MS, RuntimeStateModeKind,
@@ -10,11 +12,14 @@ use heterarchy_runner_core::{
 };
 
 use super::{
-    BACKGROUND_ACQUIRE_TIMEOUT_MS_ENV, BackendError, DEFAULT_BACKGROUND_ACQUIRE_TIMEOUT_MS,
-    DEFAULT_INTERACTIVE_RESERVED_SLOTS, DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_WARM_SESSIONS,
-    DEFAULT_RUNNER_BIND_ADDR, INTERACTIVE_RESERVED_SLOTS_ENV, MAX_WARM_SESSIONS_ENV,
-    PER_PROVIDER_CAP_ENV, RUNNER_EPHEMERAL_STATE_ENV, RUNNER_STATE_DIR_ENV, WARM_IDLE_TTL_MS_ENV,
+    BackendError, DEFAULT_BACKGROUND_ACQUIRE_TIMEOUT_MS, DEFAULT_INTERACTIVE_RESERVED_SLOTS,
+    DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_WARM_SESSIONS, DEFAULT_RUNNER_BIND_ADDR,
 };
+
+const STATE_DIR_ENV: &str = "HETERARCHY_RUNNER_STATE_DIR";
+const EPHEMERAL_STATE_ENV: &str = "HETERARCHY_RUNNER_EPHEMERAL_STATE";
+const AT_LEAST_ZERO: &str = "must be an integer >= 0";
+const AT_LEAST_ONE: &str = "must be an integer >= 1";
 
 /// Explicit durability mode for `heterarchy-runner` local runtime state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,15 +37,6 @@ impl RuntimeStateMode {
         match self {
             Self::Persistent(_) => RuntimeStateModeKind::Persistent,
             Self::EphemeralInMemory => RuntimeStateModeKind::EphemeralInMemory,
-        }
-    }
-
-    /// Return the configured persistent directory path, if persistent.
-    #[must_use]
-    pub fn state_dir(&self) -> Option<&Path> {
-        match self {
-            Self::Persistent(path) => Some(path.as_path()),
-            Self::EphemeralInMemory => None,
         }
     }
 }
@@ -80,86 +76,45 @@ impl RunnerConfig {
             allow_non_loopback,
         )?;
 
-        let raw_state_dir = read_optional_env_utf8(RUNNER_STATE_DIR_ENV)?;
-        let ephemeral_state = parse_env_bool(RUNNER_EPHEMERAL_STATE_ENV)?;
-        config.state_mode = match (raw_state_dir, ephemeral_state) {
-            (Some(raw), true) => {
-                if !raw.trim().is_empty() {
-                    return Err(BackendError::InvalidConfigValue {
-                        env_var: RUNNER_EPHEMERAL_STATE_ENV,
-                        raw: "1".to_owned(),
-                        detail: "cannot be combined with HETERARCHY_RUNNER_STATE_DIR",
-                    });
-                }
-                tracing::warn!(
-                    "HETERARCHY_RUNNER_EPHEMERAL_STATE enabled; running in volatile in-memory state mode"
-                );
-                RuntimeStateMode::EphemeralInMemory
-            }
-            (Some(raw), false) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return Err(BackendError::InvalidConfigValue {
-                        env_var: RUNNER_STATE_DIR_ENV,
-                        raw,
-                        detail: "must be a non-empty absolute directory path",
-                    });
-                }
-                RuntimeStateMode::Persistent(PathBuf::from(trimmed))
-            }
-            (None, true) => {
-                tracing::warn!(
-                    "HETERARCHY_RUNNER_EPHEMERAL_STATE enabled; running in volatile in-memory state mode"
-                );
-                RuntimeStateMode::EphemeralInMemory
-            }
-            (None, false) => return Err(BackendError::MissingStateDir),
-        };
+        config.state_mode = state_mode_from_env()?;
 
         for env_var in [
             "HETERARCHY_EXCLUDED_BUILD_ROOT",
             "HETERARCHY_RUST_BUILD_ROOT",
         ] {
-            if let Some(raw_root) = read_optional_env_utf8(env_var)?
-                && !raw_root.trim().is_empty()
-                && parse_excluded_build_root(&raw_root).is_err()
+            if let Some(raw) = read_optional_env_utf8(env_var)?
+                && !raw.trim().is_empty()
+                && parse_excluded_build_root(&raw).is_err()
             {
                 return Err(BackendError::InvalidConfigValue {
                     env_var,
-                    raw: raw_root,
+                    raw,
                     detail: "must be an absolute path without NUL bytes",
                 });
             }
         }
 
-        if let Some(reserved) = parse_env_bounded(
-            INTERACTIVE_RESERVED_SLOTS_ENV,
-            0_usize,
-            "must be an integer >= 0",
+        if let Some(reserved) = parse_env_int(
+            "HETERARCHY_RUNNER_INTERACTIVE_RESERVED_SLOTS",
+            AT_LEAST_ZERO,
         )? {
             config.interactive_reserved_slots = reserved;
         }
-        if let Some(cap) =
-            parse_env_bounded(PER_PROVIDER_CAP_ENV, 1_usize, "must be an integer >= 1")?
-        {
-            config.per_provider_cap = Some(cap);
-        }
-        if let Some(wait_ms) = parse_env_bounded(
-            BACKGROUND_ACQUIRE_TIMEOUT_MS_ENV,
-            0_u64,
-            "must be an integer >= 0",
+        config.per_provider_cap =
+            parse_env_int("HETERARCHY_RUNNER_PER_PROVIDER_CAP", AT_LEAST_ONE)?
+                .map(NonZeroUsize::get);
+        if let Some(wait_ms) = parse_env_int(
+            "HETERARCHY_RUNNER_BACKGROUND_ACQUIRE_TIMEOUT_MS",
+            AT_LEAST_ZERO,
         )? {
             config.default_background_acquire_timeout_ms = wait_ms;
         }
-        if let Some(max_warm) =
-            parse_env_bounded(MAX_WARM_SESSIONS_ENV, 1_usize, "must be an integer >= 1")?
+        if let Some(max_warm) = parse_env_int("HETERARCHY_RUNNER_MAX_WARM_SESSIONS", AT_LEAST_ONE)?
         {
-            config.max_warm_sessions = max_warm;
+            config.max_warm_sessions = NonZeroUsize::get(max_warm);
         }
-        if let Some(ttl_ms) =
-            parse_env_bounded(WARM_IDLE_TTL_MS_ENV, 1_u64, "must be an integer >= 1")?
-        {
-            config.warm_session_idle_ttl_ms = ttl_ms;
+        if let Some(ttl_ms) = parse_env_int("HETERARCHY_RUNNER_WARM_IDLE_TTL_MS", AT_LEAST_ONE)? {
+            config.warm_session_idle_ttl_ms = NonZeroU64::get(ttl_ms);
         }
         Ok(config)
     }
@@ -176,33 +131,26 @@ impl RunnerConfig {
         raw_concurrency: Option<&str>,
         allow_non_loopback: bool,
     ) -> Result<Self, BackendError> {
-        let addr_str = raw_addr.unwrap_or(DEFAULT_RUNNER_BIND_ADDR);
+        let raw_addr = raw_addr.unwrap_or(DEFAULT_RUNNER_BIND_ADDR);
         let bind_addr: SocketAddr =
-            addr_str
+            raw_addr
                 .trim()
                 .parse()
                 .map_err(|err| BackendError::InvalidBindAddr {
-                    raw: addr_str.to_owned(),
+                    raw: raw_addr.to_owned(),
                     detail: format!("{err}"),
                 })?;
         if !bind_addr.ip().is_loopback() && !allow_non_loopback {
             return Err(BackendError::NonLoopbackBindRejected(bind_addr));
         }
-
         let max_concurrent_runs = match raw_concurrency {
-            Some(raw) => {
-                let parsed = raw.trim().parse::<usize>().map_err(|_| {
-                    BackendError::InvalidMaxConcurrency {
-                        raw: raw.to_owned(),
-                    }
-                })?;
-                if parsed == 0 {
-                    return Err(BackendError::InvalidMaxConcurrency {
-                        raw: raw.to_owned(),
-                    });
-                }
-                parsed
-            }
+            Some(raw) => raw
+                .trim()
+                .parse::<NonZeroUsize>()
+                .map_err(|_| BackendError::InvalidMaxConcurrency {
+                    raw: raw.to_owned(),
+                })?
+                .get(),
             None => DEFAULT_MAX_CONCURRENCY,
         };
 
@@ -222,6 +170,34 @@ impl RunnerConfig {
     }
 }
 
+fn state_mode_from_env() -> Result<RuntimeStateMode, BackendError> {
+    let invalid = |env_var, raw: &str, detail| BackendError::InvalidConfigValue {
+        env_var,
+        raw: raw.to_owned(),
+        detail,
+    };
+    let raw_dir = read_optional_env_utf8(STATE_DIR_ENV)?;
+    let ephemeral = parse_env_bool(EPHEMERAL_STATE_ENV)?;
+    match (raw_dir.as_deref().map(str::trim), ephemeral) {
+        (Some(dir), true) if !dir.is_empty() => Err(invalid(
+            EPHEMERAL_STATE_ENV,
+            "1",
+            "cannot be combined with HETERARCHY_RUNNER_STATE_DIR",
+        )),
+        (_, true) => {
+            tracing::warn!("{EPHEMERAL_STATE_ENV} enabled; runtime state is lost on restart");
+            Ok(RuntimeStateMode::EphemeralInMemory)
+        }
+        (Some(""), false) => Err(invalid(
+            STATE_DIR_ENV,
+            "",
+            "must be a non-empty absolute directory path",
+        )),
+        (Some(dir), false) => Ok(RuntimeStateMode::Persistent(PathBuf::from(dir))),
+        (None, false) => Err(BackendError::MissingStateDir),
+    }
+}
+
 fn read_optional_env_utf8(env_var: &'static str) -> Result<Option<String>, BackendError> {
     match std::env::var(env_var) {
         Ok(val) => Ok(Some(val)),
@@ -238,28 +214,22 @@ fn parse_env_bool(env_var: &'static str) -> Result<bool, BackendError> {
     let Some(raw) = read_optional_env_utf8(env_var)? else {
         return Ok(false);
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
-        return Ok(false);
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => Err(BackendError::InvalidConfigValue {
+            env_var,
+            raw,
+            detail: "must be one of 1, 0, true, false",
+        }),
     }
-    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
-        return Ok(true);
-    }
-    Err(BackendError::InvalidConfigValue {
-        env_var,
-        raw,
-        detail: "must be one of 1, 0, true, false",
-    })
 }
 
-fn parse_env_bounded<T>(
+/// Parse a set, non-blank variable. `T` carries the lower bound (`NonZero*` for `>= 1`).
+fn parse_env_int<T: FromStr>(
     env_var: &'static str,
-    min_inclusive: T,
     detail: &'static str,
-) -> Result<Option<T>, BackendError>
-where
-    T: std::str::FromStr + Ord + Copy,
-{
+) -> Result<Option<T>, BackendError> {
     let Some(raw) = read_optional_env_utf8(env_var)? else {
         return Ok(None);
     };
@@ -267,19 +237,12 @@ where
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let parsed = trimmed
-        .parse::<T>()
+    trimmed
+        .parse()
+        .map(Some)
         .map_err(|_| BackendError::InvalidConfigValue {
-            env_var,
-            raw: raw.clone(),
-            detail,
-        })?;
-    if parsed < min_inclusive {
-        return Err(BackendError::InvalidConfigValue {
             env_var,
             raw,
             detail,
-        });
-    }
-    Ok(Some(parsed))
+        })
 }

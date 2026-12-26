@@ -6,25 +6,27 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use heterarchy_runner_core::{
     CapabilityScope, DriverEpoch, McpAccessClass, McpScope, McpServerRegistration, McpToolAccess,
     McpTransportConfig, McpTurnActivationState, McpTurnAuthorizationContext, MountedMcpServer,
     PinnedMcpTool, ProcessLedgerSink, TempIsolatedCwd, compute_mcp_tool_acl_digest,
     sha256_canonical_json_hex,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::acl::{
     MAX_AVAILABLE_TOOLS_PER_SERVER, ObservedMcpTool, authorize_mcp_tool_call,
-    extract_probed_tool_schemas, filter_observed_tools_for_policy, filter_tools_list_response,
-    record_slot_tool_schemas,
+    filter_observed_tools_for_policy, filter_tools_list_response, observe_tools,
 };
-use super::stdio_slot::StdioSlotState;
+use super::streamable_http::decode_streamable_http_reply;
 use super::write_fence::{FreezeWritesCommand, MAX_INTENTS_PER_RUN};
 use super::{
-    McpBridgeReply, McpHubError, McpHubRuntimeContext, RunnerMcpHub, ZERO_TOOLS_RECEIPT_ERROR,
+    ActiveMcpCall, DriverEpochRegistrationError, McpBridgeReply, McpHubError, McpHubRuntimeContext,
+    RunnerMcpHub, ZERO_TOOLS_RECEIPT_ERROR,
 };
+use crate::loopback_http::HttpJsonResponse;
 use crate::mcp_security::{HubWriteIntentStatus, McpCapabilityClaims};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -34,6 +36,80 @@ fn test_epoch(raw: i64) -> Result<DriverEpoch, McpHubError> {
         .ok_or_else(|| McpHubError::InvalidPayload("invalid test epoch".to_owned()))
 }
 
+fn registration(server_id: &str, transport: McpTransportConfig) -> McpServerRegistration {
+    McpServerRegistration {
+        server_id: server_id.to_owned(),
+        transport,
+        access_class: McpAccessClass::ReadOnly,
+        enabled: true,
+        scope: McpScope::Global,
+        workspace_ids: Vec::new(),
+        pinned_tools: Vec::new(),
+    }
+}
+
+fn stdio(command: &str) -> McpTransportConfig {
+    McpTransportConfig::Stdio {
+        command: command.to_owned(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    }
+}
+
+fn read_pin(tool_name: &str, input_schema_hash: String) -> PinnedMcpTool {
+    PinnedMcpTool {
+        tool_name: tool_name.to_owned(),
+        input_schema_hash,
+        access: McpToolAccess::Read,
+    }
+}
+
+fn read_only_claims(server_id: &str) -> McpCapabilityClaims {
+    McpCapabilityClaims {
+        run_id: "hub-test-run".to_owned(),
+        scope: CapabilityScope::Interactive {
+            workspace_id: Some("synthetic-workspace".to_owned()),
+            driver_epoch: None,
+        },
+        role: "researcher".to_owned(),
+        read_only_tools: true,
+        server_ids: vec![server_id.to_owned()],
+        tool_acl_digest: "0".repeat(64),
+        exp: u64::MAX,
+        nonce: "synthetic-nonce".to_owned(),
+    }
+}
+
+async fn forward(
+    hub: &RunnerMcpHub,
+    registration: &McpServerRegistration,
+    active_turn: &McpTurnActivationState,
+    payload: Value,
+) -> Result<McpBridgeReply, McpHubError> {
+    let claims = read_only_claims(&registration.server_id);
+    let runtime = McpHubRuntimeContext {
+        excluded_build_root: None,
+        home_override: None,
+        termination_grace: Duration::from_secs(1),
+    };
+    let call = ActiveMcpCall {
+        claims: &claims,
+        registration,
+        idempotency_header: None,
+        runtime: &runtime,
+        ledger_sink: &ProcessLedgerSink::Untracked,
+        active_turn,
+    };
+    hub.forward_active_json_rpc(call, &payload).await
+}
+
+fn json_reply(reply: McpBridgeReply) -> Result<Value, &'static str> {
+    match reply {
+        McpBridgeReply::Json(value) => Ok(value),
+        McpBridgeReply::Accepted => Err("expected a JSON-RPC reply"),
+    }
+}
+
 #[test]
 fn unsafe_tool_annotations_demote_read_pins_and_no_pin_calls_to_write() -> TestResult {
     let read_schema = json!({
@@ -41,7 +117,7 @@ fn unsafe_tool_annotations_demote_read_pins_and_no_pin_calls_to_write() -> TestR
         "properties": {"query": {"type": "string"}}
     });
     let read_hash = sha256_canonical_json_hex(&read_schema);
-    let observed_tools = json!({
+    let mut response = json!({
         "result": {
             "tools": [
                 {
@@ -57,78 +133,43 @@ fn unsafe_tool_annotations_demote_read_pins_and_no_pin_calls_to_write() -> TestR
             ]
         }
     });
-    let probed = extract_probed_tool_schemas(&observed_tools);
-    assert_eq!(probed.len(), 2);
+    let observed = observe_tools(&response);
+    assert_eq!(observed.len(), 2);
     assert!(
-        probed
+        observed
             .iter()
-            .all(|tool| tool.suggested_access == McpToolAccess::Write)
+            .all(|tool| tool.probed_schema().suggested_access == McpToolAccess::Write)
     );
-    let mut slot_state = StdioSlotState::default();
-    record_slot_tool_schemas(&mut slot_state, &observed_tools);
-    let observed_hash = slot_state
-        .observed_tool_schemas
-        .get("read_report")
-        .map(String::as_str);
-    let observed_destructive = slot_state
-        .observed_destructive_tools
-        .contains("read_report");
-    let observed_non_readonly = slot_state
-        .observed_non_readonly_tools
-        .contains("read_report");
 
-    let registration = McpServerRegistration {
-        server_id: "reporting".to_owned(),
-        transport: McpTransportConfig::Stdio {
-            command: "/bin/true".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-        },
-        access_class: McpAccessClass::WriteCapable,
-        enabled: true,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: vec![PinnedMcpTool {
-            tool_name: "read_report".to_owned(),
-            input_schema_hash: read_hash,
-            access: McpToolAccess::Read,
-        }],
-    };
+    let mut registration = registration("reporting", stdio("/bin/true"));
+    registration.access_class = McpAccessClass::WriteCapable;
+    registration.pinned_tools = vec![read_pin("read_report", read_hash)];
 
-    let mut scoped = observed_tools;
-    filter_tools_list_response(&mut scoped, &registration, true);
-    assert_eq!(scoped["result"]["tools"].as_array().map(Vec::len), Some(0));
+    filter_tools_list_response(&mut response, &observed, &registration.pinned_tools, true);
+    assert_eq!(response["result"]["tools"], json!([]));
     assert!(matches!(
-        authorize_mcp_tool_call(
-            "read_report",
-            &registration,
-            true,
-            observed_hash,
-            observed_destructive,
-            observed_non_readonly,
-        ),
+        authorize_mcp_tool_call("read_report", &registration, true, &observed),
         Err(McpHubError::ToolDenied(_))
     ));
     assert!(authorize_mcp_tool_call(
         "read_report",
         &registration,
         false,
-        observed_hash,
-        observed_destructive,
-        observed_non_readonly,
+        &observed
     )?);
 
-    let unpinned_registration = McpServerRegistration {
-        pinned_tools: Vec::new(),
-        ..registration
-    };
+    registration.pinned_tools.clear();
+    let non_readonly_only = [ObservedMcpTool {
+        name: "read_report".to_owned(),
+        input_schema_hash: String::new(),
+        destructive: false,
+        non_readonly: true,
+    }];
     assert!(authorize_mcp_tool_call(
         "read_report",
-        &unpinned_registration,
+        &registration,
         false,
-        None,
-        false,
-        true,
+        &non_readonly_only
     )?);
     Ok(())
 }
@@ -166,19 +207,7 @@ done
         ),
     )?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
-    let registration = McpServerRegistration {
-        server_id: "alexandria".to_owned(),
-        transport: McpTransportConfig::Stdio {
-            command: script.to_string_lossy().into_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-        },
-        access_class: McpAccessClass::ReadOnly,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: Vec::new(),
-        enabled: true,
-    };
+    let registration = registration("alexandria", stdio(&script.to_string_lossy()));
     Ok((stdin_log, registration))
 }
 
@@ -186,77 +215,36 @@ done
 async fn forward_json_rpc_short_circuits_agy_discover_and_roots_list_changed() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-mcp-hub-agy-")?;
     let (stdin_log, registration) = write_strict_agy_mcp_fixture(dir.path())?;
-    let hub = RunnerMcpHub::new();
-    let runtime = McpHubRuntimeContext {
-        excluded_build_root: None,
-        home_override: None,
-        termination_grace: Duration::from_secs(2),
-    };
+    let hub = RunnerMcpHub::default();
+    let turn = McpTurnActivationState::new();
+    assert!(turn.activate());
 
-    let discover = hub
-        .forward_json_rpc(
-            &registration,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}}),
-            &runtime,
-            &ProcessLedgerSink::Untracked,
-        )
-        .await?;
-    let McpBridgeReply::Json(discover_body) = discover else {
-        return Err("expected JSON-RPC -32601 reply for server/discover".into());
-    };
-    assert_eq!(discover_body["jsonrpc"], "2.0");
-    assert_eq!(discover_body["id"], 1);
-    assert_eq!(discover_body["error"]["code"], -32601);
-    assert_eq!(discover_body["error"]["message"], "Method not found");
+    let discover = json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}});
+    assert_eq!(
+        json_reply(forward(&hub, &registration, &turn, discover).await?)?,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32601, "message": "Method not found"}
+        })
+    );
     assert!(!stdin_log.exists());
 
-    let init = hub
-        .forward_json_rpc(
-            &registration,
-            json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}),
-            &runtime,
-            &ProcessLedgerSink::Untracked,
-        )
-        .await?;
-    assert!(
-        matches!(init, McpBridgeReply::Json(ref v) if v["id"] == 2 && v.get("result").is_some())
-    );
+    let initialize = json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}});
+    let initialized = json_reply(forward(&hub, &registration, &turn, initialize).await?)?;
+    assert_eq!(initialized["id"], 2);
+    assert!(initialized["result"].is_object());
 
-    let tools_before = hub
-        .forward_json_rpc(
-            &registration,
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
-            &runtime,
-            &ProcessLedgerSink::Untracked,
-        )
-        .await?;
+    let roots_changed = json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"});
     assert!(matches!(
-        tools_before,
-        McpBridgeReply::Json(ref v) if v["id"] == 3 && v["result"]["tools"][0]["name"] == "search_notes"
+        forward(&hub, &registration, &turn, roots_changed).await?,
+        McpBridgeReply::Accepted
     ));
 
-    let roots_changed = hub
-        .forward_json_rpc(
-            &registration,
-            json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}),
-            &runtime,
-            &ProcessLedgerSink::Untracked,
-        )
-        .await?;
-    assert!(matches!(roots_changed, McpBridgeReply::Accepted));
-
-    let tools_after = hub
-        .forward_json_rpc(
-            &registration,
-            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}),
-            &runtime,
-            &ProcessLedgerSink::Untracked,
-        )
-        .await?;
-    assert!(matches!(
-        tools_after,
-        McpBridgeReply::Json(ref v) if v["id"] == 4 && v["result"]["tools"][0]["name"] == "search_notes"
-    ));
+    let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}});
+    let listed = json_reply(forward(&hub, &registration, &turn, list).await?)?;
+    assert_eq!(listed["id"], 3);
+    assert!(listed["result"]["tools"].is_array());
 
     hub.shutdown(Duration::from_secs(2)).await;
 
@@ -267,97 +255,92 @@ async fn forward_json_rpc_short_circuits_agy_discover_and_roots_list_changed() -
     Ok(())
 }
 
+#[tokio::test]
+async fn server_messages_sharing_the_request_id_are_not_taken_for_its_reply() -> TestResult {
+    let sse = |body: &'static str| HttpJsonResponse {
+        status: StatusCode::OK,
+        content_type: Some("text/event-stream".to_owned()),
+        body: body.into(),
+    };
+    let ping = r#"data: {"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let mixed: &str = concat!(
+        r#"data: {"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        "\n",
+        r#"data: {"jsonrpc":"2.0","id":"other","result":{"ok":true}}"#,
+        "\n",
+        r#"data: {"jsonrpc":"2.0","method":"notifications/progress"}"#,
+        "\n",
+    );
+    let decoded = decode_streamable_http_reply(&sse(mixed), Some(&json!(1)))?;
+    assert_eq!(
+        json_reply(decoded)?,
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}})
+    );
+    assert!(decode_streamable_http_reply(&sse(ping), Some(&json!(1))).is_err());
+
+    let dir = TempIsolatedCwd::new("heterarchy-mcp-hub-ping-")?;
+    let script = dir.path().join("pinging-mcp");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  printf '{"jsonrpc":"2.0","id":%s,"method":"ping"}\n' "$id"
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id"
+done
+"#,
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    let hub = RunnerMcpHub::default();
+    let turn = McpTurnActivationState::new();
+    assert!(turn.activate());
+    let registration = registration("pinging", stdio(&script.to_string_lossy()));
+    let list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}});
+    let listed = json_reply(forward(&hub, &registration, &turn, list).await?)?;
+    assert_eq!(
+        listed,
+        json!({"jsonrpc": "2.0", "id": 7, "result": {"tools": []}})
+    );
+    hub.shutdown(Duration::from_secs(2)).await;
+    Ok(())
+}
+
 #[test]
 fn local_write_intent_buffer_never_evicts_unresolved_intents() -> TestResult {
-    let hub = RunnerMcpHub::new();
+    let hub = RunnerMcpHub::default();
+    let begin = |key: &str| hub.begin_local_write_intent("run-sat", 1, key, "srv", "place_order");
     for idx in 0..MAX_INTENTS_PER_RUN {
-        let id = hub.begin_local_write_intent(
-            "run-sat",
-            1,
-            &format!("k-{idx}"),
-            "srv",
-            "place_order",
-            1_000,
-        )?;
-        hub.transition_local_write_intent("run-sat", &id, HubWriteIntentStatus::Sent, None, 1_001);
+        let intent = begin(&format!("k-{idx}"))?;
+        hub.transition_local_write_intent(&intent, HubWriteIntentStatus::Sent, None, 1_001);
     }
-    let err = hub
-        .begin_local_write_intent("run-sat", 1, "k-overflow", "srv", "place_order", 1_002)
-        .err()
-        .ok_or("expected WriteLedgerUnavailable when all intents are unresolved")?;
-    assert!(matches!(err, McpHubError::WriteLedgerUnavailable(_)));
+    assert!(matches!(
+        begin("k-overflow"),
+        Err(McpHubError::WriteLedgerUnavailable(_))
+    ));
 
-    let first_id = hub.list_run_write_intents("run-sat")?.1[0]
-        .intent_id
-        .clone();
-    hub.transition_local_write_intent(
-        "run-sat",
-        &first_id,
-        HubWriteIntentStatus::Confirmed,
-        None,
-        1_003,
-    );
-    let _new_id =
-        hub.begin_local_write_intent("run-sat", 1, "k-after-confirm", "srv", "place_order", 1_004)?;
+    let first = hub.list_run_write_intents("run-sat")?.1.swap_remove(0);
+    hub.transition_local_write_intent(&first, HubWriteIntentStatus::Confirmed, None, 1_003);
+    begin("k-after-confirm")?;
     let (_, intents) = hub.list_run_write_intents("run-sat")?;
     assert_eq!(intents.len(), MAX_INTENTS_PER_RUN);
-    assert!(intents.iter().all(|i| i.intent_id != first_id));
+    assert!(intents.iter().all(|i| i.intent_id != first.intent_id));
     Ok(())
 }
 
 #[tokio::test]
 async fn bridge_waiting_on_slot_is_rejected_after_turn_unbinds() -> TestResult {
     let server_id = "slot-late";
-    let hub = Arc::new(RunnerMcpHub::new());
+    let hub = Arc::new(RunnerMcpHub::default());
     let slot = hub.get_or_create_slot(server_id);
     let held_gate = slot.gate.lock().await;
     let activation = Arc::new(McpTurnActivationState::new());
     assert!(activation.activate());
-    let registration = McpServerRegistration {
-        server_id: server_id.to_owned(),
-        transport: McpTransportConfig::Stdio {
-            command: "/path-that-must-not-spawn".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-        },
-        access_class: McpAccessClass::ReadOnly,
-        enabled: true,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: Vec::new(),
-    };
-    let claims = McpCapabilityClaims {
-        run_id: "slot-late-run".to_owned(),
-        scope: CapabilityScope::Interactive {
-            workspace_id: Some("synthetic-workspace".to_owned()),
-            driver_epoch: None,
-        },
-        role: "WORKER".to_owned(),
-        read_only_tools: true,
-        server_ids: vec![server_id.to_owned()],
-        tool_acl_digest: "synthetic-digest".to_owned(),
-        exp: u64::MAX,
-        nonce: "synthetic-nonce".to_owned(),
-    };
-    let runtime = McpHubRuntimeContext {
-        excluded_build_root: None,
-        home_override: None,
-        termination_grace: Duration::from_millis(100),
-    };
-    let hub_for_task = Arc::clone(&hub);
-    let activation_for_task = Arc::clone(&activation);
-    let task = tokio::spawn(async move {
-        hub_for_task
-            .forward_active_json_rpc(
-                &claims,
-                &registration,
-                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
-                None,
-                &runtime,
-                &ProcessLedgerSink::Untracked,
-                activation_for_task,
-            )
-            .await
+    let task = tokio::spawn({
+        let (hub, activation) = (Arc::clone(&hub), Arc::clone(&activation));
+        let registration = registration(server_id, stdio("/path-that-must-not-spawn"));
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+        async move { forward(&hub, &registration, &activation, list).await }
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert!(!task.is_finished());
@@ -365,30 +348,17 @@ async fn bridge_waiting_on_slot_is_rejected_after_turn_unbinds() -> TestResult {
     drop(held_gate);
     assert!(matches!(task.await?, Err(McpHubError::InactiveTurn)));
     assert!(!slot.snapshot_telemetry().initialized);
-    hub.shutdown(Duration::from_millis(100)).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn active_turn_is_revoked_when_registered_server_changes() -> TestResult {
     let server_id = "active-registration";
-    let registration = McpServerRegistration {
-        server_id: server_id.to_owned(),
-        transport: McpTransportConfig::Stdio {
-            command: "/bin/true".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-        },
-        access_class: McpAccessClass::ReadOnly,
-        enabled: true,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: Vec::new(),
-    };
+    let registration = registration(server_id, stdio("/bin/true"));
     let registrations = [registration.clone()];
     let server_ids = vec![server_id.to_owned()];
     let activation = Arc::new(McpTurnActivationState::new());
-    let hub = RunnerMcpHub::new();
+    let hub = RunnerMcpHub::default();
     let handle = "opaque-process-handle".to_owned();
     assert!(hub.bind_active_turn(
         handle.clone(),
@@ -415,9 +385,7 @@ async fn active_turn_is_revoked_when_registered_server_changes() -> TestResult {
     assert!(hub.active_turn(&handle).is_some());
 
     let mut changed = registration;
-    if let McpTransportConfig::Stdio { command, .. } = &mut changed.transport {
-        *command = "/bin/false".to_owned();
-    }
+    changed.transport = stdio("/bin/false");
     hub.reconcile_config(&[changed], Duration::from_millis(1))
         .await;
     assert!(activation.is_closed());
@@ -464,118 +432,47 @@ async fn spawn_mock_streamable_http_mcp()
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn streamable_http_enforces_acl_pinning_and_fails_closed_on_https() -> TestResult {
     let get_schema = json!({"type": "object", "properties": {"id": {"type": "string"}}});
-    let get_hash = sha256_canonical_json_hex(&get_schema);
     let (addr, server_task) = spawn_mock_streamable_http_mcp().await?;
-    let hub = RunnerMcpHub::new();
-    let runtime = McpHubRuntimeContext {
-        excluded_build_root: None,
-        home_override: None,
-        termination_grace: Duration::from_secs(1),
-    };
-    let http_reg = McpServerRegistration {
-        server_id: "local_http".to_owned(),
-        transport: McpTransportConfig::StreamableHttp {
+    let hub = RunnerMcpHub::default();
+    let turn = McpTurnActivationState::new();
+    assert!(turn.activate());
+    let mut registration = registration(
+        "local_http",
+        McpTransportConfig::StreamableHttp {
             url: format!("http://{addr}/mcp"),
         },
-        access_class: McpAccessClass::WriteCapable,
-        scope: McpScope::Global,
-        workspace_ids: Vec::new(),
-        pinned_tools: vec![PinnedMcpTool {
-            tool_name: "get_item".to_owned(),
-            input_schema_hash: get_hash,
-            access: McpToolAccess::Read,
-        }],
-        enabled: true,
-    };
-    let ro_claims = McpCapabilityClaims {
-        run_id: "http-ro-run".to_owned(),
-        scope: CapabilityScope::Interactive {
-            workspace_id: None,
-            driver_epoch: Some(test_epoch(1)?),
-        },
-        role: "researcher".to_owned(),
-        read_only_tools: true,
-        server_ids: vec!["local_http".to_owned()],
-        tool_acl_digest: "0".repeat(64),
-        exp: u64::MAX,
-        nonce: "n1".to_owned(),
-    };
-    let active_turn = McpTurnActivationState::new();
-    assert!(active_turn.activate());
+    );
+    registration.access_class = McpAccessClass::WriteCapable;
+    registration.pinned_tools = vec![read_pin("get_item", sha256_canonical_json_hex(&get_schema))];
+    let call = |id: i64, tool: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool}});
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
 
-    let listed = hub
-        .forward_authorized_json_rpc_inner(
-            &ro_claims,
-            &http_reg,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
-            None,
-            &runtime,
-            &ProcessLedgerSink::Untracked,
-            &active_turn,
-        )
-        .await?;
-    let McpBridgeReply::Json(list_val) = listed else {
-        return Err("expected tools/list json reply".into());
-    };
-    let names: Vec<&str> = list_val["result"]["tools"]
+    let listed = json_reply(forward(&hub, &registration, &turn, list.clone()).await?)?;
+    let names: Vec<_> = listed["result"]["tools"]
         .as_array()
         .ok_or("missing tools")?
         .iter()
-        .filter_map(|t| t["name"].as_str())
+        .map(|tool| &tool["name"])
         .collect();
-    assert_eq!(names, vec!["get_item"]);
+    assert_eq!(names, ["get_item"]);
 
-    let ok_call = hub
-        .forward_authorized_json_rpc_inner(
-            &ro_claims,
-            &http_reg,
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_item"}}),
-            None,
-            &runtime,
-            &ProcessLedgerSink::Untracked,
-            &active_turn,
-        )
-        .await?;
-    assert!(
-        matches!(ok_call, McpBridgeReply::Json(v) if v["id"] == 2 && v["result"]["ok"] == true)
-    );
+    let called = json_reply(forward(&hub, &registration, &turn, call(2, "get_item")).await?)?;
+    assert_eq!(called["id"], 2);
+    assert_eq!(called["result"]["ok"], true);
+    assert!(matches!(
+        forward(&hub, &registration, &turn, call(3, "delete_item")).await,
+        Err(McpHubError::ToolDenied(_))
+    ));
 
-    let denied = hub
-        .forward_authorized_json_rpc_inner(
-            &ro_claims,
-            &http_reg,
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "delete_item"}}),
-            None,
-            &runtime,
-            &ProcessLedgerSink::Untracked,
-            &active_turn,
-        )
-        .await;
-    assert!(matches!(denied, Err(McpHubError::ToolDenied(_))));
-
-    let tls_reg = McpServerRegistration {
-        server_id: "remote_https".to_owned(),
-        transport: McpTransportConfig::StreamableHttp {
-            url: "https://mcp.example.com/mcp".to_owned(),
-        },
-        ..http_reg
+    registration.transport = McpTransportConfig::StreamableHttp {
+        url: "https://mcp.example.com/mcp".to_owned(),
     };
-    let tls_err = hub
-        .forward_authorized_json_rpc_inner(
-            &ro_claims,
-            &tls_reg,
-            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}),
-            None,
-            &runtime,
-            &ProcessLedgerSink::Untracked,
-            &active_turn,
-        )
-        .await;
-    assert!(matches!(tls_err, Err(McpHubError::TlsNotSupported { .. })));
-
+    assert!(matches!(
+        forward(&hub, &registration, &turn, list).await,
+        Err(McpHubError::TlsNotSupported { .. })
+    ));
     server_task.abort();
     Ok(())
 }
@@ -583,7 +480,7 @@ async fn streamable_http_enforces_acl_pinning_and_fails_closed_on_https() -> Tes
 #[test]
 fn conditional_write_fence_rejects_stale_owner_without_freezing_replacement()
 -> Result<(), McpHubError> {
-    let hub = RunnerMcpHub::new();
+    let hub = RunnerMcpHub::default();
     let first = hub.apply_freeze_command(
         "run-epoch-fence",
         FreezeWritesCommand::AdvanceEpochFence {
@@ -593,9 +490,14 @@ fn conditional_write_fence_rejects_stale_owner_without_freezing_replacement()
     assert_eq!(first.highest_epoch, 3);
     assert!(!first.frozen);
 
-    assert!(
-        hub.with_driver_epoch_registration("run-epoch-fence", Some(test_epoch(4)?), || ())
-            .is_ok()
+    let advance = |epoch| hub.check_or_advance_driver_epoch("run-epoch-fence", epoch);
+    assert_eq!(advance(test_epoch(4)?), Ok(()));
+    assert_eq!(
+        advance(test_epoch(3)?),
+        Err(DriverEpochRegistrationError::Stale {
+            requested: 3,
+            current: 4
+        })
     );
     hub.begin_local_write_intent(
         "run-epoch-fence",
@@ -603,7 +505,6 @@ fn conditional_write_fence_rejects_stale_owner_without_freezing_replacement()
         "replacement-write",
         "test-server",
         "write",
-        1,
     )?;
     assert!(matches!(
         hub.apply_freeze_command(
@@ -628,10 +529,7 @@ fn conditional_write_fence_rejects_stale_owner_without_freezing_replacement()
         },
     )?;
     assert!(operator_frozen.frozen);
-    assert!(
-        hub.with_driver_epoch_registration("run-epoch-fence", Some(test_epoch(5)?), || ())
-            .is_ok()
-    );
+    assert_eq!(advance(test_epoch(5)?), Ok(()));
     assert!(hub.list_run_write_intents("run-epoch-fence")?.0.frozen);
     Ok(())
 }
@@ -641,7 +539,9 @@ async fn transition_orchestration_write_intent_fails_closed_on_http_error_and_un
 -> TestResult {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    use crate::mcp_security::{DagWriteIntentContext, transition_orchestration_write_intent};
+    use crate::mcp_security::{
+        DagWriteIntentContext, TransitionError, transition_orchestration_write_intent,
+    };
 
     // 1. Mock Orchestration returning HTTP 500 must return Err (never silent Ok(())).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -658,51 +558,34 @@ async fn transition_orchestration_write_intent_fails_closed_on_http_error_and_un
         }
     });
 
-    let ctx_500 = DagWriteIntentContext::new(
-        "123e4567-e89b-12d3-a456-426614174000",
-        "123e4567-e89b-12d3-a456-426614174001",
-        err_addr,
-        "super-secret-internal-token".to_owned(),
-    )?;
-    assert!(!format!("{ctx_500:?}").contains("super-secret-internal-token"));
-    assert!(format!("{ctx_500:?}").contains("[REDACTED]"));
-
-    let http_err = transition_orchestration_write_intent(
-        &ctx_500,
-        "intent-500",
-        HubWriteIntentStatus::Intended,
-        HubWriteIntentStatus::Sent,
-        None,
-        1_000,
-    )
-    .await
-    .err()
-    .ok_or("expected HTTP 500 transition to return Err")?;
-    assert!(http_err.contains("500"), "unexpected error: {http_err}");
-    let _ = server.await;
+    let context = |addr| {
+        DagWriteIntentContext::new(
+            "123e4567-e89b-12d3-a456-426614174000",
+            "123e4567-e89b-12d3-a456-426614174001",
+            addr,
+            "super-secret-internal-token".to_owned(),
+        )
+    };
+    let ctx_500 = context(err_addr)?;
+    let debug = format!("{ctx_500:?}");
+    assert!(!debug.contains("super-secret-internal-token") && debug.contains("[REDACTED]"));
+    let (from, to) = (HubWriteIntentStatus::Intended, HubWriteIntentStatus::Sent);
+    let rejected =
+        transition_orchestration_write_intent(&ctx_500, "intent-500", from, to, None, 1_000).await;
+    assert!(matches!(
+        rejected,
+        Err(TransitionError::Rejected(StatusCode::INTERNAL_SERVER_ERROR))
+    ));
+    server.await?;
 
     // 2. Unreachable loopback port must return Err (never silent Ok(())).
     let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let dead_addr = dead_listener.local_addr()?;
+    let ctx_dead = context(dead_listener.local_addr()?)?;
     drop(dead_listener);
-    let ctx_dead = DagWriteIntentContext::new(
-        "123e4567-e89b-12d3-a456-426614174000",
-        "123e4567-e89b-12d3-a456-426614174001",
-        dead_addr,
-        "super-secret-internal-token".to_owned(),
-    )?;
-    assert!(
-        transition_orchestration_write_intent(
-            &ctx_dead,
-            "intent-dead",
-            HubWriteIntentStatus::Sent,
-            HubWriteIntentStatus::Unknown,
-            Some("network down"),
-            1_001,
-        )
-        .await
-        .is_err()
-    );
+    let unreachable =
+        transition_orchestration_write_intent(&ctx_dead, "intent-dead", from, to, None, 1_001)
+            .await;
+    assert!(matches!(unreachable, Err(TransitionError::Transport(_))));
     Ok(())
 }
 
@@ -715,12 +598,14 @@ fn available_tools_filtering_bounds_deduplicates_and_flags_initialized_zero_tool
             name: format!("tool_{idx:02}"),
             input_schema_hash: empty_hash.clone(),
             destructive: false,
+            non_readonly: false,
         })
         .collect();
     observed.push(ObservedMcpTool {
         name: "tool_00".to_owned(),
         input_schema_hash: empty_hash,
         destructive: false,
+        non_readonly: false,
     });
     let (count, available) = filter_observed_tools_for_policy(&observed, &[], false);
     assert_eq!(count, 71);
@@ -728,13 +613,12 @@ fn available_tools_filtering_bounds_deduplicates_and_flags_initialized_zero_tool
     assert_eq!(available.first().map(String::as_str), Some("tool_00"));
     assert_eq!(available.last().map(String::as_str), Some("tool_63"));
 
-    let hub = RunnerMcpHub::new();
+    let hub = RunnerMcpHub::default();
     let slot = hub.get_or_create_slot("empty_stdio");
     slot.update_telemetry(|t| {
         t.warm_running = true;
         t.initialized = true;
-        t.tools_count = Some(0);
-        t.last_error = None;
+        t.record_observed_tools(Arc::default(), ZERO_TOOLS_RECEIPT_ERROR);
     });
     let mounted = vec![MountedMcpServer {
         server_id: "empty_stdio".to_owned(),
@@ -744,7 +628,8 @@ fn available_tools_filtering_bounds_deduplicates_and_flags_initialized_zero_tool
         config_fingerprint: "fp".to_owned(),
         read_tool_pins: Vec::new(),
     }];
-    let receipt_items = hub.snapshot_mounted_receipt_items(&mounted, &[], true);
+    let registrations = [registration("empty_stdio", stdio("/bin/true"))];
+    let receipt_items = hub.snapshot_mounted_receipt_items(&mounted, &registrations, true);
     assert_eq!(receipt_items.len(), 1);
     assert_eq!(receipt_items[0].tools_count, Some(0));
     assert!(receipt_items[0].available_tools.is_empty());

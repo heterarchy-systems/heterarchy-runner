@@ -43,27 +43,32 @@ pub(crate) fn normalize_agy_model_id_with_policy(
         return canonical.to_owned();
     }
     let lowered = stripped.to_ascii_lowercase();
-    for family in AGY_CANONICAL_MODEL_FAMILIES {
-        if lowered == family {
-            return family.to_owned();
-        }
-        if let Some(suffix) = lowered.strip_prefix(family)
-            && AGY_BAKED_EFFORT_SUFFIXES.contains(&suffix)
-        {
-            return family.to_owned();
-        }
-    }
-    stripped.to_owned()
+    AGY_CANONICAL_MODEL_FAMILIES
+        .into_iter()
+        .find(|family| {
+            lowered.strip_prefix(family).is_some_and(|suffix| {
+                suffix.is_empty() || AGY_BAKED_EFFORT_SUFFIXES.contains(&suffix)
+            })
+        })
+        .unwrap_or(stripped)
+        .to_owned()
 }
 
-/// Canonicalize Claude Code (`claude`) model IDs by stripping an optional
-/// `"claude/"` namespace prefix.
+/// Canonicalize a requested model ID for its provider's CLI and for warm session isolation.
 #[must_use]
-pub(crate) fn normalize_claude_model_id(model_id: &str) -> String {
+pub(crate) fn canonical_model_id(
+    provider: CliProvider,
+    model_id: &str,
+    catalog_policy: Option<&ModelCatalogPolicy>,
+) -> String {
     let trimmed = model_id.trim();
-    strip_ascii_prefix_ignore_case(trimmed, "claude/")
-        .unwrap_or(trimmed)
-        .to_owned()
+    match provider {
+        CliProvider::Codex => trimmed.to_owned(),
+        CliProvider::Agy => normalize_agy_model_id_with_policy(trimmed, catalog_policy),
+        CliProvider::Claude => strip_ascii_prefix_ignore_case(trimmed, "claude/")
+            .unwrap_or(trimmed)
+            .to_owned(),
+    }
 }
 
 /// Normalize and clamp reasoning effect labels honoring an optional authoritative
@@ -78,56 +83,34 @@ pub(crate) fn normalize_reasoning_effect_with_policy(
     effect: &str,
     catalog_policy: Option<&ModelCatalogPolicy>,
 ) -> String {
-    let Some(policy) = catalog_policy else {
-        return normalize_reasoning_effect_fallback(provider, model_id, effect);
-    };
-
-    let mut translated = translate_provider_effect_alias(provider, effect);
-    if let Some(entry) = policy.find_model(provider, model_id) {
-        translated = clamp_effect_to_policy_entry(provider, &translated, entry);
+    let translated = translate_provider_effect_alias(provider, effect);
+    match catalog_policy {
+        Some(policy) => match policy.find_model(provider, model_id) {
+            Some(entry) => clamp_effect_to_policy_entry(provider, translated, entry),
+            None => translated,
+        },
+        None if provider == CliProvider::Agy
+            && translated == "xhigh"
+            && agy_model_caps_at_high(&normalize_agy_model_id_with_policy(model_id, None)) =>
+        {
+            "high"
+        }
+        None => translated,
     }
-    translated
+    .to_owned()
 }
 
-fn translate_provider_effect_alias(provider: CliProvider, effect: &str) -> String {
-    match provider {
-        CliProvider::Codex => {
-            if effect.eq_ignore_ascii_case("extra") {
-                "xhigh".to_owned()
-            } else {
-                effect.to_owned()
-            }
-        }
-        CliProvider::Agy => {
-            if effect.eq_ignore_ascii_case("extra")
-                || effect.eq_ignore_ascii_case("ultra")
-                || effect.eq_ignore_ascii_case("max")
-                || effect.eq_ignore_ascii_case("xhigh")
-            {
-                "xhigh".to_owned()
-            } else {
-                effect.to_owned()
-            }
-        }
-        CliProvider::Claude => {
-            if effect.eq_ignore_ascii_case("minimal") {
-                "low".to_owned()
-            } else if effect.eq_ignore_ascii_case("extra") {
-                "xhigh".to_owned()
-            } else if effect.eq_ignore_ascii_case("ultra") {
-                "max".to_owned()
-            } else {
-                let lowered = effect.to_ascii_lowercase();
-                if matches!(
-                    lowered.as_str(),
-                    "low" | "medium" | "high" | "xhigh" | "max"
-                ) {
-                    lowered
-                } else {
-                    effect.to_owned()
-                }
-            }
-        }
+/// Map effect aliases to the labels `provider` accepts, passing unknown labels through.
+fn translate_provider_effect_alias(provider: CliProvider, effect: &str) -> &str {
+    match (provider, effect.to_ascii_lowercase().as_str()) {
+        (CliProvider::Agy, "extra" | "ultra" | "max" | "xhigh")
+        | (CliProvider::Codex, "extra")
+        | (CliProvider::Claude, "extra" | "xhigh") => "xhigh",
+        (CliProvider::Claude, "minimal" | "low") => "low",
+        (CliProvider::Claude, "medium") => "medium",
+        (CliProvider::Claude, "high") => "high",
+        (CliProvider::Claude, "ultra" | "max") => "max",
+        _ => effect,
     }
 }
 
@@ -144,97 +127,39 @@ fn effect_rank(effect: &str) -> Option<u8> {
     }
 }
 
-fn clamp_effect_to_policy_entry(
+fn clamp_effect_to_policy_entry<'a>(
     provider: CliProvider,
-    requested: &str,
-    entry: &CatalogModelPolicyEntry,
-) -> String {
-    let mut effective = requested.to_owned();
-    if let Some(max_raw) = entry.max_effect.as_deref() {
-        let max_translated = translate_provider_effect_alias(provider, max_raw);
-        if let (Some(req_rank), Some(max_rank)) =
-            (effect_rank(&effective), effect_rank(&max_translated))
-            && req_rank > max_rank
-        {
-            effective = max_translated;
-        }
-    }
-
-    if entry.effects.is_empty() {
-        return effective;
-    }
-
-    let allowed: Vec<String> = entry
-        .effects
-        .iter()
-        .map(|raw| translate_provider_effect_alias(provider, raw))
-        .collect();
-    if let Some(exact) = allowed
-        .iter()
-        .find(|cand| cand.eq_ignore_ascii_case(&effective))
+    requested: &'a str,
+    entry: &'a CatalogModelPolicyEntry,
+) -> &'a str {
+    let translate = |raw: &'a String| translate_provider_effect_alias(provider, raw);
+    let mut effective = requested;
+    if let Some(max) = entry.max_effect.as_ref().map(translate)
+        && effect_rank(max).is_some_and(|max_rank| {
+            effect_rank(effective).is_some_and(|requested_rank| requested_rank > max_rank)
+        })
     {
-        return exact.clone();
+        effective = max;
     }
 
-    if let Some(req_rank) = effect_rank(&effective) {
-        if let Some((_, best_lower)) = allowed
-            .iter()
-            .filter_map(|cand| {
-                effect_rank(cand)
-                    .filter(|r| *r <= req_rank)
-                    .map(|r| (r, cand))
-            })
-            .max_by_key(|(r, _)| *r)
-        {
-            return best_lower.clone();
-        }
-        if let Some((_, lowest)) = allowed
-            .iter()
-            .filter_map(|cand| effect_rank(cand).map(|r| (r, cand)))
-            .min_by_key(|(r, _)| *r)
-        {
-            return lowest.clone();
+    let allowed = || entry.effects.iter().map(translate);
+    if let Some(exact) = allowed().find(|effect| effect.eq_ignore_ascii_case(effective)) {
+        return exact;
+    }
+    if let Some(requested_rank) = effect_rank(effective) {
+        let ranked = || allowed().filter_map(|effect| Some((effect_rank(effect)?, effect)));
+        let nearest = ranked()
+            .filter(|(rank, _)| *rank <= requested_rank)
+            .max_by_key(|(rank, _)| *rank)
+            .or_else(|| ranked().min_by_key(|(rank, _)| *rank));
+        if let Some((_, effect)) = nearest {
+            return effect;
         }
     }
-
-    if let Some(def_raw) = entry.default_effect.as_deref() {
-        return translate_provider_effect_alias(provider, def_raw);
-    }
-    allowed.into_iter().next().unwrap_or(effective)
-}
-
-fn normalize_reasoning_effect_fallback(
-    provider: CliProvider,
-    model_id: &str,
-    effect: &str,
-) -> String {
-    match provider {
-        CliProvider::Codex => {
-            // Only "extra" is a legacy alias. Codex resolves native modes such as Ultra.
-            if effect.eq_ignore_ascii_case("extra") {
-                "xhigh".to_owned()
-            } else {
-                effect.to_owned()
-            }
-        }
-        CliProvider::Agy => {
-            let canonical_model = normalize_agy_model_id_with_policy(model_id, None);
-            if effect.eq_ignore_ascii_case("extra")
-                || effect.eq_ignore_ascii_case("ultra")
-                || effect.eq_ignore_ascii_case("max")
-                || effect.eq_ignore_ascii_case("xhigh")
-            {
-                if agy_model_caps_at_high(&canonical_model) {
-                    "high".to_owned()
-                } else {
-                    "xhigh".to_owned()
-                }
-            } else {
-                effect.to_owned()
-            }
-        }
-        CliProvider::Claude => translate_provider_effect_alias(CliProvider::Claude, effect),
-    }
+    let default = entry.default_effect.as_ref().map(translate);
+    allowed()
+        .next()
+        .map_or(effective, |first| default.unwrap_or(first))
 }
 
 pub(super) fn existing_excluded_build_roots(configured: Option<&Path>) -> Vec<PathBuf> {
@@ -244,11 +169,9 @@ pub(super) fn existing_excluded_build_roots(configured: Option<&Path>) -> Vec<Pa
         .collect()
 }
 
-/// Writable-root grant so sandboxed `workspace-write` children can run a
-/// workspace external-SSD build launcher whose cargo target, `TMPDIR`, and
-/// `CARGO_HOME` all live under an active excluded build root. Only emitted for
-/// workspace-bound `WorkspaceWrite` runs while the root directory exists; it
-/// never makes the root a `workspace_path` or `binary_override` (still rejected).
+/// Writable-root grant so a sandboxed, workspace-bound `WorkspaceWrite` child can run a build
+/// launcher whose cargo target and `TMPDIR` live under an excluded build root. The root itself
+/// stays rejected as a `workspace_path` or `binary_override`.
 pub(super) fn excluded_build_root_add_dir_args(
     approval_mode: ApprovalMode,
     has_workspace_cwd: bool,
@@ -257,12 +180,14 @@ pub(super) fn excluded_build_root_add_dir_args(
     if approval_mode != ApprovalMode::WorkspaceWrite || !has_workspace_cwd {
         return Vec::new();
     }
-    let mut args = Vec::with_capacity(existing_roots.len() * 2);
-    for root in existing_roots {
-        args.push(OsString::from("--add-dir"));
-        args.push(root.as_os_str().to_os_string());
-    }
-    args
+    existing_roots
+        .iter()
+        .flat_map(|root| add_dir(root))
+        .collect()
+}
+
+fn add_dir(dir: &Path) -> [OsString; 2] {
+    ["--add-dir".into(), dir.into()]
 }
 
 /// AGY model families known to cap reasoning effort at `"high"`.
@@ -281,32 +206,21 @@ pub(super) fn build_http_mcp_servers_map(
     bridge_token: Option<&str>,
     include_http_type: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut map = serde_json::Map::new();
-    for server in mounted_mcp_servers {
-        let mut entry = serde_json::Map::new();
-        if include_http_type {
-            entry.insert(
-                "type".to_owned(),
-                serde_json::Value::String("http".to_owned()),
-            );
-        }
-        entry.insert(
-            "url".to_owned(),
-            serde_json::Value::String(server.url.clone()),
-        );
-        if server.uses_bridge_auth
-            && let Some(token) = bridge_token
-        {
-            entry.insert(
-                "headers".to_owned(),
-                serde_json::json!({
-                    "Authorization": format!("Bearer {token}")
-                }),
-            );
-        }
-        map.insert(server.server_id.clone(), serde_json::Value::Object(entry));
-    }
-    map
+    mounted_mcp_servers
+        .iter()
+        .map(|server| {
+            let mut entry = serde_json::json!({"url": server.url});
+            if include_http_type {
+                entry["type"] = "http".into();
+            }
+            if server.uses_bridge_auth
+                && let Some(token) = bridge_token
+            {
+                entry["headers"] = serde_json::json!({"Authorization": format!("Bearer {token}")});
+            }
+            (server.server_id.clone(), entry)
+        })
+        .collect()
 }
 
 pub(super) fn append_deduped_image_add_dirs(args: &mut Vec<OsString>, image_paths: &[PathBuf]) {
@@ -314,10 +228,7 @@ pub(super) fn append_deduped_image_add_dirs(args: &mut Vec<OsString>, image_path
         .iter()
         .filter_map(|path| path.parent())
         .collect();
-    for dir in image_parent_dirs {
-        args.push(OsString::from("--add-dir"));
-        args.push(dir.as_os_str().to_os_string());
-    }
+    args.extend(image_parent_dirs.into_iter().flat_map(add_dir));
 }
 
 pub(super) fn format_prompt_with_attached_images(

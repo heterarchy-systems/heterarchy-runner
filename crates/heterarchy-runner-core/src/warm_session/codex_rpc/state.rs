@@ -1,47 +1,18 @@
-//! Codex `app-server` turn reducer state, rate-limit snapshots, and token/context tracking.
+//! Codex `app-server` turn reducer: replies, reasoning, usage, and terminal status.
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
-use tokio::sync::mpsc;
+use serde_json::Value;
 
-use super::extract_rpc_error_message;
 use crate::discovery::epoch_ms;
 use crate::parser::ObservedRateLimitKind;
-use crate::process::StreamOutboundEvent;
-use crate::quota::codex_quota_window_from_protocol;
+use crate::process::LiveFeed;
 use crate::types::{
-    CliActionKind, CliEventMetadata, CliExecutionUsageReceipt, CliLiveEvent, CliRateLimitDetail,
-    CodexContextUsage, CodexQuotaUpdate, MAX_CLI_EVENTS, MAX_CLI_SUMMARY_CHARS,
-    MAX_STREAM_TEXT_PREVIEW_CHARS, truncate_prefix_chars,
+    CliActionKind, CliEventMetadata, CliExecutionUsageReceipt, CliLiveEvent, CodexContextUsage,
+    MAX_CLI_EVENTS, MAX_CLI_SUMMARY_CHARS, MAX_STREAM_TEXT_PREVIEW_CHARS, truncate_prefix_chars,
 };
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AccountRateLimitsResponse {
-    rate_limits: AccountRateLimitsSnapshot,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AccountRateLimitsUpdatedNotification {
-    rate_limits: AccountRateLimitsSnapshot,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AccountRateLimitsSnapshot {
-    limit_id: Option<String>,
-    primary: Option<ProtocolRateLimitWindow>,
-    secondary: Option<ProtocolRateLimitWindow>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProtocolRateLimitWindow {
-    used_percent: i32,
-    window_duration_mins: Option<i64>,
-    resets_at: Option<i64>,
-}
+/// Any char is at most 4 bytes, so text past this can never reach the truncated summary.
+const MAX_REASONING_BYTES: usize = 4 * MAX_CLI_SUMMARY_CHARS;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,81 +35,11 @@ struct TokenUsageBreakdown {
     total_tokens: u64,
 }
 
-pub(super) fn account_rate_limits_update(
-    response: &Map<String, Value>,
-) -> Option<CodexQuotaUpdate> {
-    if extract_rpc_error_message(response).is_some() {
-        return None;
-    }
-    let result = response.get("result")?.clone();
-    let parsed = serde_json::from_value::<AccountRateLimitsResponse>(result).ok()?;
-    rate_limits_to_update(parsed.rate_limits, true)
-}
-
-fn rate_limits_to_update(
-    snapshot: AccountRateLimitsSnapshot,
-    clear_previous: bool,
-) -> Option<CodexQuotaUpdate> {
-    if snapshot
-        .limit_id
-        .as_deref()
-        .is_some_and(|limit_id| limit_id != "codex")
-    {
-        return None;
-    }
-    let update = CodexQuotaUpdate {
-        clear_previous,
-        primary: snapshot.primary.and_then(|window| {
-            codex_quota_window_from_protocol(
-                window.used_percent,
-                window.window_duration_mins,
-                window.resets_at,
-            )
-        }),
-        secondary: snapshot.secondary.and_then(|window| {
-            codex_quota_window_from_protocol(
-                window.used_percent,
-                window.window_duration_mins,
-                window.resets_at,
-            )
-        }),
-        observed_at_ms: epoch_ms(),
-    };
-    (clear_previous || update.primary.is_some() || update.secondary.is_some()).then_some(update)
-}
-
-pub(super) fn notification_quota_update(params: &Map<String, Value>) -> Option<CodexQuotaUpdate> {
-    let parsed = serde_json::from_value::<AccountRateLimitsUpdatedNotification>(Value::Object(
-        params.clone(),
-    ))
-    .ok()?;
-    rate_limits_to_update(parsed.rate_limits, false)
-}
-
-pub(super) fn merge_codex_quota_update(
-    target: &mut Option<CodexQuotaUpdate>,
-    update: CodexQuotaUpdate,
-) {
-    let current = target.get_or_insert_with(CodexQuotaUpdate::default);
-    if update.clear_previous {
-        current.primary = None;
-        current.secondary = None;
-        current.clear_previous = true;
-    }
-    if update.primary.is_some() {
-        current.primary = update.primary;
-    }
-    if update.secondary.is_some() {
-        current.secondary = update.secondary;
-    }
-    current.observed_at_ms = current.observed_at_ms.max(update.observed_at_ms);
-}
-
 #[derive(Default)]
 pub(super) struct CodexTurnState {
-    pub(super) completed_replies: Vec<String>,
-    pub(super) delta_reply: String,
-    summary_parts: Vec<String>,
+    completed_replies: Vec<String>,
+    delta_reply: String,
+    summary: String,
     delta_reasoning: String,
     pub(super) events: Vec<CliEventMetadata>,
     pub(super) diagnostic: Option<String>,
@@ -146,14 +47,40 @@ pub(super) struct CodexTurnState {
     pub(super) terminal_success: bool,
     pub(super) turn_finished: bool,
     pub(super) rate_limit_kind: Option<ObservedRateLimitKind>,
-    pub(super) rate_limit_detail: Option<CliRateLimitDetail>,
     pub(super) usage: CliExecutionUsageReceipt,
     active_thread_id: Option<String>,
     active_turn_id: Option<String>,
-    live_seq: u64,
 }
 
 impl CodexTurnState {
+    /// Completed messages, or the streamed text when none was completed.
+    pub(super) fn reply(&self) -> Option<String> {
+        if !self.completed_replies.is_empty() {
+            return Some(self.completed_replies.join("\n\n"));
+        }
+        let streamed = self.delta_reply.trim();
+        (!streamed.is_empty()).then(|| streamed.to_owned())
+    }
+
+    pub(super) fn reasoning_summary(&self) -> Option<String> {
+        let parts: Vec<&str> = [self.summary.as_str(), self.delta_reasoning.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect();
+        (!parts.is_empty()).then(|| truncate_prefix_chars(&parts.join("\n"), MAX_CLI_SUMMARY_CHARS))
+    }
+
+    fn push_summary(&mut self, part: &str) {
+        let part = part.trim();
+        if part.is_empty() || self.summary.len() > MAX_REASONING_BYTES {
+            return;
+        }
+        if !self.summary.is_empty() {
+            self.summary.push('\n');
+        }
+        self.summary.push_str(part);
+    }
+
     fn record_event(&mut self, event_type: &str, item_type: Option<&str>, status: Option<&str>) {
         if self.events.len() < MAX_CLI_EVENTS {
             self.events.push(CliEventMetadata {
@@ -166,194 +93,130 @@ impl CodexTurnState {
     }
 
     fn emit_live(
-        &mut self,
-        live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
-        event_type: &str,
-        item_type: Option<&str>,
-        status: Option<&str>,
-        action: (CliActionKind, &str),
-        text_preview: Option<String>,
+        &self,
+        feed: &mut LiveFeed<'_>,
+        (event_type, item_type, status): (&str, Option<&str>, Option<&str>),
+        (action_kind, action_label): (CliActionKind, &str),
+        text_preview: Option<&str>,
     ) {
-        let Some(tx) = live_tx else {
-            return;
-        };
-        let (action_kind, action_label) = action;
-        self.live_seq += 1;
-        let _ = tx.try_send(StreamOutboundEvent::Live(CliLiveEvent {
-            sequence: self.live_seq,
-            event_type: truncate_prefix_chars(event_type, 120),
+        feed.emit(|sequence| CliLiveEvent {
+            sequence,
+            event_type: event_type.to_owned(),
             item_type: item_type.map(|s| truncate_prefix_chars(s, 120)),
             status: status.map(|s| truncate_prefix_chars(s, 80)),
             action_kind,
             action_label: action_label.to_owned(),
             detail: None,
-            reasoning_summary: self.current_reasoning_summary(),
+            reasoning_summary: self.reasoning_summary(),
             text_preview: text_preview
-                .map(|t| truncate_prefix_chars(&t, MAX_STREAM_TEXT_PREVIEW_CHARS)),
-        }));
-    }
-
-    pub(super) fn current_reasoning_summary(&self) -> Option<String> {
-        let mut combined = self.summary_parts.clone();
-        if !self.delta_reasoning.trim().is_empty() {
-            combined.push(self.delta_reasoning.trim().to_owned());
-        }
-        (!combined.is_empty())
-            .then(|| truncate_prefix_chars(&combined.join("\n"), MAX_CLI_SUMMARY_CHARS))
+                .map(|text| truncate_prefix_chars(text, MAX_STREAM_TEXT_PREVIEW_CHARS)),
+        });
     }
 
     pub(super) fn fold_notification(
         &mut self,
         method: &str,
-        params: &Map<String, Value>,
-        live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
+        params: &Value,
+        feed: &mut LiveFeed<'_>,
     ) {
         match method {
             "turn/started" => {
-                self.active_thread_id = params
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                self.active_turn_id = params
-                    .get("turn")
-                    .and_then(Value::as_object)
-                    .and_then(|turn| turn.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                self.active_thread_id = str_at(params, "/threadId").map(str::to_owned);
+                self.active_turn_id = str_at(params, "/turn/id").map(str::to_owned);
                 self.record_event("turn.started", None, None);
                 self.emit_live(
-                    live_tx,
-                    "turn.started",
-                    None,
-                    None,
+                    feed,
+                    ("turn.started", None, None),
                     (CliActionKind::Lifecycle, "CLI 실행 시작"),
                     None,
                 );
             }
             "item/agentMessage/delta" => {
-                if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                if let Some(delta) = str_at(params, "/delta") {
                     self.delta_reply.push_str(delta);
-                    let preview = self.delta_reply.clone();
+                    let item_type = Some("agent_message");
                     self.emit_live(
-                        live_tx,
-                        "item.updated",
-                        Some("agent_message"),
-                        None,
-                        (CliActionKind::Writing, "발언 작성 중"),
-                        Some(preview),
+                        feed,
+                        ("item.updated", item_type, None),
+                        item_action(item_type),
+                        Some(&self.delta_reply),
                     );
                 }
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                    self.delta_reasoning.push_str(delta);
+                if let Some(delta) = str_at(params, "/delta") {
+                    if self.delta_reasoning.len() <= MAX_REASONING_BYTES {
+                        self.delta_reasoning.push_str(delta);
+                    }
+                    let item_type = Some("reasoning");
                     self.emit_live(
-                        live_tx,
-                        "item.updated",
-                        Some("reasoning"),
-                        None,
-                        (CliActionKind::Thinking, "추론 정리 중"),
+                        feed,
+                        ("item.updated", item_type, None),
+                        item_action(item_type),
                         None,
                     );
                 }
             }
             "item/started" => {
-                let item_type = params
-                    .get("item")
-                    .and_then(Value::as_object)
-                    .and_then(|item| item.get("type"))
-                    .and_then(Value::as_str);
-                self.record_event("item.started", item_type, Some("in_progress"));
+                let item_type = str_at(params, "/item/type");
+                let status = Some("in_progress");
+                self.record_event("item.started", item_type, status);
                 self.emit_live(
-                    live_tx,
-                    "item.started",
-                    item_type,
-                    Some("in_progress"),
-                    codex_item_action(item_type),
+                    feed,
+                    ("item.started", item_type, status),
+                    item_action(item_type),
                     None,
                 );
             }
-            "item/completed" => self.fold_item_completed(params, live_tx),
-            "thread/tokenUsage/updated" => self.fold_token_usage(params),
-            "account/rateLimits/updated" => {
-                if let Some(update) = notification_quota_update(params) {
-                    merge_codex_quota_update(&mut self.usage.codex_quota_update, update);
+            "item/completed" => {
+                if let Some(item) = params.get("item").filter(|item| item.is_object()) {
+                    self.fold_item_completed(item, feed);
                 }
             }
-            "account/updated" => merge_codex_quota_update(
-                &mut self.usage.codex_quota_update,
-                CodexQuotaUpdate {
-                    clear_previous: true,
-                    observed_at_ms: epoch_ms(),
-                    ..CodexQuotaUpdate::default()
-                },
-            ),
+            "thread/tokenUsage/updated" => self.fold_token_usage(params),
             "error" => {
                 self.has_error = true;
                 self.record_event("error", None, Some("error"));
-                if let Some(msg) = extract_error_string(params) {
-                    self.diagnostic = Some(msg);
-                }
-                self.classify_codex_error_info(params);
+                self.fold_error(params);
             }
-            "turn/completed" => self.fold_turn_completed(params, live_tx),
+            "turn/completed" => self.fold_turn_completed(params, feed),
             _ => {}
         }
     }
 
-    fn fold_item_completed(
-        &mut self,
-        params: &Map<String, Value>,
-        live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
-    ) {
-        let Some(item) = params.get("item").and_then(Value::as_object) else {
-            return;
-        };
-        let item_type = item.get("type").and_then(Value::as_str);
-        self.record_event("item.completed", item_type, Some("completed"));
+    fn fold_item_completed(&mut self, item: &Value, feed: &mut LiveFeed<'_>) {
+        let item_type = str_at(item, "/type");
+        let status = Some("completed");
+        self.record_event("item.completed", item_type, status);
         match item_type {
             Some("agentMessage" | "agent_message") => {
-                if let Some(text) = item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(text) = agent_message_text(item) {
                     self.completed_replies.push(text.to_owned());
                     self.emit_live(
-                        live_tx,
-                        "item.completed",
-                        Some("agent_message"),
-                        Some("completed"),
-                        (CliActionKind::Writing, "발언 작성 중"),
-                        Some(text.to_owned()),
+                        feed,
+                        ("item.completed", Some("agent_message"), status),
+                        item_action(item_type),
+                        Some(text),
                     );
                 }
             }
-            Some("reasoning") => {
-                if let Some(arr) = item.get("summary").and_then(Value::as_array) {
-                    for part in arr.iter().filter_map(Value::as_str) {
-                        let trimmed = part.trim();
-                        if !trimmed.is_empty() {
-                            self.summary_parts.push(trimmed.to_owned());
-                        }
+            Some("reasoning") => match item.get("summary") {
+                Some(Value::Array(parts)) => {
+                    for part in parts.iter().filter_map(Value::as_str) {
+                        self.push_summary(part);
                     }
-                } else if let Some(s) = item.get("summary").and_then(Value::as_str)
-                    && !s.trim().is_empty()
-                {
-                    self.summary_parts.push(s.trim().to_owned());
                 }
-            }
+                Some(Value::String(text)) => self.push_summary(text),
+                _ => {}
+            },
             Some(
                 "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch" | "dynamicToolCall",
             ) => {
                 self.usage.tool_call_count = self.usage.tool_call_count.saturating_add(1);
                 self.emit_live(
-                    live_tx,
-                    "item.completed",
-                    item_type,
-                    Some("completed"),
-                    codex_item_action(item_type),
+                    feed,
+                    ("item.completed", item_type, status),
+                    item_action(item_type),
                     None,
                 );
             }
@@ -361,47 +224,33 @@ impl CodexTurnState {
         }
     }
 
-    fn fold_token_usage(&mut self, params: &Map<String, Value>) {
-        let breakdown = params
-            .get("tokenUsage")
-            .and_then(Value::as_object)
-            .and_then(|tu| {
-                tu.get("last")
-                    .and_then(Value::as_object)
-                    .or_else(|| tu.get("total").and_then(Value::as_object))
-            });
-        let Some(b) = breakdown else {
-            return;
-        };
-        if let Some(v) = b.get("inputTokens").and_then(Value::as_u64) {
-            self.usage.input_tokens = Some(v);
-        }
-        if let Some(v) = b.get("cachedInputTokens").and_then(Value::as_u64) {
-            self.usage.cached_input_tokens = Some(v);
-        }
-        if let Some(v) = b.get("outputTokens").and_then(Value::as_u64) {
-            self.usage.output_tokens = Some(v);
-        }
-        if let Some(v) = b.get("reasoningOutputTokens").and_then(Value::as_u64) {
-            self.usage.reasoning_tokens = Some(v);
-        }
-        let Ok(notification) = serde_json::from_value::<ThreadTokenUsageUpdatedNotification>(
-            Value::Object(params.clone()),
-        ) else {
-            return;
-        };
-        if self.active_thread_id.as_deref() != Some(notification.thread_id.as_str())
-            || self.active_turn_id.as_deref() != Some(notification.turn_id.as_str())
-        {
-            return;
-        }
-        let Some(model_context_window) = notification
-            .token_usage
-            .model_context_window
-            .filter(|window| *window > 0)
+    fn fold_token_usage(&mut self, params: &Value) {
+        let Some(breakdown) = ["/tokenUsage/last", "/tokenUsage/total"]
+            .iter()
+            .find_map(|path| params.pointer(path).filter(|usage| usage.is_object()))
         else {
             return;
         };
+        let usage = &mut self.usage;
+        for (field, target) in [
+            ("inputTokens", &mut usage.input_tokens),
+            ("cachedInputTokens", &mut usage.cached_input_tokens),
+            ("outputTokens", &mut usage.output_tokens),
+            ("reasoningOutputTokens", &mut usage.reasoning_tokens),
+        ] {
+            *target = breakdown.get(field).and_then(Value::as_u64).or(*target);
+        }
+
+        let Ok(notification) = ThreadTokenUsageUpdatedNotification::deserialize(params) else {
+            return;
+        };
+        let model_context_window = notification.token_usage.model_context_window.unwrap_or(0);
+        if model_context_window == 0
+            || self.active_thread_id.as_ref() != Some(&notification.thread_id)
+            || self.active_turn_id.as_ref() != Some(&notification.turn_id)
+        {
+            return;
+        }
         self.usage.context_usage = Some(CodexContextUsage {
             thread_id: notification.thread_id,
             turn_id: notification.turn_id,
@@ -411,64 +260,54 @@ impl CodexTurnState {
         });
     }
 
-    fn fold_turn_completed(
-        &mut self,
-        params: &Map<String, Value>,
-        live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
-    ) {
+    fn fold_turn_completed(&mut self, params: &Value, feed: &mut LiveFeed<'_>) {
         self.turn_finished = true;
-        let turn = params.get("turn").and_then(Value::as_object);
-        let status = turn
-            .and_then(|t| t.get("status"))
-            .and_then(Value::as_str)
-            .unwrap_or("completed");
+        let status = str_at(params, "/turn/status").unwrap_or("completed");
         self.record_event("turn.completed", None, Some(status));
-        if let Some(items) = turn.and_then(|t| t.get("items")).and_then(Value::as_array)
-            && self.completed_replies.is_empty()
+        if self.completed_replies.is_empty()
+            && let Some(items) = params.pointer("/turn/items").and_then(Value::as_array)
         {
-            for item in items.iter().filter_map(Value::as_object) {
-                if matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("agentMessage" | "agent_message")
-                ) && let Some(text) = item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.completed_replies.push(text.to_owned());
-                }
-            }
+            self.completed_replies.extend(
+                items
+                    .iter()
+                    .filter(|item| {
+                        matches!(
+                            str_at(item, "/type"),
+                            Some("agentMessage" | "agent_message")
+                        )
+                    })
+                    .filter_map(agent_message_text)
+                    .map(str::to_owned),
+            );
         }
         if matches!(status, "failed" | "interrupted" | "error") {
             self.has_error = true;
-            if let Some(err_obj) = turn.and_then(|t| t.get("error")).and_then(Value::as_object) {
-                self.diagnostic = extract_error_string(err_obj).or_else(|| self.diagnostic.take());
-                self.classify_codex_error_info(err_obj);
+            if let Some(error) = params.pointer("/turn/error") {
+                self.fold_error(error);
             }
         } else {
             self.terminal_success = true;
         }
         self.emit_live(
-            live_tx,
-            "turn.completed",
-            None,
-            Some(status),
+            feed,
+            ("turn.completed", None, Some(status)),
             (CliActionKind::Lifecycle, "발언 완료"),
             None,
         );
     }
 
-    fn classify_codex_error_info(&mut self, obj: &Map<String, Value>) {
-        match obj
-            .get("codexErrorInfo")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
+    fn fold_error(&mut self, error: &Value) {
+        if let Some(message) = ["/message", "/error/message", "/additionalDetails"]
+            .iter()
+            .find_map(|path| str_at(error, path))
         {
-            "rateLimitExceeded" => {
+            self.diagnostic = Some(message.to_owned());
+        }
+        match str_at(error, "/codexErrorInfo") {
+            Some("rateLimitExceeded") => {
                 self.rate_limit_kind = Some(ObservedRateLimitKind::RateLimited);
             }
-            "usageLimitExceeded" | "sessionBudgetExceeded" => {
+            Some("usageLimitExceeded" | "sessionBudgetExceeded") => {
                 self.rate_limit_kind = Some(ObservedRateLimitKind::QuotaExhausted);
             }
             _ => {}
@@ -476,20 +315,17 @@ impl CodexTurnState {
     }
 }
 
-fn extract_error_string(obj: &Map<String, Value>) -> Option<String> {
-    obj.get("message")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            obj.get("error")
-                .and_then(Value::as_object)
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| obj.get("additionalDetails").and_then(Value::as_str))
-        .map(str::to_owned)
+fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+    value.pointer(pointer).and_then(Value::as_str)
 }
 
-fn codex_item_action(item_type: Option<&str>) -> (CliActionKind, &'static str) {
+fn agent_message_text(item: &Value) -> Option<&str> {
+    str_at(item, "/text")
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn item_action(item_type: Option<&str>) -> (CliActionKind, &'static str) {
     match item_type {
         Some("agentMessage" | "agent_message") => (CliActionKind::Writing, "발언 작성 중"),
         Some("reasoning") => (CliActionKind::Thinking, "추론 정리 중"),
@@ -505,29 +341,16 @@ mod tests {
     use serde_json::json;
 
     use super::CodexTurnState;
+    use crate::parser::ProjectorProviderConfig;
+    use crate::process::LiveFeed;
 
     #[test]
     fn context_usage_requires_matching_thread_turn_and_model_window()
     -> Result<(), Box<dyn std::error::Error>> {
+        let mut feed = LiveFeed::new(ProjectorProviderConfig::Codex, None);
         let mut state = CodexTurnState::default();
-        let started = serde_json::from_value(json!({
-            "threadId": "thread-1",
-            "turn": {"id": "turn-1"}
-        }))?;
-        state.fold_notification("turn/started", &started, None);
-
-        let non_primary_limit = serde_json::from_value(json!({
-            "rateLimits": {
-                "limitId": "other",
-                "primary": {
-                    "usedPercent": 99,
-                    "windowDurationMins": 60,
-                    "resetsAt": 1_900_000_000
-                }
-            }
-        }))?;
-        state.fold_notification("account/rateLimits/updated", &non_primary_limit, None);
-        assert!(state.usage.codex_quota_update.is_none());
+        let started = json!({"threadId": "thread-1", "turn": {"id": "turn-1"}});
+        state.fold_notification("turn/started", &started, &mut feed);
 
         for invalid in [
             json!({
@@ -557,12 +380,11 @@ mod tests {
                 }
             }),
         ] {
-            let map = serde_json::from_value(invalid)?;
-            state.fold_notification("thread/tokenUsage/updated", &map, None);
+            state.fold_notification("thread/tokenUsage/updated", &invalid, &mut feed);
             assert!(state.usage.context_usage.is_none());
         }
 
-        let valid = serde_json::from_value(json!({
+        let valid = json!({
             "threadId": "thread-1",
             "turnId": "turn-1",
             "tokenUsage": {
@@ -570,8 +392,8 @@ mod tests {
                 "total": {"totalTokens": 300},
                 "modelContextWindow": 8192
             }
-        }))?;
-        state.fold_notification("thread/tokenUsage/updated", &valid, None);
+        });
+        state.fold_notification("thread/tokenUsage/updated", &valid, &mut feed);
         let usage = state
             .usage
             .context_usage

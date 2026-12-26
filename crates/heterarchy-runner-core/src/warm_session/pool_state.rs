@@ -1,5 +1,8 @@
 //! Warm session slot metadata, LRU/TTL eviction, epoch fencing, and pool lifecycle helpers.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -7,13 +10,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::spawn::PreparedWarmSpec;
+use super::process::LiveWarmProcess;
+use super::spec::PreparedWarmSpec;
 use super::{
-    LiveWarmProcess, WarmLedgerEvent, WarmSessionIsolationKey, WarmSessionPhase, WarmSessionPool,
+    WarmLedgerEvent, WarmSessionIsolationKey, WarmSessionPhase, WarmSessionPool,
     WarmSessionPoolConfig, logical_session_family,
 };
-use crate::process::ProcessLedgerSink;
-use crate::types::{CliRunRequest, CliRunResponse, DriverEpoch, ProcessReclamationOutcome};
+use crate::process::{LaunchError, ProcessLedgerSink};
+use crate::types::{CliErrorCode, DriverEpoch, ExecutionStatus};
 
 const MAX_EVICTED_RESUME_ENTRIES: usize = 256;
 const MAX_EPOCH_WATERMARKS: usize = 4_096;
@@ -28,25 +32,15 @@ struct WarmSlotMeta {
 }
 
 pub(super) struct WarmSessionSlot {
-    pub(super) session_key: String,
+    session_key: String,
     isolation: WarmSessionIsolationKey,
     meta: Mutex<WarmSlotMeta>,
     active_cancel: Mutex<Option<CancellationToken>>,
-    pub(super) turn_lock: Arc<tokio::sync::Mutex<Option<LiveWarmProcess>>>,
-}
-
-pub(super) struct EvictedWarmSessionResume {
-    isolation: WarmSessionIsolationKey,
-    provider_session_id: String,
-}
-
-pub(super) struct ReceiptPressureEviction {
-    pub(super) slot: Arc<WarmSessionSlot>,
-    pub(super) resume: Option<EvictedWarmSessionResume>,
+    pub(super) turn_lock: tokio::sync::Mutex<Option<LiveWarmProcess>>,
 }
 
 impl WarmSessionSlot {
-    pub(super) fn new(
+    fn new(
         session_key: String,
         isolation: WarmSessionIsolationKey,
         idle_ttl: Duration,
@@ -63,11 +57,23 @@ impl WarmSessionSlot {
                 provider_session_id: None,
             }),
             active_cancel: Mutex::new(None),
-            turn_lock: Arc::new(tokio::sync::Mutex::new(None)),
+            turn_lock: tokio::sync::Mutex::new(None),
         }
     }
 
-    pub(super) fn set_active_cancel(&self, token: CancellationToken) {
+    /// Claim the slot for a turn, or return `None` when it is already draining.
+    ///
+    /// The token is stored first, so whoever drains the slot after the claim can cancel the turn.
+    pub(super) fn begin_turn(
+        &self,
+        token: &CancellationToken,
+    ) -> Option<ActiveTurnCancelGuard<'_>> {
+        self.set_active_cancel(token.clone());
+        let guard = ActiveTurnCancelGuard { slot: self };
+        self.try_begin_turn().then_some(guard)
+    }
+
+    fn set_active_cancel(&self, token: CancellationToken) {
         let mut guard = self
             .active_cancel
             .lock()
@@ -98,7 +104,7 @@ impl WarmSessionSlot {
         meta.phase = phase;
     }
 
-    pub(super) fn phase(&self) -> WarmSessionPhase {
+    fn phase(&self) -> WarmSessionPhase {
         self.meta
             .lock()
             .map_or(WarmSessionPhase::Draining, |m| m.phase)
@@ -106,7 +112,7 @@ impl WarmSessionSlot {
 
     /// Atomically transition an active slot into [`WarmSessionPhase::RunningTurn`],
     /// returning `false` if the slot has already entered [`WarmSessionPhase::Draining`].
-    pub(super) fn try_begin_turn(&self) -> bool {
+    fn try_begin_turn(&self) -> bool {
         let Ok(mut meta) = self.meta.lock() else {
             return false;
         };
@@ -172,14 +178,8 @@ impl WarmSessionSlot {
 }
 
 pub(super) struct WarmPoolInner {
-    pub(super) entries: HashMap<String, Arc<WarmSessionSlot>>,
-    #[cfg(test)]
-    pub(super) evicted_resume_ids: HashMap<String, (WarmSessionIsolationKey, String)>,
-    #[cfg(not(test))]
+    entries: HashMap<String, Arc<WarmSessionSlot>>,
     evicted_resume_ids: HashMap<String, (WarmSessionIsolationKey, String)>,
-    #[cfg(test)]
-    pub(super) evicted_fifo: VecDeque<String>,
-    #[cfg(not(test))]
     evicted_fifo: VecDeque<String>,
     highest_seen_epoch: HashMap<String, DriverEpoch>,
     epoch_fifo: VecDeque<String>,
@@ -188,7 +188,7 @@ pub(super) struct WarmPoolInner {
 }
 
 impl WarmPoolInner {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         Self {
             entries: HashMap::new(),
             evicted_resume_ids: HashMap::new(),
@@ -241,28 +241,26 @@ impl WarmPoolInner {
         removed
     }
 
-    pub(super) fn remember_evicted_resume(
-        &mut self,
-        session_key: &str,
-        isolation: WarmSessionIsolationKey,
-        provider_session_id: Option<String>,
-    ) {
-        let Some(resume_id) = provider_session_id else {
+    /// Keep `slot`'s provider session so its next turn can resume it in a fresh child.
+    fn remember_evicted_slot(&mut self, slot: &WarmSessionSlot) {
+        let Some(resume_id) = slot.cached_provider_session_id() else {
             return;
         };
-        let _ = self.remove_evicted_resume(session_key);
+        let _ = self.remove_evicted_resume(&slot.session_key);
         while self.evicted_resume_ids.len() >= MAX_EVICTED_RESUME_ENTRIES {
             let Some(oldest) = self.evicted_fifo.pop_front() else {
                 break;
             };
             self.evicted_resume_ids.remove(&oldest);
         }
-        self.evicted_fifo.push_back(session_key.to_owned());
-        self.evicted_resume_ids
-            .insert(session_key.to_owned(), (isolation, resume_id));
+        self.evicted_fifo.push_back(slot.session_key.clone());
+        self.evicted_resume_ids.insert(
+            slot.session_key.clone(),
+            (slot.isolation.clone(), resume_id),
+        );
     }
 
-    pub(super) fn take_matching_resume(
+    fn take_matching_resume(
         &mut self,
         session_key: &str,
         isolation: &WarmSessionIsolationKey,
@@ -271,101 +269,65 @@ impl WarmPoolInner {
         (&stored_iso == isolation).then_some(resume_id)
     }
 
-    fn collect_expired_idle(&mut self, now: Instant) -> Vec<Arc<WarmSessionSlot>> {
-        let expired_keys: Vec<String> = self
+    /// Remove `slot` unless its key already belongs to a newer slot.
+    fn remove_exact(&mut self, slot: &Arc<WarmSessionSlot>) {
+        if self
             .entries
-            .iter()
-            .filter(|&(_, slot)| slot.try_mark_draining_if_expired(now))
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut drained = Vec::with_capacity(expired_keys.len());
-        for key in expired_keys {
-            if let Some(slot) = self.entries.remove(&key) {
-                self.remember_evicted_resume(
-                    &key,
-                    slot.isolation.clone(),
-                    slot.cached_provider_session_id(),
-                );
-                drained.push(slot);
-            }
+            .get(&slot.session_key)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            self.entries.remove(&slot.session_key);
         }
-        drained
+    }
+
+    fn collect_expired_idle(&mut self, now: Instant) -> Vec<Arc<WarmSessionSlot>> {
+        let expired: Vec<_> = self
+            .entries
+            .extract_if(|_, slot| slot.try_mark_draining_if_expired(now))
+            .map(|(_, slot)| slot)
+            .collect();
+        for slot in &expired {
+            self.remember_evicted_slot(slot);
+        }
+        expired
     }
 
     fn evict_lru_idle(&mut self) -> Option<Arc<WarmSessionSlot>> {
         loop {
-            let candidate_key = self
+            let candidate = self
                 .entries
-                .iter()
-                .filter_map(|(key, slot)| {
+                .values()
+                .filter_map(|slot| {
                     let meta = slot.meta.lock().ok()?;
-                    (meta.phase == WarmSessionPhase::Idle).then_some((meta.usage_seq, key.clone()))
+                    (meta.phase == WarmSessionPhase::Idle).then_some((meta.usage_seq, slot))
                 })
                 .min_by_key(|(seq, _)| *seq)
-                .map(|(_, key)| key)?;
-            let slot = self.entries.get(&candidate_key)?.clone();
-            if !slot.try_mark_draining_if_idle() {
-                continue;
+                .map(|(_, slot)| Arc::clone(slot))?;
+            // A turn may have claimed the slot since the scan; then look again.
+            if candidate.try_mark_draining_if_idle() {
+                self.remove_exact(&candidate);
+                return Some(candidate);
             }
-            let removed = self.entries.remove(&candidate_key)?;
-            self.remember_evicted_resume(
-                &candidate_key,
-                removed.isolation.clone(),
-                removed.cached_provider_session_id(),
-            );
-            return Some(removed);
         }
     }
 
-    pub(super) fn evict_lru_idle_for_receipt_pressure(
-        &mut self,
-    ) -> Option<ReceiptPressureEviction> {
-        let slot = self.evict_lru_idle()?;
-        let resume = self.remove_evicted_resume(&slot.session_key).map(
-            |(isolation, provider_session_id)| EvictedWarmSessionResume {
-                isolation,
-                provider_session_id,
-            },
-        );
-        Some(ReceiptPressureEviction { slot, resume })
-    }
-
-    pub(super) fn remember_resume_after_reap(
-        &mut self,
-        session_key: &str,
-        resume: Option<EvictedWarmSessionResume>,
-    ) {
-        if self.entries.contains_key(session_key) {
-            return;
-        }
-        if let Some(resume) = resume {
-            self.remember_evicted_resume(
-                session_key,
-                resume.isolation,
-                Some(resume.provider_session_id),
-            );
+    /// Remember a receipt-pressure eviction, unless its session was already admitted again.
+    fn remember_slot_after_reap(&mut self, slot: &WarmSessionSlot) {
+        if !self.entries.contains_key(&slot.session_key) {
+            self.remember_evicted_slot(slot);
         }
     }
 }
 
-pub(super) enum SlotAcquisition {
-    UseSlot {
-        slot: Arc<WarmSessionSlot>,
-        slots_to_drain: Vec<Arc<WarmSessionSlot>>,
-        remembered_resume_id: Option<String>,
-    },
-    PoolBusyColdFallback {
-        slots_to_drain: Vec<Arc<WarmSessionSlot>>,
-    },
-    StaleEpoch {
-        requested: DriverEpoch,
-        current: DriverEpoch,
-    },
-    ShuttingDown,
+/// Admission outcome; `slots_to_drain` were displaced and must be drained by the caller.
+pub(super) struct SlotAcquisition {
+    /// The slot to run on and the session to resume in it; `None` when every slot is busy.
+    pub(super) slot: Option<(Arc<WarmSessionSlot>, Option<String>)>,
+    pub(super) slots_to_drain: Vec<Arc<WarmSessionSlot>>,
 }
 
 pub(super) struct ActiveTurnCancelGuard<'a> {
-    pub(super) slot: &'a WarmSessionSlot,
+    slot: &'a WarmSessionSlot,
 }
 
 impl Drop for ActiveTurnCancelGuard<'_> {
@@ -386,14 +348,10 @@ impl Drop for ActiveSlotDropGuard {
             return;
         }
         self.slot.set_phase(WarmSessionPhase::Draining);
-        let mut pool = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if pool
-            .entries
-            .get(&self.slot.session_key)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
-        {
-            pool.entries.remove(&self.slot.session_key);
-        }
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_exact(&self.slot);
     }
 }
 
@@ -465,27 +423,37 @@ impl WarmSessionPool {
             };
             pool.collect_expired_idle(Instant::now())
         };
-        drain_slots(expired, grace, &ProcessLedgerSink::Untracked).await
+        drain_slots(
+            expired,
+            grace,
+            &ProcessLedgerSink::Untracked,
+            &CancellationToken::new(),
+        )
+        .await
     }
 
     /// Drain currently idle sessions when protected receipts need more reap evidence.
     pub async fn drain_idle_for_receipt_pressure(&self, grace: Duration) -> Vec<WarmLedgerEvent> {
-        let ReceiptPressureEviction { slot, resume } = {
-            let Ok(mut pool) = self.inner.lock() else {
-                return Vec::new();
-            };
-            let Some(selected) = pool.evict_lru_idle_for_receipt_pressure() else {
-                return Vec::new();
-            };
-            selected
+        let Some(slot) = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.evict_lru_idle())
+        else {
+            return Vec::new();
         };
         self.wakeup.notify_waiters();
-        let session_key = slot.session_key.clone();
-        let events = drain_slots(vec![slot], grace, &ProcessLedgerSink::Untracked).await;
+        let events = drain_slots(
+            vec![Arc::clone(&slot)],
+            grace,
+            &ProcessLedgerSink::Untracked,
+            &CancellationToken::new(),
+        )
+        .await;
         if !events.is_empty()
             && let Ok(mut pool) = self.inner.lock()
         {
-            pool.remember_resume_after_reap(&session_key, resume);
+            pool.remember_slot_after_reap(&slot);
         }
         events
     }
@@ -495,56 +463,60 @@ impl WarmSessionPool {
         let all_slots = {
             let mut pool = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             pool.shutting_down = true;
-            let slots: Vec<Arc<WarmSessionSlot>> = pool
-                .entries
+            pool.entries
                 .drain()
-                .map(|(_, slot)| {
-                    slot.set_phase(WarmSessionPhase::Draining);
-                    slot
-                })
-                .collect();
-            slots
+                .map(|(_, slot)| slot)
+                .inspect(|slot| slot.set_phase(WarmSessionPhase::Draining))
+                .collect()
         };
         self.wakeup.notify_waiters();
-        drain_slots(all_slots, grace, &ProcessLedgerSink::Untracked).await
+        drain_slots(
+            all_slots,
+            grace,
+            &ProcessLedgerSink::Untracked,
+            &CancellationToken::new(),
+        )
+        .await
     }
 
-    pub(super) fn acquire_slot(&self, spec: &PreparedWarmSpec) -> SlotAcquisition {
-        let Ok(mut pool) = self.inner.lock() else {
-            return SlotAcquisition::ShuttingDown;
-        };
+    pub(super) fn acquire_slot(
+        &self,
+        spec: &PreparedWarmSpec,
+    ) -> Result<SlotAcquisition, LaunchError> {
+        let shutting_down = || LaunchError::cancelled("before pool shutdown");
+        let mut pool = self.inner.lock().map_err(|_| shutting_down())?;
         if pool.shutting_down {
-            return SlotAcquisition::ShuttingDown;
+            return Err(shutting_down());
+        }
+        // Reject first: slots collected before an early return would never be drained.
+        if let Some(requested) = spec.isolation.driver_epoch {
+            pool.record_or_check_epoch(logical_session_family(&spec.session_key), requested)
+                .map_err(|current| {
+                    LaunchError::new(
+                        ExecutionStatus::Failed,
+                        CliErrorCode::CliCancelled,
+                        format!("stale driver_epoch {requested} rejected (current {current})"),
+                    )
+                })?;
         }
         let mut slots_to_drain = pool.collect_expired_idle(Instant::now());
-
-        if let Some(req_epoch) = spec.isolation.driver_epoch {
+        if let Some(requested) = spec.isolation.driver_epoch {
             let family = logical_session_family(&spec.session_key);
-            if let Err(current) = pool.record_or_check_epoch(family, req_epoch) {
-                return SlotAcquisition::StaleEpoch {
-                    requested: req_epoch,
-                    current,
-                };
-            }
-            let lower_keys: Vec<String> = pool
+            let superseded: Vec<_> = pool
                 .entries
-                .iter()
-                .filter(|&(key, slot)| {
+                .extract_if(|key, slot| {
                     logical_session_family(key) == family
                         && slot
                             .isolation
                             .driver_epoch
-                            .is_none_or(|existing| existing < req_epoch)
+                            .is_none_or(|existing| existing < requested)
                 })
-                .map(|(key, _)| key.clone())
                 .collect();
-            for old_key in lower_keys {
-                if let Some(old_slot) = pool.entries.remove(&old_key) {
-                    old_slot.set_phase(WarmSessionPhase::Draining);
-                    old_slot.cancel_active();
-                    slots_to_drain.push(old_slot);
-                }
-                let _ = pool.remove_evicted_resume(&old_key);
+            for (key, slot) in superseded {
+                slot.set_phase(WarmSessionPhase::Draining);
+                slot.cancel_active();
+                slots_to_drain.push(slot);
+                let _ = pool.remove_evicted_resume(&key);
             }
         }
 
@@ -558,24 +530,26 @@ impl WarmSessionPool {
                     meta.usage_seq = usage_seq;
                     meta.idle_ttl = spec.idle_ttl;
                 }
-                return SlotAcquisition::UseSlot {
-                    slot: existing,
+                return Ok(SlotAcquisition {
+                    slot: Some((existing, None)),
                     slots_to_drain,
-                    remembered_resume_id: None,
-                };
+                });
             }
-            // Isolation tuple mismatch (or draining slot): drain old `-pgid` and never resume old session!
-            if let Some(old) = pool.entries.remove(&spec.session_key) {
-                old.set_phase(WarmSessionPhase::Draining);
-                slots_to_drain.push(old);
-            }
+            // A session started under other isolation must never be resumed under this one.
+            pool.remove_exact(&existing);
+            existing.set_phase(WarmSessionPhase::Draining);
+            slots_to_drain.push(existing);
             let _ = pool.remove_evicted_resume(&spec.session_key);
         }
 
         while pool.entries.len() >= self.config.max_sessions {
             let Some(evicted) = pool.evict_lru_idle() else {
-                return SlotAcquisition::PoolBusyColdFallback { slots_to_drain };
+                return Ok(SlotAcquisition {
+                    slot: None,
+                    slots_to_drain,
+                });
             };
+            pool.remember_evicted_slot(&evicted);
             slots_to_drain.push(evicted);
         }
 
@@ -590,68 +564,39 @@ impl WarmSessionPool {
         pool.entries
             .insert(spec.session_key.clone(), Arc::clone(&slot));
 
-        SlotAcquisition::UseSlot {
-            slot,
+        Ok(SlotAcquisition {
+            slot: Some((slot, remembered_resume_id)),
             slots_to_drain,
-            remembered_resume_id,
-        }
+        })
     }
 
     pub(super) fn remove_exact_slot(&self, slot: &Arc<WarmSessionSlot>) {
-        let mut pool = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if pool
-            .entries
-            .get(&slot.session_key)
-            .is_some_and(|cur| Arc::ptr_eq(cur, slot))
-        {
-            pool.entries.remove(&slot.session_key);
-        }
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_exact(slot);
     }
 }
 
+/// Reclaim the child of each slot once its running turn releases it; returns the confirmed reaps.
+/// After `cancel_token` fires, busy slots are left to their running turn, which reclaims its own
+/// child when it finds the slot draining.
 pub(super) async fn drain_slots(
     slots: Vec<Arc<WarmSessionSlot>>,
     grace: Duration,
     ledger_sink: &ProcessLedgerSink,
+    cancel_token: &CancellationToken,
 ) -> Vec<WarmLedgerEvent> {
     let mut reaped_events = Vec::new();
     for slot in slots {
-        let mut guard = slot.turn_lock.lock().await;
-        if let Some(proc) = guard.take() {
-            drop(guard);
-            let (confirmed, _, ownership, ledger_key) = proc.drain_and_reap(grace).await;
-            if confirmed {
-                let event = WarmLedgerEvent::WarmSessionReaped {
-                    ledger_key,
-                    ownership,
-                };
-                ledger_sink.emit(event.clone()).await;
-                reaped_events.push(event);
-            }
+        let proc = tokio::select! {
+            biased;
+            mut held = slot.turn_lock.lock() => held.take(),
+            () = cancel_token.cancelled() => continue,
+        };
+        if let Some(proc) = proc {
+            reaped_events.extend(proc.reclaim(grace, ledger_sink).await.reaped_event);
         }
     }
     reaped_events
-}
-
-pub(super) async fn emit_warm_session_turn_retained(
-    request: &CliRunRequest,
-    response: &CliRunResponse,
-    retained_proc: Option<&LiveWarmProcess>,
-    ledger_sink: &ProcessLedgerSink,
-) {
-    if request.target_runner_instance_id.is_none()
-        || response.process_reclamation != ProcessReclamationOutcome::WarmRetained
-    {
-        return;
-    }
-    let Some(proc) = retained_proc else {
-        return;
-    };
-    ledger_sink
-        .emit(WarmLedgerEvent::WarmSessionTurnRetained {
-            run_id: request.run_id.clone(),
-            ledger_key: proc.ledger_key.clone(),
-            ownership: proc.handle.ownership().clone(),
-        })
-        .await;
 }
