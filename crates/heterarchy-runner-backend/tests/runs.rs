@@ -566,12 +566,12 @@ async fn agy_idle_watchdog_recovers_a_finished_reply_or_times_out_a_stall() -> T
     write_agy_transcript(
         dir.path(),
         ready,
-        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Completed analysis"}),
+        &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE", "content": "Completed analysis"}),
     )?;
     write_agy_transcript(
         dir.path(),
         stalled,
-        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Intermediate step", "tool_calls": [{"name": "run_command"}]}),
+        &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE", "content": "Intermediate step", "tool_calls": [{"name": "run_command"}]}),
     )?;
     let agy = write_executable(
         dir.path(),
@@ -579,6 +579,7 @@ async fn agy_idle_watchdog_recovers_a_finished_reply_or_times_out_a_stall() -> T
         &format!(
             r#"#!/bin/sh
 idle() {{
+  printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_index":0,"state":"DONE","step_type":"user_input"}}}}\n' "$1"
   printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_type":"agent_response","response":"Interim text"}}}}\n' "$1"
   printf 'root agent idle; waiting for 1 background task(s) to finish\n' >&2
 }}
@@ -635,7 +636,7 @@ async fn agy_reporting_its_own_timeout_never_finishes_a_text_only_turn() -> Test
     write_agy_transcript(
         dir.path(),
         conversation,
-        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Waiting for the build"}),
+        &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE", "content": "Waiting for the build"}),
     )?;
     let agy = write_executable(
         dir.path(),
@@ -643,6 +644,7 @@ async fn agy_reporting_its_own_timeout_never_finishes_a_text_only_turn() -> Test
         &format!(
             r#"#!/bin/sh
 printf '{{"event":"init","conversation_id":"{conversation}"}}\n'
+printf '{{"event":"step_update","step_update":{{"step_index":0,"state":"DONE","step_type":"user_input"}}}}\n'
 case "$*" in
   *STDERR*) printf 'print timeout: turn in progress, 1 background task(s) still running\n' >&2; exit 3 ;;
   *RESULT*)
@@ -700,12 +702,12 @@ async fn agy_idle_deadline_extends_only_while_task_logs_grow() -> TestResult {
     let build_state = write_agy_transcript(
         dir.path(),
         building,
-        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Waiting for the build"}),
+        &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE", "content": "Waiting for the build"}),
     )?;
     let hang_state = write_agy_transcript(
         dir.path(),
         hanging,
-        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Running build", "tool_calls": [{"name": "run_command"}]}),
+        &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE", "content": "Running build", "tool_calls": [{"name": "run_command"}]}),
     )?;
     let agy = write_executable(
         dir.path(),
@@ -716,6 +718,7 @@ case "$*" in
   *HANG* | *CHATTY* | *THINKING*) id={hanging}; log="{}" ;;
   *) id={building}; log="{}" ;;
 esac
+printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_index":0,"state":"DONE","step_type":"user_input"}}}}\n' "$id"
 printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_type":"agent_response","response":"Waiting for the build"}}}}\n' "$id"
 printf 'root agent idle; waiting for 1 background task(s) to finish\n' >&2
 case "$*" in *CHATTY*) for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.3; printf 'GET / 200\n' >> "$log"; done ;; esac

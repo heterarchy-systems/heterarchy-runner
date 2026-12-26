@@ -203,10 +203,22 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
     fs::create_dir_all(&logs_dir)?;
     let transcript = logs_dir.join("transcript_full.jsonl");
     let init_line = format!(r#"{{"event":"init","conversation_id":"{cid}"}}"#);
-    let interim = format!(
+    // While a background task runs, the real CLI holds its finished reply back from stdout.
+    let live = format!(
         "{init_line}\n{}\n",
-        r#"{"event":"step_update","step_update":{"step_type":"agent_response","response":"Waiting for the build"}}"#
+        concat!(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"user_input"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"system_message"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":5,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}"#,
+        )
     );
+    let agent_text = r#"{"event":"step_update","step_update":{"step_type":"agent_response","response":"Waiting for the build"}}"#;
+    let interim = format!("{live}{agent_text}\n");
+    let unannounced = format!("{init_line}\n{agent_text}\n");
     let ended_by = |reason: &str| {
         format!(
             "{init_line}\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Built\",\"finished_reason\":\"{reason}\"}}}}\n"
@@ -227,17 +239,27 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
     fs::write(
         logs_dir.join("transcript.jsonl"),
         concat!(
-            r#"{"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Final synthesis","content":"Recovered <clipped> answer"}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":6,"status":"DONE","thinking":"Final synthesis","content":"Recovered <clipped> answer"}"#,
             "\n",
         ),
     )?;
     assert_eq!(recover(&interim).await?.reply, None);
 
+    // Nothing of this turn is recorded yet: the final step is the previous turn's.
     let mut content = concat!(
-        r#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"Interim preamble","tool_calls":[{"name":"run_command"}]}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","content":"Previous answer"}"#,
         "\n",
     )
     .to_owned();
+    fs::write(&transcript, &content)?;
+    assert_eq!(recover(&live).await?.reply, None);
+
+    content.push_str(concat!(
+        r#"{"type":"PLANNER_RESPONSE","step_index":4,"status":"DONE","content":"Interim preamble","tool_calls":[{"name":"run_command"}]}"#,
+        "\n",
+        r#"{"type":"GENERIC","step_index":5,"status":"RUNNING"}"#,
+        "\n",
+    ));
     fs::write(&transcript, &content)?;
     for stdout in [
         &interim,
@@ -253,18 +275,19 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
     assert_eq!(finished.reply.as_deref(), Some("Built"));
 
     content.push_str(
-        r#"{"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Final synthesis","content":"Recovered final answer"}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":6,"status":"DONE","thinking":"Final synthesis","content":"Recovered final answer"}"#,
     );
     content.push('\n');
     fs::write(&transcript, &content)?;
-    let recovered = recover(&interim).await?;
-    assert_eq!(recovered.reply.as_deref(), Some("Recovered final answer"));
-    assert_eq!(
-        recovered.reasoning_summary.as_deref(),
-        Some("Final synthesis")
-    );
-    // Without agent text from this turn, the final step may belong to the previous one.
-    assert_eq!(recover(&init_line).await?.reply, None);
+    for stdout in [&live, &interim] {
+        let recovered = recover(stdout).await?;
+        assert_eq!(recovered.reply.as_deref(), Some("Recovered final answer"));
+        assert_eq!(
+            recovered.reasoning_summary.as_deref(),
+            Some("Final synthesis")
+        );
+    }
+    assert_eq!(recover(&unannounced).await?.reply, None);
 
     // A kill can tear the message that woke the agent; the step before it is then no proof.
     content.push_str(r#"{"type":"SYSTEM_MESSAGE","#);

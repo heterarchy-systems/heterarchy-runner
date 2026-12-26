@@ -218,6 +218,7 @@ async fn second_turn_reuses_the_live_process_for_every_provider() -> TestResult 
 /// Shows interim text first; after a `LATE_RESULT` prompt it owes the `result` for a long time.
 const AGY_LATE_RESULT: &str = r#"#!/bin/sh
 while IFS= read -r line; do
+  printf '{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}\n'
   printf '{"event":"step_update","conversation_id":"88888888-9999-4aaa-8bbb-cccccccccccc","step_update":{"step_type":"agent_response","response":"agy-pid=%s"}}\n' "$$"
   case "$line" in *LATE_RESULT*) sleep 60 ;; esac
   printf '{"event":"result","conversation_id":"88888888-9999-4aaa-8bbb-cccccccccccc","result":{"status":"SUCCESS"}}\n'
@@ -231,7 +232,7 @@ async fn recovered_agy_timeout_reclaims_the_child_that_still_owes_a_result() -> 
     write_agy_transcript(
         dir.path(),
         conversation,
-        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Final answer"}),
+        &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE", "content": "Final answer"}),
     )?;
     let agy = write_executable(dir.path(), "mock-agy", AGY_LATE_RESULT)?;
     let mut config = loopback_test_config(2)?;
@@ -268,12 +269,12 @@ async fn warm_agy_idle_stall_recovers_only_a_final_reply() -> TestResult {
     write_agy_transcript(
         dir.path(),
         finished,
-        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Final answer"}),
+        &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE", "content": "Final answer"}),
     )?;
     write_agy_transcript(
         dir.path(),
         pending,
-        &json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Running build", "tool_calls": [{"name": "run_command"}]}),
+        &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE", "content": "Running build", "tool_calls": [{"name": "run_command"}]}),
     )?;
     let agy = write_executable(
         dir.path(),
@@ -283,6 +284,7 @@ async fn warm_agy_idle_stall_recovers_only_a_final_reply() -> TestResult {
 while IFS= read -r line; do
   case "$line" in *FINISHED*) id={finished} ;; *) id={pending} ;; esac
   sleep 60 & echo $! > "{}/$id.pid"
+  printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_index":0,"state":"DONE","step_type":"user_input"}}}}\n' "$id"
   printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_type":"agent_response","response":"Interim text"}}}}\n' "$id"
   printf 'root agent idle; waiting for 1 background task(s) to finish\n' >&2
 done

@@ -114,10 +114,15 @@ pub(super) fn measure_agy_task_log_bytes(id: Uuid, dirs: &AgyDirs) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// Return the reply of the last `PLANNER_RESPONSE` when it is done, awaits no tool call and no
-/// later message woke the agent again. `transcript.jsonl` cuts long replies, so only the full
-/// file counts, and only when its last line is whole: a torn step may be that later message.
-pub(super) fn read_agy_terminal_planner_reply(id: Uuid, dirs: &AgyDirs) -> Option<String> {
+/// Return the reply of the last `PLANNER_RESPONSE` when it comes after `input_step`, is done,
+/// awaits no tool call and no later message woke the agent again. `transcript.jsonl` cuts long
+/// replies, so only the full file counts, and only when its last line is whole: a torn step may
+/// be that later message.
+pub(super) fn read_agy_terminal_planner_reply(
+    id: Uuid,
+    input_step: u64,
+    dirs: &AgyDirs,
+) -> Option<String> {
     let file = open_transcript(id, dirs, "transcript_full.jsonl")?;
     let len = file.metadata().map_or(0, |meta| meta.len());
     let offset = len.saturating_sub(MAX_TRANSCRIPT_READ_BYTES);
@@ -144,7 +149,11 @@ pub(super) fn read_agy_terminal_planner_reply(id: Uuid, dirs: &AgyDirs) -> Optio
                     .get("tool_calls")
                     .and_then(Value::as_array)
                     .is_some_and(|calls| !calls.is_empty());
-                latest_reply = (done && !calls_tools)
+                let this_turn = obj
+                    .get("step_index")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|step| step > input_step);
+                latest_reply = (this_turn && done && !calls_tools)
                     .then(|| string_field(&obj, &["content", "response", "text"]))
                     .flatten();
             }

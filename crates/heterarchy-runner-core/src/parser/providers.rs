@@ -132,6 +132,8 @@ pub(crate) fn parse_codex_output(stdout: &[u8]) -> Result<CliParsedOutput, Reply
 
 #[derive(Default)]
 struct AgyParseState {
+    /// `step_index` of this turn's input; every step of this turn comes after it.
+    input_step: Option<u64>,
     reply: Option<String>,
     step_reply: Option<String>,
     delta_reply: String,
@@ -187,6 +189,9 @@ impl AgyParseState {
         if event_type == "step_update" && step_type == Some("thinking") {
             self.reasoning
                 .push(&extract_reasoning_summary(step_update, true).unwrap_or_default());
+        }
+        if event_type == "step_update" && step_type == Some("user_input") {
+            self.input_step = step_update.get("step_index").and_then(Value::as_u64);
         }
         if event_type == "step_update" && step_type == Some("agent_response") {
             self.step_reply = string_field(step_update, &["response", "text", "content"])
@@ -266,8 +271,8 @@ pub(crate) async fn parse_agy_output(
 
 /// Extract `agy` output after timeout or idle interruption. Without a successful `result`,
 /// stdout text may be interim, so the reply is the terminal `PLANNER_RESPONSE.content` of
-/// `transcript_full.jsonl`. It counts only when this turn's stdout carried agent text: a resumed
-/// conversation still ends with the previous turn's reply until the new input is recorded.
+/// `transcript_full.jsonl`. It counts only after the input step this turn's stdout announced: a
+/// resumed conversation still ends with the previous turn's reply until the new one is recorded.
 ///
 /// # Errors
 /// Returns [`ReplyLimitExceeded`] if the recovered assistant reply exceeds
@@ -299,14 +304,15 @@ async fn parse_agy_output_inner(
         }
     }
 
-    let delta_reply = Some(state.delta_reply).filter(|text| !text.trim().is_empty());
-    let agent_text = state.step_reply.or(delta_reply);
     let reply = if !recover_transcript_reply || state.terminal_success {
-        state.reply.or(agent_text)
-    } else if agent_text.is_some() {
-        read_conversation(conversation_id, dirs, read_agy_terminal_planner_reply)
-            .await
-            .flatten()
+        let delta_reply = Some(state.delta_reply).filter(|text| !text.trim().is_empty());
+        state.reply.or(state.step_reply).or(delta_reply)
+    } else if let Some(input_step) = state.input_step {
+        read_conversation(conversation_id, dirs, move |id, dirs| {
+            read_agy_terminal_planner_reply(id, input_step, dirs)
+        })
+        .await
+        .flatten()
     } else {
         None
     };

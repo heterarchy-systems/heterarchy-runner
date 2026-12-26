@@ -318,7 +318,7 @@ pub fn write_agy_transcript(
     for sub in ["logs", "tasks"] {
         fs::create_dir_all(base.join(sub))?;
     }
-    let input = json!({"type": "USER_INPUT", "content": "go"});
+    let input = json!({"type": "USER_INPUT", "step_index": 0, "content": "go"});
     fs::write(
         base.join("logs/transcript_full.jsonl"),
         format!("{input}\n{planner}\n"),
