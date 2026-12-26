@@ -4,14 +4,16 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::pgid::{
-    ProcessError, TerminationDisposition, check_leader_exited_blocking, exit_code_from_status,
-    spawn_group_isolated_with_stdio, terminate_owned_group,
+    ProcessError, SpawnedProcessHandle, TerminationDisposition, check_leader_exited_blocking,
+    exit_code_from_status, spawn_group_isolated_with_stdio, terminate_owned_group,
 };
 use super::{ChildTimingConfig, CliRunSupervisionOptions, StreamOutboundEvent, supervise_cli_run};
 use crate::path_guard::TempIsolatedCwd;
@@ -76,10 +78,10 @@ async fn supervise_cli_run_kills_child_and_grandchild_on_cancel_and_timeout() ->
     let pre_cancelled = CancellationToken::new();
     pre_cancelled.cancel();
     let pre_cancelled_response = supervise_cli_run(
-        mock_codex_request("run-pre-cancelled-test", &script, 10_000)?,
-        ValidatedEnvContext::empty(),
-        test_supervision_options(),
-        pre_cancelled,
+        &mock_codex_request("run-pre-cancelled-test", &script, 10_000)?,
+        &ValidatedEnvContext::empty(),
+        &test_supervision_options(),
+        &pre_cancelled,
         None,
     )
     .await;
@@ -93,13 +95,16 @@ async fn supervise_cli_run_kills_child_and_grandchild_on_cancel_and_timeout() ->
     let cancel = CancellationToken::new();
     let (tx, mut rx) = mpsc::channel(16);
     let cancel_clone = cancel.clone();
-    let task = tokio::spawn(supervise_cli_run(
-        req,
-        ValidatedEnvContext::empty(),
-        test_supervision_options(),
-        cancel_clone,
-        Some(tx),
-    ));
+    let task = tokio::spawn(async move {
+        supervise_cli_run(
+            &req,
+            &ValidatedEnvContext::empty(),
+            &test_supervision_options(),
+            &cancel_clone,
+            Some(&tx),
+        )
+        .await
+    });
 
     let mut saw_live = false;
     while let Some(ev) = rx.recv().await {
@@ -129,10 +134,10 @@ async fn supervise_cli_run_kills_child_and_grandchild_on_cancel_and_timeout() ->
 
     let _ = fs::remove_file(&pid_file);
     let resp_to = supervise_cli_run(
-        mock_codex_request("run-timeout-test", &script, 250)?,
-        ValidatedEnvContext::empty(),
-        test_supervision_options(),
-        CancellationToken::new(),
+        &mock_codex_request("run-timeout-test", &script, 250)?,
+        &ValidatedEnvContext::empty(),
+        &test_supervision_options(),
+        &CancellationToken::new(),
         None,
     )
     .await;
@@ -252,10 +257,10 @@ async fn supervise_cli_run_codex_isolates_codex_home_with_empty_config_and_clean
     let mut options = test_supervision_options();
     options.home_override = Some(fake_home.clone());
     let response = supervise_cli_run(
-        req,
-        ValidatedEnvContext::empty(),
-        options,
-        CancellationToken::new(),
+        &req,
+        &ValidatedEnvContext::empty(),
+        &options,
+        &CancellationToken::new(),
         None,
     )
     .await;
@@ -263,5 +268,192 @@ async fn supervise_cli_run_codex_isolates_codex_home_with_empty_config_and_clean
     let isolated_codex_home = response.reply.ok_or("missing reply")?;
     assert_ne!(Path::new(&isolated_codex_home), host_codex.as_path());
     assert!(!Path::new(&isolated_codex_home).exists());
+    Ok(())
+}
+
+/// Spawn a leader that waits on a `sleep`; returns its handle and the pid of the `sleep`.
+fn spawn_leader_with_descendant(
+    dir: &Path,
+) -> Result<(SpawnedProcessHandle, u32), Box<dyn std::error::Error>> {
+    let pid_file = dir.join("descendant.pid");
+    let script = dir.join("leader");
+    write_script(
+        &script,
+        &format!(
+            "#!/bin/sh\n/bin/sleep 60 &\necho $! > '{0}.tmp'\n/bin/mv '{0}.tmp' '{0}'\nwait\n",
+            pid_file.display()
+        ),
+    )?;
+    let handle = spawn_group_isolated_with_stdio(
+        &script,
+        &[],
+        dir,
+        &BTreeMap::new(),
+        [Stdio::null(), Stdio::null(), Stdio::null()],
+    )?;
+    if !wait_until(|| pid_file.exists()) {
+        return Err("the leader never started its descendant".into());
+    }
+    let descendant = fs::read_to_string(&pid_file)?.trim().parse()?;
+    Ok((handle, descendant))
+}
+
+fn wait_until(condition: impl Fn() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    while !condition() {
+        if started.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// The leader must die before the files dropped next to the handle; the rest of the group takes
+/// waiting, so it may not be killed on the runtime.
+#[test]
+fn dropping_a_live_handle_kills_the_leader_at_once_and_its_group_on_the_blocking_pool() -> TestResult
+{
+    let dir = TempIsolatedCwd::new("heterarchy-dropped-handle-")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()?;
+    let (handle, descendant) = spawn_leader_with_descendant(dir.path())?;
+    let leader = handle.ownership().pid;
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let _busy = runtime.spawn_blocking(move || gate.recv());
+    {
+        let _entered = runtime.enter();
+        drop(handle);
+    }
+    assert!(wait_until(|| !is_pid_alive(leader)));
+    assert!(is_pid_alive(descendant));
+    release.send(())?;
+    assert!(wait_until(|| !is_pid_alive(descendant)));
+    Ok(())
+}
+
+#[test]
+fn dropping_a_live_handle_after_runtime_shutdown_still_kills_its_group() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-late-handle-")?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let stopped = runtime.handle().clone();
+    let (handle, descendant) = spawn_leader_with_descendant(dir.path())?;
+    let leader = handle.ownership().pid;
+    drop(runtime);
+    {
+        let _entered = stopped.enter();
+        drop(handle);
+    }
+    assert!(!is_pid_alive(leader) && !is_pid_alive(descendant));
+    Ok(())
+}
+
+/// Occupy the only blocking thread so that every other job waits for at least `HOLD`: the next
+/// hold is queued before this one starts to wait, hence ahead of any job submitted meanwhile.
+fn hold_blocking_pool(stop: Arc<AtomicBool>) {
+    const HOLD: Duration = Duration::from_millis(130);
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    tokio::task::spawn_blocking(move || hold_blocking_pool(stop));
+    std::thread::sleep(HOLD);
+}
+
+/// Three step lines fill the first chunk of the post-exit drain, and projecting them takes longer
+/// than the drain may last. The `result` line comes after them.
+#[test]
+fn slow_projection_does_not_cost_output_left_in_the_pipe_at_exit() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-slow-projection-")?;
+    let script = dir.path().join("mock-agy");
+    write_script(
+        &script,
+        r#"#!/bin/sh
+ID=00000000-0000-4000-8000-00000000000a
+PAD=$(printf '%02600d' 0)
+step() { printf '{"event":"step_update","conversation_id":"%s","step_update":{"step_type":"tool","step_index":%s,"pad":"%s"}}\n' "$ID" "$1" "$PAD"; }
+finish() {
+  for n in 1 2 3 4; do step "$n"; done
+  printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"late answer"}}\n' "$ID"
+  exit 0
+}
+trap finish TERM
+step 0
+while :; do /bin/sleep 0.05; done
+"#,
+    )?;
+    let request: CliRunRequest = serde_json::from_value(serde_json::json!({
+        "run_id": "run-slow-projection",
+        "provider": "agy",
+        "binary_override": script,
+        "model_id": "gemini-4-hydrogen",
+        "effect": "high",
+        "prompt": "hello",
+        "timeout_ms": 1_500,
+    }))?;
+    let mut options = test_supervision_options();
+    options.home_override = Some(dir.path().to_path_buf());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = mpsc::channel(64);
+    let (response, last_event) = runtime.block_on(async {
+        let run = Box::pin(async move {
+            supervise_cli_run(
+                &request,
+                &ValidatedEnvContext::empty(),
+                &options,
+                &CancellationToken::new(),
+                Some(&tx),
+            )
+            .await
+        });
+        let slow_down_once_live = async {
+            let mut last = None;
+            while let Some(event) = rx.recv().await {
+                if let StreamOutboundEvent::Live(live) = event {
+                    if last.is_none() {
+                        let stop = Arc::clone(&stop);
+                        tokio::task::spawn_blocking(move || hold_blocking_pool(stop));
+                    }
+                    last = Some(live.event_type);
+                }
+            }
+            last
+        };
+        tokio::join!(run, slow_down_once_live)
+    });
+    stop.store(true, Ordering::Relaxed);
+
+    assert_eq!(response.reply.as_deref(), Some("late answer"));
+    assert_eq!(response.execution_status, ExecutionStatus::Completed);
+    assert_eq!(last_event.as_deref(), Some("result"));
+    Ok(())
+}
+
+/// The stored start time must not depend on the locale or time zone the Runner was started in.
+#[cfg(target_os = "macos")]
+#[test]
+fn recorded_start_time_is_in_the_c_locale_and_utc() -> TestResult {
+    let mut handle = spawn_group_isolated_with_stdio(
+        Path::new("/bin/sleep"),
+        &[OsString::from("60")],
+        Path::new("/"),
+        &BTreeMap::new(),
+        [Stdio::null(), Stdio::null(), Stdio::null()],
+    )?;
+    let start_time = handle.ownership().start_time.clone();
+    terminate_owned_group(&mut handle, Duration::from_millis(50))?;
+    handle.reap()?;
+    let output = std::process::Command::new("/bin/date")
+        .args(["-u", "-j", "-f", "%a %b %e %T %Y", &start_time, "+%s"])
+        .env("LC_ALL", "C")
+        .output()?;
+    let started = Duration::from_secs(String::from_utf8(output.stdout)?.trim().parse()?);
+    let age = std::time::UNIX_EPOCH.elapsed()?.abs_diff(started);
+    assert!(age < Duration::from_secs(60), "{start_time}");
     Ok(())
 }

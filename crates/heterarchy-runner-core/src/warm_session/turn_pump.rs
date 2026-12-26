@@ -110,7 +110,7 @@ impl<'a> TurnPump<'a> {
                 }
                 reason = self.deadlines.expired() => return Err(TurnStop::terminated(reason)),
                 () = sleep_until_some(agy_idle_deadline) => {
-                    if let Some(idle_ms) = self.agy_watchdog.on_idle_deadline(&mut self.feed) {
+                    if let Some(idle_ms) = self.agy_watchdog.on_idle_deadline(&mut self.feed).await {
                         return Err(TurnStop::terminated(
                             TerminationReason::AgyBackgroundIdleStall { idle_ms },
                         ));
@@ -136,14 +136,14 @@ impl<'a> TurnPump<'a> {
                     Ok(n) => {
                         let accepted =
                             append_capped(&mut self.stderr, &self.err_chunk[..n], MAX_CLI_STDERR_BYTES);
-                        self.agy_watchdog.on_stderr_bytes(accepted, &mut self.feed);
+                        self.agy_watchdog.on_stderr_bytes(accepted, &mut self.feed).await;
                         if accepted.len() < n {
                             return Err(TurnStop::STDERR_LIMIT);
                         }
                     }
                 },
                 () = self.agy_watchdog.poll_tick() => {
-                    self.agy_watchdog.on_poll_tick(&mut self.feed);
+                    self.agy_watchdog.on_poll_tick(&mut self.feed).await;
                 }
                 () = self.leader_poll.tick() => {
                     if check_leader_exited_blocking(&proc.handle).await {

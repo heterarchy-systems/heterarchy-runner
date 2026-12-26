@@ -104,9 +104,7 @@ pub(super) async fn initialize_codex_app_server(
     let thread_id = reply.thread_id.ok_or_else(|| {
         CodexInitError::Failed("codex thread/start response omitted thread.id".to_owned())
     })?;
-    if resume_session_id.is_none() {
-        bootstrap_codex_quota(proc, &thread_id, cancel).await;
-    }
+    bootstrap_codex_quota(proc, &thread_id, cancel).await;
     Ok(thread_id)
 }
 

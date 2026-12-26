@@ -103,8 +103,8 @@ pub struct RunnerState {
     ledger_io_lock: Arc<Mutex<()>>,
     run_streams: Arc<Mutex<RunStreamRegistry>>,
     quota_prober: QuotaProber,
-    boot_id: String,
-    runner_instance_id: String,
+    boot_id: Arc<str>,
+    runner_instance_id: Arc<str>,
     task_tracker: TaskTracker,
     shutdown_token: CancellationToken,
     home_override: Option<PathBuf>,
@@ -189,8 +189,8 @@ impl RunnerState {
             ledger_io_lock: Arc::new(Mutex::new(())),
             run_streams: Arc::new(Mutex::new(RunStreamRegistry::default())),
             quota_prober: QuotaProber::default(),
-            boot_id,
-            runner_instance_id,
+            boot_id: boot_id.into(),
+            runner_instance_id: runner_instance_id.into(),
             task_tracker: TaskTracker::new(),
             shutdown_token: CancellationToken::new(),
             home_override: config.home_override.clone(),
@@ -271,6 +271,7 @@ impl RunnerState {
             excluded_build_root,
             home_override: self.home_override.clone(),
             termination_grace: self.timing.termination_grace,
+            live_config: Arc::clone(&self.cli_config),
         }
     }
 
@@ -311,11 +312,10 @@ impl RunnerState {
         }
         let state = self.clone();
         let cancel = self.shutdown_token.child_token();
-        let notify = self.warm_sessions.wakeup_notify();
         let grace = self.timing.termination_grace;
         self.task_tracker.spawn(async move {
             loop {
-                let notified = notify.notified();
+                let notified = state.warm_sessions.wakeup_notify().notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
@@ -355,6 +355,23 @@ impl RunnerState {
         &self.task_tracker
     }
 
+    /// Run `work` to its end on a tracked task, so an HTTP caller that disconnects cannot cut it
+    /// off halfway. Returns `None` if the task died.
+    pub(crate) async fn finish_on_tracked_task<T, Fut>(
+        &self,
+        work: impl FnOnce(Self) -> Fut,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        self.task_tracker
+            .spawn(work(self.clone()))
+            .await
+            .inspect_err(|err| tracing::error!(%err, "tracked request task failed"))
+            .ok()
+    }
+
     #[must_use]
     pub fn home_override(&self) -> Option<&PathBuf> {
         self.home_override.as_ref()
@@ -377,11 +394,10 @@ impl RunnerState {
     }
 
     fn set_cli_config(&self, next: CliConfig) {
-        let mut guard = self
+        *self
             .cli_config
             .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = next;
+            .unwrap_or_else(PoisonError::into_inner) = next;
         self.quota_prober.invalidate_cache();
     }
 
@@ -472,7 +488,7 @@ impl RunnerState {
     async fn flush_active_process_ledger_async(&self, state_dir: Arc<RuntimeStateDir>) {
         let ledger = Arc::clone(&self.active_process_ledger);
         let io_lock = Arc::clone(&self.ledger_io_lock);
-        let _ = tokio::task::spawn_blocking(move || {
+        let flushed = tokio::task::spawn_blocking(move || {
             let _io_guard = lock_or_recover(&io_lock);
             let snapshot: Vec<ActiveProcessLedgerEntry> =
                 lock_or_recover(&ledger).values().cloned().collect();
@@ -481,6 +497,9 @@ impl RunnerState {
             }
         })
         .await;
+        if let Err(err) = flushed {
+            tracing::error!(%err, "active_processes.json write task failed");
+        }
     }
 
     /// Register a bounded event replay journal, retained for replay after the guard is dropped.
@@ -510,7 +529,13 @@ impl RunnerState {
         self.warm_sessions.begin_shutdown();
         self.shutdown_token.cancel();
         self.task_tracker.close();
-        let _ = tokio::time::timeout(SHUTDOWN_DRAIN_BUDGET, self.task_tracker.wait()).await;
+        let drained = tokio::time::timeout(SHUTDOWN_DRAIN_BUDGET, self.task_tracker.wait()).await;
+        if drained.is_err() {
+            tracing::warn!(
+                unfinished_tasks = self.task_tracker.len(),
+                "shutdown drain budget expired before every background task ended"
+            );
+        }
         let grace = self.timing.termination_grace;
         let events = self.warm_sessions.shutdown(grace).await;
         for event in events {

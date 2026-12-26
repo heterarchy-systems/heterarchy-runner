@@ -75,7 +75,7 @@ async fn run_stream_json_turn(
             Ok(line) => {
                 stdout.extend_from_slice(&line);
                 stdout.push(b'\n');
-                pump.feed.project_line(&line);
+                pump.feed.project_line(&line).await;
                 if is_turn_boundary(provider, &line) {
                     break None;
                 }
@@ -92,7 +92,7 @@ async fn run_stream_json_turn(
         live_reasoning: pump.feed.reasoning_summary(),
     };
     match stop {
-        None => Ok(output.settle(request, &meta)),
+        None => Ok(output.settle(request, &meta).await),
         Some(TurnStop::ChildGone(what)) => Err(WarmTurnFailure::ChildGone {
             diagnostic: bounded_stderr_diagnostic(output.stderr)
                 .unwrap_or_else(|| format!("warm {provider} {what} before turn result")),
@@ -104,12 +104,12 @@ async fn run_stream_json_turn(
             stdout_truncated,
             stderr_truncated,
         }) => {
-            let recovered = matches!(reason, TerminationReason::TimedOut { .. })
-                .then(|| {
-                    let note = "agy root turn completed prior to runner timeout".to_owned();
-                    output.recover_agy(request, &meta, note)
-                })
-                .flatten();
+            let recovered = if matches!(reason, TerminationReason::TimedOut { .. }) {
+                let note = "agy root turn completed prior to runner timeout".to_owned();
+                output.recover_agy(request, &meta, note).await
+            } else {
+                None
+            };
             Err(recovered.map_or(
                 WarmTurnFailure::Terminated {
                     reason,

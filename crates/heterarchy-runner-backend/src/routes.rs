@@ -171,6 +171,19 @@ fn invalid_run_request(message: impl Into<String>) -> RouteError {
     error_envelope(StatusCode::BAD_REQUEST, "INVALID_RUN_REQUEST", message)
 }
 
+/// Run a handler's filesystem work off the async runtime threads.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, RouteError> {
+    tokio::task::spawn_blocking(work).await.map_err(|err| {
+        error_envelope(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            format!("blocking request task failed: {err}"),
+        )
+    })
+}
+
 fn load_cli_config(state: &RunnerState) -> Result<CliConfig, RouteError> {
     state
         .cli_config()

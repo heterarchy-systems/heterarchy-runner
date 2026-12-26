@@ -45,18 +45,19 @@ pub(super) async fn post_runs(
     Json(request): Json<CliRunRequest>,
 ) -> Result<Json<CliRunResponse>, RouteError> {
     let AdmittedRun {
+        request,
         spec,
         protected,
         permit,
         cancel_token,
         active_guard,
-    } = match admit_run_request(&state, &request).await? {
+    } = match admit_run_request(&state, request).await? {
         RunAdmission::Refused(refused) => return Ok(Json(*refused)),
         RunAdmission::Admitted(admitted) => *admitted,
     };
     let cancel_on_disconnect = (!protected).then(|| cancel_token.clone().drop_guard());
     let (response_tx, response_rx) = oneshot::channel();
-    state.clone().task_tracker().spawn(async move {
+    state.task_tracker().clone().spawn(async move {
         let held = (active_guard, permit);
         let response = Box::pin(supervise_run(&state, request, spec, cancel_token, None)).await;
         if protected {
@@ -86,12 +87,13 @@ pub(super) async fn post_runs_stream(
     Json(request): Json<CliRunRequest>,
 ) -> Result<Response, RouteError> {
     let AdmittedRun {
+        request,
         spec,
         protected,
         permit,
         cancel_token,
         active_guard,
-    } = match admit_run_request(&state, &request).await? {
+    } = match admit_run_request(&state, request).await? {
         RunAdmission::Refused(refused) => {
             return Ok(build_sse_response(final_event_stream(&refused)));
         }
@@ -103,10 +105,11 @@ pub(super) async fn post_runs_stream(
     let stream_guard = state.create_run_stream(&request.run_id);
     let stream = ReplaySseStream::new(Arc::clone(stream_guard.journal()), 0, cancel_on_disconnect);
 
-    state.clone().task_tracker().spawn(async move {
+    state.task_tracker().clone().spawn(async move {
+        let journal = stream_guard.journal();
+        // A local drops before the captured `stream_guard`, so a panic also releases the run
+        // before its stream closes.
         let held = (active_guard, permit);
-        let journal = Arc::clone(stream_guard.journal());
-        let _stream_guard = stream_guard;
         let (events, mut live_events) = mpsc::channel(LIVE_EVENT_CHANNEL_CAPACITY);
         let record_events = async {
             while let Some(event) = live_events.recv().await {
@@ -118,7 +121,7 @@ pub(super) async fn post_runs_stream(
         };
         let live = LiveSink {
             events,
-            journal: Arc::clone(&journal),
+            journal: Arc::clone(journal),
         };
         let supervise = Box::pin(supervise_run(
             &state,

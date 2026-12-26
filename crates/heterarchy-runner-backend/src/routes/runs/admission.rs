@@ -14,7 +14,9 @@ use super::mcp_mount::{BridgeGrant, McpMount};
 use crate::mcp_hub::DriverEpochRegistrationError;
 use crate::mcp_security::DagWriteIntentContext;
 use crate::routes::mcp::mcp_hub_error_response;
-use crate::routes::{RouteError, error_envelope, invalid_run_request, load_cli_config};
+use crate::routes::{
+    RouteError, error_envelope, invalid_run_request, load_cli_config, run_blocking,
+};
 use crate::scheduler::{LaneAcquireError, LanePermit};
 use crate::state::{
     ActiveRunGuard, ActiveRunRegistrationError, ProtectedRunRegistrationError, RunnerState,
@@ -28,6 +30,7 @@ pub(super) struct AdmittedRunSpec {
 }
 
 pub(super) struct AdmittedRun {
+    pub(super) request: CliRunRequest,
     pub(super) spec: AdmittedRunSpec,
     pub(super) protected: bool,
     pub(super) permit: LanePermit,
@@ -186,13 +189,19 @@ fn validate_run(state: &RunnerState, request: &CliRunRequest) -> Result<Validate
 
 pub(super) async fn admit_run_request(
     state: &RunnerState,
-    request: &CliRunRequest,
+    request: CliRunRequest,
 ) -> Result<RunAdmission, RouteError> {
+    let validation_state = state.clone();
+    let (request, validated) = run_blocking(move || {
+        let validated = validate_run(&validation_state, &request);
+        (request, validated)
+    })
+    .await?;
     let ValidatedRun {
         spec,
         driver_epoch,
         dag_write_ctx,
-    } = validate_run(state, request)?;
+    } = validated?;
     let protected = request.target_runner_instance_id.is_some();
     let lane = request.effective_priority_lane();
     let wait_budget = state
@@ -201,7 +210,7 @@ pub(super) async fn admit_run_request(
     let immediate_permit = if !protected && wait_budget.is_zero() {
         match state.scheduler().try_acquire(lane, request.provider) {
             Ok(permit) => Some(permit),
-            Err(reason) => return Ok(busy(request, reason.to_owned())),
+            Err(reason) => return Ok(busy(&request, reason.to_owned())),
         }
     } else {
         None
@@ -232,10 +241,10 @@ pub(super) async fn admit_run_request(
     };
     let permit = match permit {
         Ok(permit) => permit,
-        Err(LaneAcquireError::Busy(reason)) => return Ok(busy(request, reason)),
+        Err(LaneAcquireError::Busy(reason)) => return Ok(busy(&request, reason)),
         Err(LaneAcquireError::Cancelled) => {
             return Ok(refused(
-                request,
+                &request,
                 ExecutionStatus::Failed,
                 CliErrorCode::CliCancelled,
                 "CLI run was cancelled while awaiting execution slot".to_owned(),
@@ -250,8 +259,10 @@ pub(super) async fn admit_run_request(
             .map_err(|err| mcp_hub_error_response(&err))?;
     }
     protected_guard.armed = false;
+    drop(protected_guard);
 
     Ok(RunAdmission::Admitted(Box::new(AdmittedRun {
+        request,
         spec,
         protected,
         permit,

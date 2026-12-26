@@ -437,8 +437,10 @@ fn mcp_scope_serde_validation_workspace_matching_and_fingerprint_boundaries() ->
         ws_reg.workspace_ids,
         vec!["2d89ddca-c911-4263-bd0a-b3322ee6d9ef"]
     );
+    let mut ws_redacted = ws_reg.clone();
+    ws_redacted.redact();
     let ws_roundtrip: McpServerRegistration =
-        serde_json::from_str(&serde_json::to_string(&ws_reg.redacted())?)?;
+        serde_json::from_str(&serde_json::to_string(&ws_redacted)?)?;
     assert_eq!(ws_roundtrip, *ws_reg);
     assert!(!ws_reg.matches_workspace(None));
     assert!(!ws_reg.matches_workspace(Some("   ")));

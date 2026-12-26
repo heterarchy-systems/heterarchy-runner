@@ -194,16 +194,13 @@ impl Fnv1a128 {
 }
 
 impl McpServerRegistration {
-    /// Return a copy with all `stdio` env secret values masked as `"[REDACTED]"`.
-    #[must_use]
-    pub fn redacted(&self) -> Self {
-        let mut copy = self.clone();
-        if let McpTransportConfig::Stdio { env, .. } = &mut copy.transport {
+    /// Mask all `stdio` env secret values as `"[REDACTED]"`.
+    pub(crate) fn redact(&mut self) {
+        if let McpTransportConfig::Stdio { env, .. } = &mut self.transport {
             for value in env.values_mut() {
                 REDACTED_SECRET_PLACEHOLDER.clone_into(value);
             }
         }
-        copy
     }
 
     /// Return whether this registration uses a direct remote `https://` endpoint

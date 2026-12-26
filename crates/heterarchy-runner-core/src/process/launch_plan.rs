@@ -131,27 +131,20 @@ impl LaunchResources {
     pub(crate) fn projector_config(&self) -> ProjectorProviderConfig {
         match &self.provider {
             ProviderFiles::Codex { .. } => ProjectorProviderConfig::Codex,
-            ProviderFiles::Agy {
-                home_dir,
-                gemini_dir,
-                ..
-            } => ProjectorProviderConfig::Agy {
-                home_dir: home_dir.clone(),
-                gemini_dir: Some(gemini_dir.path().to_path_buf()),
-            },
+            ProviderFiles::Agy { .. } => ProjectorProviderConfig::Agy(self.agy_dirs()),
             ProviderFiles::Claude { .. } => ProjectorProviderConfig::Claude,
         }
     }
 
-    pub(crate) fn agy_dirs(&self) -> AgyDirs<'_> {
+    pub(crate) fn agy_dirs(&self) -> AgyDirs {
         match &self.provider {
             ProviderFiles::Agy {
                 home_dir,
                 gemini_dir,
                 ..
             } => AgyDirs {
-                home: home_dir.as_deref(),
-                gemini: Some(gemini_dir.path()),
+                home: home_dir.clone(),
+                gemini: Some(gemini_dir.path().to_path_buf()),
             },
             ProviderFiles::Codex { .. } | ProviderFiles::Claude { .. } => AgyDirs::default(),
         }
@@ -227,19 +220,14 @@ pub(crate) async fn materialize_launch_files(
     let mounted = options.mcp_binding.mounted_servers();
     let bridge_token = options.mcp_binding.bridge_token();
     let workspace = inputs.workspace.clone();
-    let mut env = build_scrubbed_env_from_with_excluded(
-        std::env::vars_os(),
-        env_ctx,
-        workspace.as_deref().map(|dir| (dir, dir)),
-        options.home_override.as_deref(),
-        options.configured_excluded_build_root.as_deref(),
-    );
-    if provider == CliProvider::Codex
-        && mounted.iter().any(|server| server.uses_bridge_auth)
-        && let Some(token) = bridge_token
-    {
-        env.insert(MCP_BRIDGE_TOKEN_ENV.to_owned(), OsString::from(token));
-    }
+    let env_ctx = env_ctx.clone();
+    let home_override = options.home_override.clone();
+    let excluded_root = options.configured_excluded_build_root.clone();
+    let codex_bridge_token = bridge_token
+        .filter(|_| {
+            provider == CliProvider::Codex && mounted.iter().any(|server| server.uses_bridge_auth)
+        })
+        .map(OsString::from);
     let agy_settings = (provider == CliProvider::Agy && !mounted.is_empty()).then(|| {
         build_agy_settings_json(
             request.approval_mode,
@@ -254,6 +242,16 @@ pub(crate) async fn materialize_launch_files(
         (!mounted.is_empty()).then(|| build_claude_mcp_config_json(mounted, bridge_token));
 
     blocking("CLI launch file", move || {
+        let mut env = build_scrubbed_env_from_with_excluded(
+            std::env::vars_os(),
+            &env_ctx,
+            workspace.as_deref().map(|dir| (dir, dir)),
+            home_override.as_deref(),
+            excluded_root.as_deref(),
+        );
+        if let Some(token) = codex_bridge_token {
+            env.insert(MCP_BRIDGE_TOKEN_ENV.to_owned(), token);
+        }
         let (cwd, temp_cwd) = if let Some(dir) = workspace {
             (dir, None)
         } else {

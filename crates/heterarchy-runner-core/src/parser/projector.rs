@@ -1,13 +1,12 @@
 //! Stateful live SSE event projector for Codex, Antigravity (`agy`), and Claude Code streams.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
 use super::agy_transcript::{
     AgyDirs, measure_agy_task_log_bytes, read_agy_conversation_thinking,
-    read_agy_terminal_planner_reply,
+    read_agy_terminal_planner_reply, read_conversation,
 };
 use super::providers::claude_content_blocks;
 use super::{ReasoningLog, contains_any, extract_reasoning_summary, into_object, string_field};
@@ -102,8 +101,7 @@ const GENERIC_ACTION: (CliActionKind, &str) = (CliActionKind::Lifecycle, "CLI ìž
 
 #[derive(Debug, Default)]
 struct AgyProjectorState {
-    home_dir: Option<PathBuf>,
-    gemini_dir: Option<PathBuf>,
+    dirs: AgyDirs,
     conversation_id: Option<String>,
     transcript_offset: u64,
     task_log_bytes: u64,
@@ -111,15 +109,6 @@ struct AgyProjectorState {
     /// Trailing window of the streamed reply; empty until the first delta arrives.
     streamed_reply: String,
     has_reply: bool,
-}
-
-impl AgyProjectorState {
-    fn dirs(&self) -> AgyDirs<'_> {
-        AgyDirs {
-            home: self.home_dir.as_deref(),
-            gemini: self.gemini_dir.as_deref(),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -135,10 +124,7 @@ enum ProviderProjectorState {
 #[derive(Debug)]
 pub(crate) enum ProjectorProviderConfig {
     Codex,
-    Agy {
-        home_dir: Option<PathBuf>,
-        gemini_dir: Option<PathBuf>,
-    },
+    Agy(AgyDirs),
     Claude,
 }
 
@@ -156,12 +142,8 @@ impl LiveCliStreamProjector {
     pub(crate) fn new(config: ProjectorProviderConfig) -> Self {
         let state = match config {
             ProjectorProviderConfig::Codex => ProviderProjectorState::Codex,
-            ProjectorProviderConfig::Agy {
-                home_dir,
-                gemini_dir,
-            } => ProviderProjectorState::Agy(AgyProjectorState {
-                home_dir,
-                gemini_dir,
+            ProjectorProviderConfig::Agy(dirs) => ProviderProjectorState::Agy(AgyProjectorState {
+                dirs,
                 ..AgyProjectorState::default()
             }),
             ProjectorProviderConfig::Claude => ProviderProjectorState::Claude {
@@ -176,7 +158,7 @@ impl LiveCliStreamProjector {
 
     /// Decode and project one raw stdout JSONL line into zero or more live events,
     /// advancing `next_sequence` for each emitted event.
-    pub(crate) fn project_line_events(
+    pub(crate) async fn project_line_events(
         &mut self,
         raw_line: &[u8],
         next_sequence: &mut u64,
@@ -191,7 +173,7 @@ impl LiveCliStreamProjector {
         let mut events = match &mut self.state {
             ProviderProjectorState::Codex => Vec::from_iter(project_codex_event(&event, reasoning)),
             ProviderProjectorState::Agy(agy) => {
-                Vec::from_iter(project_agy_event(agy, &event, reasoning))
+                Vec::from_iter(project_agy_event(agy, &event, reasoning).await)
             }
             ProviderProjectorState::Claude { tool_names_by_id } => {
                 project_claude_events(tool_names_by_id, &event, reasoning)
@@ -206,17 +188,14 @@ impl LiveCliStreamProjector {
 
     /// Poll `agy`'s `transcript.jsonl` for new entries, returning both an optional
     /// thinking event and whether the transcript or a task log advanced.
-    pub(crate) fn poll_transcript_with_progress(
+    pub(crate) async fn poll_transcript_with_progress(
         &mut self,
         sequence: u64,
     ) -> (Option<CliLiveEvent>, bool) {
         let ProviderProjectorState::Agy(agy) = &mut self.state else {
             return (None, false);
         };
-        if agy.conversation_id.is_none() {
-            return (None, false);
-        }
-        let (thinking_changed, advanced) = sync_agy_transcript(agy, &mut self.reasoning);
+        let (thinking_changed, advanced) = sync_agy_transcript(agy, &mut self.reasoning).await;
         let event = thinking_changed.then(|| CliLiveEvent {
             sequence,
             item_type: Some("thinking".to_owned()),
@@ -228,13 +207,19 @@ impl LiveCliStreamProjector {
 
     /// Return whether an `agy` run already produced a substantive assistant reply
     /// via stdout events or a terminal `PLANNER_RESPONSE` in `transcript.jsonl`.
-    pub(crate) fn check_agy_reply_ready(&mut self) -> bool {
+    pub(crate) async fn check_agy_reply_ready(&mut self) -> bool {
         let ProviderProjectorState::Agy(agy) = &mut self.state else {
             return false;
         };
         agy.has_reply = agy.has_reply
-            || read_agy_terminal_planner_reply(agy.conversation_id.as_deref(), agy.dirs())
-                .is_some();
+            || read_conversation(
+                agy.conversation_id.as_deref(),
+                &agy.dirs,
+                read_agy_terminal_planner_reply,
+            )
+            .await
+            .flatten()
+            .is_some();
         agy.has_reply
     }
 
@@ -266,11 +251,24 @@ fn live_event(
 
 /// Fold new transcript thinking into `reasoning`; returns whether it changed and whether the
 /// transcript or a task log advanced.
-fn sync_agy_transcript(agy: &mut AgyProjectorState, reasoning: &mut ReasoningLog) -> (bool, bool) {
-    let conversation_id = agy.conversation_id.as_deref();
-    let (thoughts, next_offset) =
-        read_agy_conversation_thinking(conversation_id, agy.transcript_offset, agy.dirs());
-    let task_log_bytes = measure_agy_task_log_bytes(conversation_id, agy.dirs());
+async fn sync_agy_transcript(
+    agy: &mut AgyProjectorState,
+    reasoning: &mut ReasoningLog,
+) -> (bool, bool) {
+    let offset = agy.transcript_offset;
+    let progress = read_conversation(
+        agy.conversation_id.as_deref(),
+        &agy.dirs,
+        move |id, dirs| {
+            (
+                read_agy_conversation_thinking(id, offset, dirs),
+                measure_agy_task_log_bytes(id, dirs),
+            )
+        },
+    );
+    let Some(((thoughts, next_offset), task_log_bytes)) = progress.await else {
+        return (false, false);
+    };
     let advanced = next_offset > agy.transcript_offset || task_log_bytes > agy.task_log_bytes;
     agy.transcript_offset = next_offset;
     agy.task_log_bytes = agy.task_log_bytes.max(task_log_bytes);
@@ -313,7 +311,7 @@ fn project_codex_event(
     })
 }
 
-fn project_agy_event(
+async fn project_agy_event(
     agy: &mut AgyProjectorState,
     event: &Map<String, Value>,
     reasoning: &mut ReasoningLog,
@@ -330,7 +328,7 @@ fn project_agy_event(
     agy.conversation_id = string_field(event, &["conversation_id"])
         .or_else(|| string_field(nested, &["conversation_id"]))
         .or_else(|| agy.conversation_id.take());
-    let (has_new_transcript_thought, _) = sync_agy_transcript(agy, reasoning);
+    let (has_new_transcript_thought, _) = sync_agy_transcript(agy, reasoning).await;
     let step_type = string_field(nested, &["step_type", "type"]);
     let step_index = nested.get("step_index").and_then(Value::as_i64);
     let status_val =

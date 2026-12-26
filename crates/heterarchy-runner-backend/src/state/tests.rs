@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use heterarchy_runner_core::{
-    CliRunRequest, CliRunResponse, DriverEpoch, ExecutionStatus, ProcessOwnershipIdentity,
-    ProcessReclamationOutcome, ProtectedRunOutcome, TempIsolatedCwd, WarmLedgerEvent,
-    failure_response,
+    ChildTimingConfig, CliRunRequest, CliRunResponse, CliRunSupervisionOptions, DriverEpoch,
+    ExecutionStatus, ProcessLedgerSink, ProcessOwnershipIdentity, ProcessReclamationOutcome,
+    ProtectedRunOutcome, TempIsolatedCwd, ValidatedEnvContext, WarmLedgerEvent, failure_response,
 };
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::run_registry::{
@@ -94,7 +96,7 @@ async fn assert_stale_protected_not_admitted(
     state: &RunnerState,
     stale_id: &str,
     higher_id: &str,
-    higher_token: &tokio_util::sync::CancellationToken,
+    higher_token: &CancellationToken,
 ) {
     assert!(!higher_token.is_cancelled());
     assert_eq!(
@@ -587,6 +589,104 @@ async fn reaped_protected_receipts_spill_to_disk_beyond_5000_runs_while_preservi
         register_error(&state, "pinned-fence").await,
         Some(ProtectedRunRegistrationError::PreCancelled)
     );
+    Ok(())
+}
+
+/// Park one warm `agy` child that ignores `SIGTERM`; returns its ledger key and identity.
+async fn park_stubborn_warm_child(
+    state: &RunnerState,
+    dir: &Path,
+) -> Result<(String, ProcessOwnershipIdentity), Box<dyn std::error::Error>> {
+    let agy = dir.join("mock-agy");
+    std::fs::write(
+        &agy,
+        "#!/bin/sh\ntrap '' TERM\nwhile IFS= read -r _; do\n  printf '{\"event\":\"result\",\"conversation_id\":\"conv-1\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\"}}\\n'\ndone\nsleep 60\n",
+    )?;
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755))?;
+    let request = serde_json::from_value(serde_json::json!({
+        "run_id": "warm-seed",
+        "provider": "agy",
+        "binary_override": agy,
+        "model_id": "gemini-4-hydrogen",
+        "effect": "high",
+        "prompt": "hello",
+        "session_key": "room",
+    }))?;
+    let (events, mut ledger) = mpsc::channel(8);
+    let mut options =
+        CliRunSupervisionOptions::new(state.runner_instance_id().to_owned(), state.timing());
+    options.home_override = Some(dir.to_path_buf());
+    options.ledger_sink = ProcessLedgerSink::Tracked(events);
+    let response = Box::pin(state.warm_sessions().execute_turn(
+        request,
+        ValidatedEnvContext::empty(),
+        options,
+        CancellationToken::new(),
+        None,
+    ))
+    .await;
+    assert_eq!(
+        response.process_reclamation,
+        ProcessReclamationOutcome::WarmRetained,
+        "{response:?}"
+    );
+    match ledger.recv().await {
+        Some(WarmLedgerEvent::Spawned {
+            ledger_key,
+            ownership,
+        }) => Ok((ledger_key, ownership)),
+        other => Err(format!("expected a spawned event, got {other:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn caller_leaving_during_a_receipt_pressure_drain_does_not_lose_the_reap() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-pressure-drain-")?;
+    let state = RunnerState::new(&RunnerConfig {
+        timing: ChildTimingConfig {
+            termination_grace: Duration::from_millis(300),
+            ..ChildTimingConfig::default()
+        },
+        ..test_config(None)?
+    })?;
+    let (ledger_key, ownership) = park_stubborn_warm_child(&state, dir.path()).await?;
+    for index in 0..WARM_REAP_DRAIN_THRESHOLD {
+        crate::sync::lock_or_recover(&state.run_registry)
+            .protected_runs
+            .insert(
+                format!("retained-{index}"),
+                ProtectedRunEntry::Pending {
+                    cancel_token: None,
+                    process_identity: None,
+                    retained: Some(RetainedWarmProcess {
+                        ledger_key: ledger_key.clone(),
+                        ownership: ownership.clone(),
+                    }),
+                },
+            );
+    }
+
+    let caller_state = state.clone();
+    let caller = tokio::spawn(async move {
+        let _ = caller_state
+            .register_protected_run_async("leaving-caller", None, None)
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while state.warm_sessions().next_expiry_delay().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    caller.abort();
+    assert!(caller.await.is_err_and(|err| err.is_cancelled()));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while receipt_outcome(&state, "retained-0").await != ProtectedRunOutcome::Reaped {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
     Ok(())
 }
 

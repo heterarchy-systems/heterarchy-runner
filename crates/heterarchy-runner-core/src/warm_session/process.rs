@@ -147,7 +147,7 @@ impl LiveWarmProcess {
     }
 
     /// Discard stderr left over from the previous turn so it cannot label the next one.
-    pub(super) fn drain_stale_stderr(&mut self) {
+    pub(super) fn drain_stale_stderr(&self) {
         let mut scratch = [0_u8; 4096];
         for _ in 0..64 {
             if !matches!(self.stderr_rx.try_read(&mut scratch), Ok(n) if n > 0) {

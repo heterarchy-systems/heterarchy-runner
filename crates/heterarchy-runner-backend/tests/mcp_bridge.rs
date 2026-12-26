@@ -4,6 +4,7 @@ mod support;
 
 use std::fs;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use heterarchy_runner_backend::RunWriteFenceSummary;
@@ -18,7 +19,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use support::mcp::{self, McpTurn, interactive_scope, tool_call, tools_list};
-use support::scripts::write_executable;
+use support::scripts::{with_prelude, write_executable};
 use support::{
     TestResult, TestServer, assert_refused, get_ok, http_json, http_json_with_headers,
     is_pid_alive, ok_json, put_cli_config, read_process_ledger, wait_for_pid_death,
@@ -283,6 +284,54 @@ async fn one_stdio_daemon_is_shared_by_concurrent_callers_and_drained_on_removal
     server.stop().await;
     assert!(wait_for_pid_death(respawned).await);
     assert!(read_process_ledger(&state_dir)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_update_reconciles_mcp_servers_even_when_its_caller_disconnects() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-mcp-put-drop-")?;
+    let state_dir = dir.path().join("state");
+    let server = TestServer::start_with_state_dir(4, &state_dir).await?;
+    let addr = server.addr;
+    // A server that ignores SIGTERM keeps its removal running for the whole termination grace.
+    let script = fs::read_to_string(mcp::write_counting_mcp_server(dir.path())?)?;
+    let stubborn = write_executable(
+        dir.path(),
+        "stubborn-mcp",
+        &with_prelude(&script, "trap '' TERM"),
+    )?;
+    let mut registration = mcp::stdio_server("alexandria", &stubborn, "read_only", &[]);
+    registration["args"] = json!([dir.path().join("init.log")]);
+    put_cli_config(addr, &json!({"mcp_servers": [registration]})).await?;
+    let daemon_pid = probe(addr, "alexandria")
+        .await?
+        .pid
+        .ok_or("missing MCP pid")?;
+    assert_eq!(read_process_ledger(&state_dir)?.len(), 1);
+
+    let client =
+        tokio::spawn(async move { put_cli_config(addr, &json!({"mcp_servers": []})).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server
+            .state
+            .cli_config()
+            .is_ok_and(|config| !config.mcp_servers.is_empty())
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?;
+    client.abort();
+    assert!(client.await.is_err_and(|err| err.is_cancelled()));
+
+    assert!(wait_for_pid_death(daemon_pid).await);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while read_process_ledger(&state_dir).map_or(true, |entries| !entries.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await?;
+    server.stop().await;
     Ok(())
 }
 

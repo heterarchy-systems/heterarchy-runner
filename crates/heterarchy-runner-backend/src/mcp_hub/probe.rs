@@ -89,6 +89,7 @@ impl RunnerMcpHub {
             let slot = self.get_or_create_slot(&registration.server_id);
             let mut guard = slot.gate.lock().await;
             self.ensure_slot_open(&guard, registration)?;
+            runtime.ensure_registered(registration)?;
             let call = SlotCall {
                 slot: &slot,
                 registration,

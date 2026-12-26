@@ -56,7 +56,7 @@ fn collect_cli_candidates_with_excluded(
     let mut seen_canonical = HashSet::new();
     let excluded_roots = active_excluded_build_roots(configured_excluded_root);
 
-    let mut push_candidate = |candidate: PathBuf, source: CliResolutionSource| {
+    let mut push_candidate = |candidate: &Path, source: CliResolutionSource| {
         let Some(text) = candidate.to_str() else {
             return;
         };
@@ -67,7 +67,7 @@ fn collect_cli_candidates_with_excluded(
         };
         // `codex` starts from the candidate path, so its companion must also sit there.
         if (provider != CliProvider::Codex
-            || has_codex_runtime_companion(&candidate, configured_excluded_root))
+            || has_codex_runtime_companion(candidate, configured_excluded_root))
             && seen_canonical.insert(canonical)
         {
             ordered.push((text.to_owned(), source));
@@ -78,20 +78,20 @@ fn collect_cli_candidates_with_excluded(
         let clean_path = scrub_search_path_with_roots(raw_path, None, &excluded_roots);
         for dir in std::env::split_paths(&clean_path) {
             for name in provider.binary_names() {
-                push_candidate(dir.join(name), CliResolutionSource::Path);
+                push_candidate(&dir.join(name), CliResolutionSource::Path);
             }
         }
     }
 
     for name in provider.binary_names() {
         if let Some(path) = login_paths.get(*name) {
-            push_candidate(path.clone(), CliResolutionSource::LoginShell);
+            push_candidate(path, CliResolutionSource::LoginShell);
         }
     }
 
     for dir in known_cli_directories(home_dir) {
         for name in provider.binary_names() {
-            push_candidate(dir.join(name), CliResolutionSource::KnownDir);
+            push_candidate(&dir.join(name), CliResolutionSource::KnownDir);
         }
     }
 
@@ -230,10 +230,10 @@ async fn build_tool_status(
         tool: provider,
         display_name: provider.display_name().to_owned(),
         configured_path,
-        effective_path: effective_path.clone(),
+        executable_valid: effective_path.is_some(),
+        effective_path,
         source,
         detected_candidates: candidates.into_iter().map(|(p, _)| p).collect(),
-        executable_valid: effective_path.is_some(),
         version,
         login_state,
         login_detail,

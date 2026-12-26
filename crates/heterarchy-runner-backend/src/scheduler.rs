@@ -11,6 +11,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::sync::lock_or_recover;
+
 /// Default slots strictly reserved for `Interactive` requests whenever total
 /// concurrency permits (`effective_reserved = min(configured, max - 1)`).
 pub const DEFAULT_INTERACTIVE_RESERVED_SLOTS: usize = 2;
@@ -129,27 +131,25 @@ pub struct LanePermit {
 
 impl Drop for LanePermit {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.inner.state.lock() {
-            state.release(self.lane, self.provider);
-        }
+        lock_or_recover(&self.inner.state).release(self.lane, self.provider);
         self.inner.notify.notify_waiters();
     }
 }
 
-struct WaiterGuard {
-    inner: Arc<SchedulerInner>,
+struct WaiterGuard<'a> {
+    inner: &'a SchedulerInner,
     interactive_provider_idx: Option<usize>,
 }
 
-impl Drop for WaiterGuard {
+impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.inner.state.lock() {
-            state.queued_waiters = state.queued_waiters.saturating_sub(1);
-            if let Some(idx) = self.interactive_provider_idx {
-                state.waiting_interactive_by_provider[idx] =
-                    state.waiting_interactive_by_provider[idx].saturating_sub(1);
-            }
+        let mut state = lock_or_recover(&self.inner.state);
+        state.queued_waiters = state.queued_waiters.saturating_sub(1);
+        if let Some(idx) = self.interactive_provider_idx {
+            state.waiting_interactive_by_provider[idx] =
+                state.waiting_interactive_by_provider[idx].saturating_sub(1);
         }
+        drop(state);
         self.inner.notify.notify_waiters();
     }
 }
@@ -183,10 +183,7 @@ impl LaneScheduler {
     /// Return total currently executing runs across all lanes.
     #[must_use]
     pub fn active_total(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .map_or(0, |state| state.active_total)
+        lock_or_recover(&self.inner.state).active_total
     }
 
     /// Resolve the effective queue wait budget for `lane` and an optional request override.
@@ -214,13 +211,7 @@ impl LaneScheduler {
         lane: ExecutionPriorityLane,
         provider: CliProvider,
     ) -> Result<LanePermit, &'static str> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| "scheduler state lock unavailable")?;
-        state.try_claim(&self.inner.config, lane, provider)?;
-        drop(state);
+        lock_or_recover(&self.inner.state).try_claim(&self.inner.config, lane, provider)?;
         Ok(LanePermit {
             inner: Arc::clone(&self.inner),
             lane,
@@ -256,11 +247,7 @@ impl LaneScheduler {
         let interactive_provider_idx = (lane == ExecutionPriorityLane::Interactive)
             .then_some(SchedulerState::provider_idx(provider));
         let _waiter = {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| LaneAcquireError::Busy("scheduler lock unavailable".to_owned()))?;
+            let mut state = lock_or_recover(&self.inner.state);
             if state.queued_waiters >= MAX_QUEUED_WAITERS {
                 return Err(LaneAcquireError::Busy(
                     "CLI execution wait queue capacity reached".to_owned(),
@@ -271,7 +258,7 @@ impl LaneScheduler {
                 state.waiting_interactive_by_provider[idx] += 1;
             }
             WaiterGuard {
-                inner: Arc::clone(&self.inner),
+                inner: &self.inner,
                 interactive_provider_idx,
             }
         };

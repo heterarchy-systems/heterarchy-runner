@@ -115,14 +115,18 @@ impl RunnerState {
         if !should_drain {
             return;
         }
-        let grace = self.timing.termination_grace;
-        for event in self
-            .warm_sessions
-            .drain_idle_for_receipt_pressure(grace)
-            .await
-        {
-            self.apply_warm_ledger_event(event).await;
-        }
+        // A reap whose event is lost would hold its receipts in memory forever.
+        self.finish_on_tracked_task(|state| async move {
+            let grace = state.timing.termination_grace;
+            for event in state
+                .warm_sessions
+                .drain_idle_for_receipt_pressure(grace)
+                .await
+            {
+                state.apply_warm_ledger_event(event).await;
+            }
+        })
+        .await;
     }
 
     pub(in crate::state) fn try_register_protected_run_step(
@@ -339,7 +343,10 @@ impl RunnerState {
             spilled.is_some()
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or_else(|err| {
+            tracing::error!(%err, "protected receipt spill task failed");
+            false
+        })
     }
 
     fn receipt(
@@ -349,7 +356,7 @@ impl RunnerState {
         process_identity: Option<ProtectedProcessIdentity>,
     ) -> ProtectedRunReceipt {
         ProtectedRunReceipt {
-            runner_instance_id: self.runner_instance_id.clone(),
+            runner_instance_id: self.runner_instance_id().to_owned(),
             run_id: run_id.to_owned(),
             outcome,
             process_identity,
@@ -396,10 +403,16 @@ pub(in crate::state) fn run_boot_orphan_sweep(
                     "swept orphaned CLI process group on startup"
                 );
             }
-            Ok(
-                OrphanSweepDisposition::SkippedNotOwned
-                | OrphanSweepDisposition::SkippedAlreadyAbsent,
-            ) => {}
+            Ok(OrphanSweepDisposition::SkippedNotOwned) => {
+                tracing::warn!(
+                    run_id = %entry.run_id,
+                    pid = entry.pid,
+                    pgid = entry.pgid,
+                    "recorded CLI process group could not be identified on startup; \
+                     leaving it alone and no longer tracking it"
+                );
+            }
+            Ok(OrphanSweepDisposition::SkippedAlreadyAbsent) => {}
             Err(err) => {
                 tracing::warn!(
                     run_id = %entry.run_id,

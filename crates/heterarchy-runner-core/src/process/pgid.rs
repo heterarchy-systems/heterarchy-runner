@@ -106,6 +106,7 @@ pub enum OrphanSweepDisposition {
 pub struct SpawnedProcessHandle {
     ownership: ProcessOwnershipIdentity,
     child: Option<Child>,
+    termination_attempted: bool,
     group_drained: bool,
 }
 
@@ -132,18 +133,49 @@ impl SpawnedProcessHandle {
 
 impl Drop for SpawnedProcessHandle {
     fn drop(&mut self) {
-        if self.child.is_none() {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Does not wait, so the leader is killed before the caller drops the files it runs on. In
+        // the queued case below, other group members may outlive those files until the job runs.
+        let _ = child.kill();
+        let last_resort = LastResortKill {
+            ownership: self.ownership.clone(),
+            child,
+        };
+        // A termination attempt blocks, so its caller is already off the async runtime.
+        if self.termination_attempted {
             return;
         }
-        let group_drained = verify_owned_process_group(self).is_ok()
-            && send_group_signal(self.ownership.pgid, "KILL").is_ok()
-            && wait_for_group_drain(self.ownership.pgid, POST_SIGKILL_REAP_TIMEOUT)
-                .unwrap_or(false);
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            if group_drained {
-                let _ = child.wait();
-            }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // Detached on purpose: a dropped future has nobody left to await this. It is one bounded
+            // job per handle, and a runtime that shuts down first drops the job, which runs it.
+            drop(runtime.spawn_blocking(move || drop(last_resort)));
+        }
+    }
+}
+
+/// Kills the rest of an abandoned group when dropped. Blocks for up to [`POST_SIGKILL_REAP_TIMEOUT`].
+struct LastResortKill {
+    ownership: ProcessOwnershipIdentity,
+    child: Child,
+}
+
+impl Drop for LastResortKill {
+    fn drop(&mut self) {
+        let pgid = self.ownership.pgid;
+        let group_drained = verify_leader(&self.ownership)
+            .and_then(|()| send_group_signal(pgid, "KILL"))
+            .and_then(|()| wait_for_group_drain(pgid, POST_SIGKILL_REAP_TIMEOUT));
+        if matches!(group_drained, Ok(true)) {
+            let _ = self.child.wait();
+        } else {
+            // Left unreaped, so the pid stays taken while group members may live.
+            tracing::warn!(
+                pgid,
+                ?group_drained,
+                "abandoned process group was not confirmed drained"
+            );
         }
     }
 }
@@ -181,6 +213,7 @@ pub fn spawn_group_isolated_with_stdio(
                 start_time,
             },
             child: Some(child),
+            termination_attempted: false,
             group_drained: false,
         }),
         Err(err) => {
@@ -216,17 +249,20 @@ pub fn terminate_owned_group(
     handle: &mut SpawnedProcessHandle,
     grace_period: Duration,
 ) -> Result<TerminationDisposition, ProcessError> {
-    verify_owned_process_group(handle)?;
+    handle.termination_attempted = true;
+    if handle.child.is_none() {
+        return Err(ProcessError::ChildPinMissing {
+            pid: handle.ownership.pid,
+        });
+    }
+    verify_leader(&handle.ownership)?;
     let disposition = signal_and_drain_process_group(handle.ownership.pgid, grace_period)?;
     handle.group_drained = true;
     Ok(disposition)
 }
 
-fn verify_owned_process_group(handle: &SpawnedProcessHandle) -> Result<(), ProcessError> {
-    let ownership = &handle.ownership;
-    if handle.child.is_none() {
-        return Err(ProcessError::ChildPinMissing { pid: ownership.pid });
-    }
+/// Check that the pid still belongs to the recorded leader or, when it is gone, to nobody.
+fn verify_leader(ownership: &ProcessOwnershipIdentity) -> Result<(), ProcessError> {
     let current_boot = current_system_boot_id()?;
     if current_boot != ownership.boot_id {
         return Err(ProcessError::BootIdMismatch {

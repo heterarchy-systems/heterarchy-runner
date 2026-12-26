@@ -54,23 +54,25 @@ impl LiveStdioMcpChild {
             detail,
         };
 
-        let mut child_env = build_scrubbed_env_base_from_with_excluded(
-            std::env::vars_os(),
-            None,
-            runtime.home_override.as_deref(),
-            runtime.excluded_build_root.as_deref(),
-        );
-        child_env.extend(env.iter().map(|(k, v)| (k.clone(), OsString::from(v))));
         let pipes = ChildStdioPipes::allocate()
             .map_err(|err| spawn_failed(format!("failed to allocate child stdio pipes: {err}")))?;
         let command = command.clone();
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let server_env = env.clone();
+        let home_override = runtime.home_override.clone();
         let excluded_root = runtime.excluded_build_root.clone();
 
         let (handle, temp_cwd) = tokio::task::spawn_blocking(move || {
             let executable =
                 validate_cli_executable_path_with_excluded(&command, excluded_root.as_deref())
                     .map_err(|err| err.to_string())?;
+            let mut child_env = build_scrubbed_env_base_from_with_excluded(
+                std::env::vars_os(),
+                None,
+                home_override.as_deref(),
+                excluded_root.as_deref(),
+            );
+            child_env.extend(server_env.into_iter().map(|(k, v)| (k, OsString::from(v))));
             let temp_cwd = TempIsolatedCwd::new("heterarchy-mcp-hub")
                 .map_err(|err| format!("failed to create isolated cwd: {err}"))?;
             let handle = spawn_group_isolated_with_stdio(
@@ -299,7 +301,10 @@ impl LiveStdioMcpChild {
             matches!(reaped, Ok(Some(_)))
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or_else(|error| {
+            tracing::error!(pid, %error, "MCP server process reclamation task failed");
+            false
+        });
         reaped.then_some(ledger_key)
     }
 }

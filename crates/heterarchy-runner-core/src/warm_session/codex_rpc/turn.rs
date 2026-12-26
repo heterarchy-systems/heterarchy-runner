@@ -125,10 +125,10 @@ pub(in crate::warm_session) async fn run_codex_rpc_turn(
     }
 
     state.usage.codex_quota_update = proc.codex.take_quota_update();
-    Ok(settle_codex_turn(proc, turn, state, &pump.stderr))
+    Ok(settle_codex_turn(proc, turn, state, &pump.stderr).await)
 }
 
-fn settle_codex_turn(
+async fn settle_codex_turn(
     proc: &LiveWarmProcess,
     turn: TurnContext<'_>,
     state: CodexTurnState,
@@ -169,5 +169,5 @@ fn settle_codex_turn(
         agy_dirs: AgyDirs::default(),
         live_reasoning: None,
     };
-    settle_parsed_turn(turn.request, &meta, Ok(parsed), output)
+    settle_parsed_turn(turn.request, &meta, Ok(parsed), output).await
 }

@@ -10,16 +10,17 @@ use crate::types::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn home_dirs(home: &TempIsolatedCwd) -> AgyDirs<'_> {
+fn home_dirs(home: &TempIsolatedCwd) -> AgyDirs {
     AgyDirs {
-        home: Some(home.path()),
+        home: Some(home.path().to_path_buf()),
         gemini: None,
     }
 }
 
-fn project_one(projector: &mut LiveCliStreamProjector, line: &str) -> Option<CliLiveEvent> {
+async fn project_one(projector: &mut LiveCliStreamProjector, line: &str) -> Option<CliLiveEvent> {
     projector
         .project_line_events(line.as_bytes(), &mut 0)
+        .await
         .into_iter()
         .next()
 }
@@ -53,8 +54,8 @@ fn parse_codex_output_extracts_reply_reasoning_and_error_diagnostics() -> TestRe
     Ok(())
 }
 
-#[test]
-fn project_codex_surfaces_file_change_web_search_mcp_and_code_mode_tools() -> TestResult {
+#[tokio::test]
+async fn project_codex_surfaces_file_change_web_search_mcp_and_code_mode_tools() -> TestResult {
     let mut projector = LiveCliStreamProjector::new(ProjectorProviderConfig::Codex);
     let cases: [(&str, CliActionKind, &str); 7] = [
         (
@@ -95,12 +96,14 @@ fn project_codex_surfaces_file_change_web_search_mcp_and_code_mode_tools() -> Te
     ];
 
     for (line, expected_kind, expected_detail) in cases {
-        let evt = project_one(&mut projector, line).ok_or("expected projected Codex event")?;
+        let evt = project_one(&mut projector, line)
+            .await
+            .ok_or("expected projected Codex event")?;
         assert_eq!(evt.action_kind, expected_kind);
         assert_eq!(evt.detail.as_deref(), Some(expected_detail));
     }
 
-    let shell_evt = project_one(&mut projector, r#"{"type":"item.started","item":{"type":"local_shell_call","action":{"command":["cargo","test","-p","heterarchy-runner-core"]}}}"#)
+    let shell_evt = project_one(&mut projector, r#"{"type":"item.started","item":{"type":"local_shell_call","action":{"command":["cargo","test","-p","heterarchy-runner-core"]}}}"#).await
         .ok_or("expected local_shell_call event")?;
     assert_eq!(shell_evt.action_kind, CliActionKind::Files);
     assert_eq!(
@@ -110,8 +113,8 @@ fn project_codex_surfaces_file_change_web_search_mcp_and_code_mode_tools() -> Te
     Ok(())
 }
 
-#[test]
-fn parse_agy_output_and_projector_tail_transcript_thinking() -> TestResult {
+#[tokio::test]
+async fn parse_agy_output_and_projector_tail_transcript_thinking() -> TestResult {
     let home = TempIsolatedCwd::new("heterarchy-agy-home-")?;
     let cid = "11111111-2222-4333-8444-555555555555";
     let logs_dir = home
@@ -134,14 +137,13 @@ fn parse_agy_output_and_projector_tail_transcript_thinking() -> TestResult {
         ),
     )?;
 
-    let mut projector = LiveCliStreamProjector::new(ProjectorProviderConfig::Agy {
-        home_dir: Some(home.path().to_path_buf()),
-        gemini_dir: None,
-    });
+    let mut projector = LiveCliStreamProjector::new(ProjectorProviderConfig::Agy(home_dirs(&home)));
     let init_line = format!(
         r#"{{"event":"init","conversation_id":"{cid}","init":{{"model":"gemini-4-hydrogen"}}}}"#
     );
-    let first_evt = project_one(&mut projector, &init_line).ok_or("expected init event")?;
+    let first_evt = project_one(&mut projector, &init_line)
+        .await
+        .ok_or("expected init event")?;
     assert_eq!(
         first_evt.reasoning_summary.as_deref(),
         Some("First thought from transcript")
@@ -152,7 +154,7 @@ fn parse_agy_output_and_projector_tail_transcript_thinking() -> TestResult {
     content.push('\n');
     fs::write(&transcript, content)?;
 
-    let (polled, advanced) = projector.poll_transcript_with_progress(2);
+    let (polled, advanced) = projector.poll_transcript_with_progress(2).await;
     assert!(advanced);
     let polled = polled.ok_or("expected polled thinking event")?;
     assert_eq!(polled.action_kind, CliActionKind::Thinking);
@@ -163,16 +165,19 @@ fn parse_agy_output_and_projector_tail_transcript_thinking() -> TestResult {
 
     let tool_active = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"status":"ACTIVE","tool_name":"read_file","tool_info":{"parameters":{"path":"src/lib.rs"}}}}"#;
     let tool_done = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"status":"DONE","tool_name":"read_file"}}"#;
-    let active_evt = project_one(&mut projector, tool_active).ok_or("expected active tool")?;
+    let active_evt = project_one(&mut projector, tool_active)
+        .await
+        .ok_or("expected active tool")?;
     assert_eq!(active_evt.action_kind, CliActionKind::Files);
     assert_eq!(active_evt.detail.as_deref(), Some("src/lib.rs"));
-    assert!(project_one(&mut projector, tool_done).is_none());
+    assert!(project_one(&mut projector, tool_done).await.is_none());
 
     let stdout = format!(
         "{init_line}\n{{\"event\":\"result\",\"conversation_id\":\"{cid}\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Done!\"}}}}\n"
     );
-    let parsed =
-        parse_agy_output(stdout.as_bytes(), home_dirs(&home)).map_err(|_| "reply limit")?;
+    let parsed = parse_agy_output(stdout.as_bytes(), &home_dirs(&home))
+        .await
+        .map_err(|_| "reply limit")?;
     assert!(parsed.terminal_success);
     assert_eq!(parsed.reply.as_deref(), Some("Done!"));
     assert_eq!(
@@ -182,8 +187,9 @@ fn parse_agy_output_and_projector_tail_transcript_thinking() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_tool_step() -> TestResult {
+#[tokio::test]
+async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_tool_step()
+-> TestResult {
     let home = TempIsolatedCwd::new("heterarchy-agy-recover-")?;
     let cid = "22222222-3333-4444-8555-666666666666";
     let logs_dir = home
@@ -205,7 +211,8 @@ fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_tool_step
             "\n",
         ),
     )?;
-    let no_reply = parse_agy_recovery_output(init_line.as_bytes(), home_dirs(&home))
+    let no_reply = parse_agy_recovery_output(init_line.as_bytes(), &home_dirs(&home))
+        .await
         .map_err(|_| "reply limit")?;
     assert_eq!(no_reply.reply, None);
 
@@ -215,7 +222,8 @@ fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_tool_step
     );
     content.push('\n');
     fs::write(&transcript, content)?;
-    let recovered = parse_agy_recovery_output(init_line.as_bytes(), home_dirs(&home))
+    let recovered = parse_agy_recovery_output(init_line.as_bytes(), &home_dirs(&home))
+        .await
         .map_err(|_| "reply limit")?;
     assert_eq!(recovered.reply.as_deref(), Some("Recovered final answer"));
     assert_eq!(
@@ -225,8 +233,8 @@ fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_tool_step
     Ok(())
 }
 
-#[test]
-fn parse_claude_output_and_live_projector_handle_blocks_errors_and_limits() -> TestResult {
+#[tokio::test]
+async fn parse_claude_output_and_live_projector_handle_blocks_errors_and_limits() -> TestResult {
     let lines = [
         r#"{"type":"system","subtype":"init","session_id":"s-1","model":"claude-sonnet-5-5","tools":["Read","WebSearch"]}"#,
         r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting src/lib.rs"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"src/lib.rs"}}]}}"#,
@@ -251,7 +259,11 @@ fn parse_claude_output_and_live_projector_handle_blocks_errors_and_limits() -> T
     let mut seq = 0_u64;
     let mut projected: Vec<CliLiveEvent> = Vec::new();
     for line in &lines {
-        projected.extend(projector.project_line_events(line.as_bytes(), &mut seq));
+        projected.extend(
+            projector
+                .project_line_events(line.as_bytes(), &mut seq)
+                .await,
+        );
     }
     assert_eq!(projected.len(), 6);
     assert_eq!(projected[0].action_kind, CliActionKind::Lifecycle);
@@ -272,7 +284,9 @@ fn parse_claude_output_and_live_projector_handle_blocks_errors_and_limits() -> T
     let mut multi_projector = LiveCliStreamProjector::new(ProjectorProviderConfig::Claude);
     let mut multi_seq = 0_u64;
     let multi_assistant = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-a","name":"mcp__backcraft__probe_upbit","input":{"market":"KRW-BTC"}},{"type":"tool_use","id":"tu-b","name":"mcp__backcraft__paper_session_query","input":{"limit":5}}]}}"#;
-    let tool_evts = multi_projector.project_line_events(multi_assistant.as_bytes(), &mut multi_seq);
+    let tool_evts = multi_projector
+        .project_line_events(multi_assistant.as_bytes(), &mut multi_seq)
+        .await;
     assert_eq!(tool_evts.len(), 2);
     assert_eq!(
         tool_evts[0].item_type.as_deref(),
@@ -283,7 +297,9 @@ fn parse_claude_output_and_live_projector_handle_blocks_errors_and_limits() -> T
         Some("mcp__backcraft__paper_session_query")
     );
     let err_result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-b","is_error":true,"content":[{"type":"text","text":"permission denied"}]}]}}"#;
-    let res_evts = multi_projector.project_line_events(err_result.as_bytes(), &mut multi_seq);
+    let res_evts = multi_projector
+        .project_line_events(err_result.as_bytes(), &mut multi_seq)
+        .await;
     assert_eq!(res_evts.len(), 1);
     assert_eq!(res_evts[0].event_type, "tool_result");
     assert_eq!(
@@ -315,8 +331,8 @@ fn parse_claude_output_and_live_projector_handle_blocks_errors_and_limits() -> T
     Ok(())
 }
 
-#[test]
-fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() -> TestResult {
+#[tokio::test]
+async fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() -> TestResult {
     let codex_quota = concat!(
         r#"{"type":"error","error":{"type":"usage_limit_reached","message":"You have hit your 5-hour usage limit.","resets_at":1795305600,"resets_in_seconds":3600,"window_kind":"five_hour"}}"#,
         "\n"
@@ -395,7 +411,8 @@ fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() -> TestR
         r#"{"event":"result","result":{"status":"ERROR","error_code":"RESOURCE_EXHAUSTED","error":"Model quota exhausted; resets at 2026-11-22T00:00:00Z","retry_after_seconds":90,"quota_bucket":"gemini-5h"}}"#,
         "\n"
     );
-    let parsed_agy = parse_agy_output(agy_exhausted.as_bytes(), AgyDirs::default())
+    let parsed_agy = parse_agy_output(agy_exhausted.as_bytes(), &AgyDirs::default())
+        .await
         .map_err(|_| "reply limit")?;
     let (_, _, agy_detail) = resolve_cli_failure(
         parsed_agy.diagnostic.as_deref(),
@@ -413,9 +430,9 @@ fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() -> TestR
     Ok(())
 }
 
-#[test]
-fn usage_receipt_parsers_extract_model_tokens_cache_tools_and_cost_for_all_providers() -> TestResult
-{
+#[tokio::test]
+async fn usage_receipt_parsers_extract_model_tokens_cache_tools_and_cost_for_all_providers()
+-> TestResult {
     let codex_stream = concat!(
         r#"{"type":"thread.started","thread_id":"t-1","model":"gpt-6.2-astra"}"#,
         "\n",
@@ -484,8 +501,9 @@ fn usage_receipt_parsers_extract_model_tokens_cache_tools_and_cost_for_all_provi
         r#"{"event":"result","result":{"status":"SUCCESS","model":"gemini-4-hydrogen","response":"Shipped","total_cost_usd":0.015,"usage":{"promptTokenCount":2000,"cachedContentTokenCount":1500,"candidatesTokenCount":300,"thoughtsTokenCount":110}}}"#,
         "\n"
     );
-    let agy =
-        parse_agy_output(agy_stream.as_bytes(), AgyDirs::default()).map_err(|_| "reply limit")?;
+    let agy = parse_agy_output(agy_stream.as_bytes(), &AgyDirs::default())
+        .await
+        .map_err(|_| "reply limit")?;
     let agy_receipt = agy.usage_receipt.ok_or("missing agy usage receipt")?;
     assert_eq!(
         agy_receipt.observed_model_id.as_deref(),
@@ -504,8 +522,9 @@ fn usage_receipt_parsers_extract_model_tokens_cache_tools_and_cost_for_all_provi
     Ok(())
 }
 
-#[test]
-fn agy_context_usage_prefers_last_step_and_fails_closed_on_unknown_or_overflow() -> TestResult {
+#[tokio::test]
+async fn agy_context_usage_prefers_last_step_and_fails_closed_on_unknown_or_overflow() -> TestResult
+{
     let multi_step = concat!(
         r#"{"event":"init","conversation_id":"conv-multi","init":{"model":"gemini-4-carbon"}}"#,
         "\n",
@@ -516,8 +535,9 @@ fn agy_context_usage_prefers_last_step_and_fails_closed_on_unknown_or_overflow()
         r#"{"event":"result","result":{"conversation_id":"conv-multi","status":"SUCCESS","num_turns":2,"response":"Done","usage":{"input_tokens":22000,"output_tokens":150,"cache_read_tokens":1200,"thinking_tokens":40,"total_tokens":22150}}}"#,
         "\n"
     );
-    let parsed =
-        parse_agy_output(multi_step.as_bytes(), AgyDirs::default()).map_err(|_| "reply limit")?;
+    let parsed = parse_agy_output(multi_step.as_bytes(), &AgyDirs::default())
+        .await
+        .map_err(|_| "reply limit")?;
     let ctx = parsed
         .usage_receipt
         .ok_or("missing receipt")?
@@ -533,7 +553,8 @@ fn agy_context_usage_prefers_last_step_and_fails_closed_on_unknown_or_overflow()
         "\n"
     );
     assert!(
-        parse_agy_output(unknown_model.as_bytes(), AgyDirs::default())
+        parse_agy_output(unknown_model.as_bytes(), &AgyDirs::default())
+            .await
             .map_err(|_| "reply limit")?
             .usage_receipt
             .is_some_and(|r| r.context_usage.is_none())
@@ -546,7 +567,8 @@ fn agy_context_usage_prefers_last_step_and_fails_closed_on_unknown_or_overflow()
         "\n"
     );
     assert!(
-        parse_agy_output(overflow.as_bytes(), AgyDirs::default())
+        parse_agy_output(overflow.as_bytes(), &AgyDirs::default())
+            .await
             .map_err(|_| "reply limit")?
             .usage_receipt
             .is_some_and(|r| r.context_usage.is_none())

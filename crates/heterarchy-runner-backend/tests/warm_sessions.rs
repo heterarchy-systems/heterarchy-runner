@@ -302,7 +302,7 @@ async fn codex_app_server_quota_and_context_usage_come_from_scoped_observations(
 #[tokio::test]
 async fn evicted_codex_session_reports_a_replacement_after_its_home_is_removed() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-codex-eviction-")?;
-    let codex = CodexAppServer::write(dir.path(), QUOTA_UNSUPPORTED, "")?;
+    let codex = CodexAppServer::write(dir.path(), QUOTA_READ, "")?;
     let agy = write_executable(dir.path(), "mock-agy", AGY_WARM)?;
     let mut config = loopback_test_config(2)?;
     config.max_warm_sessions = 1;
@@ -328,6 +328,8 @@ async fn evicted_codex_session_reports_a_replacement_after_its_home_is_removed()
     .await?;
     assert_eq!(replacement.provider_session_id.as_deref(), Some("thread-2"));
     assert_eq!(fs::read_to_string(&codex.resumes)?, "thread-1\n");
+    let usage = replacement.usage_receipt.as_ref().ok_or("missing usage")?;
+    assert!(usage.codex_quota_update.is_some());
     assert_session_trace(
         &replacement,
         (

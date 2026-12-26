@@ -276,7 +276,7 @@ pub enum CliPathOverrideState {
 pub struct CliRunRequest {
     pub run_id: String,
     /// Binds discussion-owned runs to one Runner process instance. Omitted
-    /// only by legacy, unprotected callers.
+    /// by unprotected callers.
     #[serde(default)]
     pub target_runner_instance_id: Option<String>,
     pub provider: CliProvider,
@@ -298,7 +298,7 @@ pub struct CliRunRequest {
     #[serde(default)]
     pub image_paths: Vec<String>,
     /// Controls whether dropping an SSE stream cancels the child process group.
-    /// Defaults to `false` for protected/DAG runs and `true` for legacy unprotected runs.
+    /// Defaults to `false` for protected/DAG runs and `true` for unprotected runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_on_disconnect: Option<bool>,
     /// Scheduling priority lane (`interactive` vs `background_dag`).

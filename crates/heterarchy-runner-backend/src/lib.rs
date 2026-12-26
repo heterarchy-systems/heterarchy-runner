@@ -25,8 +25,7 @@ pub use state::{BackendError, RunnerConfig, RunnerState, RuntimeStateMode};
 /// Returns [`BackendError`] if binding the listener or serving HTTP fails.
 pub async fn serve(config: RunnerConfig) -> Result<(), BackendError> {
     let bind_addr = config.bind_addr;
-    let init_config = config.clone();
-    let state = tokio::task::spawn_blocking(move || RunnerState::new(&init_config))
+    let state = tokio::task::spawn_blocking(move || RunnerState::new(&config))
         .await
         .map_err(|err| {
             BackendError::Io(std::io::Error::other(format!("init join error: {err}")))
@@ -54,12 +53,11 @@ async fn serve_with_listener(
         state.set_bound_addr(local_addr);
     }
     let app = build_router(state.clone());
-    let shutdown_state = state.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             tracing::info!("heterarchy-runner shutting down active runs");
-            shutdown_state.shutdown().await;
+            state.shutdown().await;
         })
         .await
         .map_err(BackendError::Io)
@@ -67,7 +65,10 @@ async fn serve_with_listener(
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!(%err, "cannot listen for SIGINT");
+            std::future::pending::<()>().await;
+        }
     };
 
     let terminate = async {
@@ -75,7 +76,10 @@ async fn shutdown_signal() {
             Ok(mut sigterm) => {
                 let _ = sigterm.recv().await;
             }
-            Err(_) => std::future::pending::<()>().await,
+            Err(err) => {
+                tracing::error!(%err, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
         }
     };
 

@@ -1,9 +1,10 @@
 //! Antigravity (`agy`) `transcript.jsonl` thinking tailing, task-log byte
-//! progress sensing, and terminal planner reply recovery.
+//! progress sensing, and terminal planner reply recovery. The readers block; async code goes
+//! through [`read_conversation`].
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -16,24 +17,35 @@ const MAX_TRANSCRIPT_READ_BYTES: u64 = MAX_CLI_STDOUT_BYTES as u64;
 
 /// Roots holding AGY conversation state. The isolated `--gemini_dir` is searched first;
 /// `home` falls back to `$HOME`.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct AgyDirs<'a> {
-    pub(crate) home: Option<&'a Path>,
-    pub(crate) gemini: Option<&'a Path>,
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AgyDirs {
+    pub(crate) home: Option<PathBuf>,
+    pub(crate) gemini: Option<PathBuf>,
 }
 
-fn conversation_system_dirs(conversation_id: Option<&str>, dirs: AgyDirs<'_>) -> Vec<PathBuf> {
+/// Run `read` on the blocking pool; `None` without a usable conversation id.
+pub(super) async fn read_conversation<T: Send + 'static>(
+    conversation_id: Option<&str>,
+    dirs: &AgyDirs,
+    read: impl FnOnce(Uuid, &AgyDirs) -> T + Send + 'static,
+) -> Option<T> {
     // Parsing as a UUID also keeps a hostile id from escaping the `brain` directory.
-    let Some(id) = conversation_id.and_then(|raw| Uuid::parse_str(raw.trim()).ok()) else {
-        return Vec::new();
-    };
+    let id = Uuid::parse_str(conversation_id?.trim()).ok()?;
+    let dirs = dirs.clone();
+    tokio::task::spawn_blocking(move || read(id, &dirs))
+        .await
+        .inspect_err(|err| tracing::error!(%err, "AGY conversation read did not finish"))
+        .ok()
+}
+
+fn conversation_system_dirs(id: Uuid, dirs: &AgyDirs) -> Vec<PathBuf> {
     let home_gemini = dirs
         .home
-        .map(Path::to_path_buf)
+        .clone()
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .map(|home| home.join(".gemini"));
     dirs.gemini
-        .map(Path::to_path_buf)
+        .clone()
         .into_iter()
         .chain(home_gemini)
         .flat_map(|root| ["antigravity-cli", "antigravity"].map(|sub| root.join(sub)))
@@ -45,8 +57,8 @@ fn conversation_system_dirs(conversation_id: Option<&str>, dirs: AgyDirs<'_>) ->
         .collect()
 }
 
-fn open_transcript(conversation_id: Option<&str>, dirs: AgyDirs<'_>) -> Option<File> {
-    conversation_system_dirs(conversation_id, dirs)
+fn open_transcript(id: Uuid, dirs: &AgyDirs) -> Option<File> {
+    conversation_system_dirs(id, dirs)
         .into_iter()
         .map(|dir| dir.join("logs").join("transcript.jsonl"))
         .find(|candidate| candidate.is_file())
@@ -64,11 +76,11 @@ fn read_bounded_from(mut file: File, offset: u64) -> Option<Vec<u8>> {
 
 /// Read thinking from the complete transcript lines past `byte_offset`, returning the next offset.
 pub(super) fn read_agy_conversation_thinking(
-    conversation_id: Option<&str>,
+    id: Uuid,
     byte_offset: u64,
-    dirs: AgyDirs<'_>,
+    dirs: &AgyDirs,
 ) -> (Vec<String>, u64) {
-    let complete = open_transcript(conversation_id, dirs)
+    let complete = open_transcript(id, dirs)
         .and_then(|file| read_bounded_from(file, byte_offset))
         .and_then(|mut chunk| {
             let last_newline = chunk.iter().rposition(|byte| *byte == b'\n')?;
@@ -90,8 +102,8 @@ pub(super) fn read_agy_conversation_thinking(
     (thoughts, byte_offset.saturating_add(read))
 }
 
-pub(super) fn measure_agy_task_log_bytes(conversation_id: Option<&str>, dirs: AgyDirs<'_>) -> u64 {
-    conversation_system_dirs(conversation_id, dirs)
+pub(super) fn measure_agy_task_log_bytes(id: Uuid, dirs: &AgyDirs) -> u64 {
+    conversation_system_dirs(id, dirs)
         .into_iter()
         .filter_map(|dir| std::fs::read_dir(dir.join("tasks")).ok())
         .flat_map(|entries| entries.flatten().take(MAX_SCANNED_TASK_LOGS))
@@ -103,11 +115,8 @@ pub(super) fn measure_agy_task_log_bytes(conversation_id: Option<&str>, dirs: Ag
 }
 
 /// Return the reply of the last `PLANNER_RESPONSE` when it is done and awaits no tool call.
-pub(super) fn read_agy_terminal_planner_reply(
-    conversation_id: Option<&str>,
-    dirs: AgyDirs<'_>,
-) -> Option<String> {
-    let file = open_transcript(conversation_id, dirs)?;
+pub(super) fn read_agy_terminal_planner_reply(id: Uuid, dirs: &AgyDirs) -> Option<String> {
+    let file = open_transcript(id, dirs)?;
     let len = file.metadata().map_or(0, |meta| meta.len());
     let offset = len.saturating_sub(MAX_TRANSCRIPT_READ_BYTES);
     let chunk = read_bounded_from(file, offset)?;

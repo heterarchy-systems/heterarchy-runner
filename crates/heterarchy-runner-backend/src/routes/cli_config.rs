@@ -13,9 +13,15 @@ use heterarchy_runner_core::{
     validate_provider_executable_path,
 };
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
-use super::{RouteError, error_envelope, load_cli_config, state_unavailable_error};
+use super::{RouteError, error_envelope, load_cli_config, run_blocking, state_unavailable_error};
 use crate::state::{BackendError, CliConfigUpdateError, RunnerState};
+
+/// An inspection holds one blocking-pool thread while its probes need others, so too many at once
+/// would leave no thread for the probes to finish on.
+static SETTINGS_INSPECTIONS: Semaphore = Semaphore::const_new(MAX_SETTINGS_INSPECTIONS);
+const MAX_SETTINGS_INSPECTIONS: usize = 4;
 
 #[derive(Deserialize)]
 pub(super) struct CliPathQuery {
@@ -46,50 +52,22 @@ pub(super) async fn put_cli_config(
     State(state): State<RunnerState>,
     Json(req): Json<PutCliConfigRequest>,
 ) -> Result<Json<CliConfig>, RouteError> {
-    let state_for_persist = state.clone();
-    let validated = tokio::task::spawn_blocking(move || {
-        state_for_persist
-            .update_cli_config_blocking(|prior| {
-                let mcp_servers = match req.mcp_servers {
-                    Some(mut servers) => {
-                        restore_redacted_mcp_env_secrets(&mut servers, &prior.mcp_servers);
-                        servers
-                    }
-                    None => prior.mcp_servers.clone(),
-                };
-                validate_cli_config_payload(CliConfig {
-                    codex_path: req.codex_path,
-                    agy_path: req.agy_path,
-                    claude_path: req.claude_path,
-                    excluded_build_root: req.excluded_build_root,
-                    catalog_policy: req.catalog_policy.or_else(|| prior.catalog_policy.clone()),
-                    mcp_servers,
-                })
-            })
-            .map_err(|err| match err {
-                CliConfigUpdateError::Rejected((code, message)) => {
-                    error_envelope(StatusCode::BAD_REQUEST, code, message)
-                }
-                CliConfigUpdateError::Persist(err @ BackendError::StateLockPoisoned(_)) => {
-                    state_unavailable_error(&err)
-                }
-                CliConfigUpdateError::Persist(err) => error_envelope(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "CONFIG_PERSIST_FAILED",
-                    format!("failed to persist CLI config: {err}"),
-                ),
-            })
-    })
-    .await
-    .map_err(|err| {
-        error_envelope(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            format!("path validation join error: {err}"),
-        )
-    })??;
-
-    state.reconcile_mcp_hub_async().await;
+    // A caller that disconnects must not separate the saved config from the running MCP servers.
+    let validated = state
+        .finish_on_tracked_task(|state| async move {
+            let persist_state = state.clone();
+            let validated = run_blocking(move || persist_cli_config(&persist_state, req)).await??;
+            state.reconcile_mcp_hub_async().await;
+            Ok(validated)
+        })
+        .await
+        .unwrap_or_else(|| {
+            Err(error_envelope(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "CLI config update task ended unexpectedly",
+            ))
+        })?;
 
     tracing::info!(
         codex_configured = validated.codex_path.is_some(),
@@ -100,6 +78,43 @@ pub(super) async fn put_cli_config(
         "updated CLI executable configuration"
     );
     Ok(Json(validated.redacted_for_http()))
+}
+
+fn persist_cli_config(
+    state: &RunnerState,
+    req: PutCliConfigRequest,
+) -> Result<CliConfig, RouteError> {
+    state
+        .update_cli_config_blocking(|prior| {
+            let mcp_servers = match req.mcp_servers {
+                Some(mut servers) => {
+                    restore_redacted_mcp_env_secrets(&mut servers, &prior.mcp_servers);
+                    servers
+                }
+                None => prior.mcp_servers.clone(),
+            };
+            validate_cli_config_payload(CliConfig {
+                codex_path: req.codex_path,
+                agy_path: req.agy_path,
+                claude_path: req.claude_path,
+                excluded_build_root: req.excluded_build_root,
+                catalog_policy: req.catalog_policy.or_else(|| prior.catalog_policy.clone()),
+                mcp_servers,
+            })
+        })
+        .map_err(|err| match err {
+            CliConfigUpdateError::Rejected((code, message)) => {
+                error_envelope(StatusCode::BAD_REQUEST, code, message)
+            }
+            CliConfigUpdateError::Persist(err @ BackendError::StateLockPoisoned(_)) => {
+                state_unavailable_error(&err)
+            }
+            CliConfigUpdateError::Persist(err) => error_envelope(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CONFIG_PERSIST_FAILED",
+                format!("failed to persist CLI config: {err}"),
+            ),
+        })
 }
 
 fn restore_redacted_mcp_env_secrets(
@@ -168,7 +183,27 @@ pub(super) async fn get_cli_settings(
     State(state): State<RunnerState>,
     Query(query): Query<CliPathQuery>,
 ) -> Result<Json<CliSettingsResponse>, RouteError> {
-    let configured = load_cli_config(&state)?;
+    let permit = SETTINGS_INSPECTIONS.acquire().await.map_err(|err| {
+        error_envelope(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            err.to_string(),
+        )
+    })?;
+    run_blocking(move || {
+        // The inspection outlives a caller that leaves, and so must its permit.
+        let _permit = permit;
+        inspect_cli_settings_blocking(&state, query)
+    })
+    .await?
+    .map(Json)
+}
+
+fn inspect_cli_settings_blocking(
+    state: &RunnerState,
+    query: CliPathQuery,
+) -> Result<CliSettingsResponse, RouteError> {
+    let configured = load_cli_config(state)?;
     let (excluded_root, extra_query_excluded) = resolve_query_excluded_roots(
         query.excluded_build_root.as_deref(),
         configured.excluded_build_root.as_deref(),
@@ -179,16 +214,15 @@ pub(super) async fn get_cli_settings(
     let codex_path = resolve(query.codex_path, configured.codex_path);
     let agy_path = resolve(query.agy_path, configured.agy_path);
     let claude_path = resolve(query.claude_path, configured.claude_path);
-    Ok(Json(
-        Box::pin(inspect_cli_settings_with_excluded(
+    Ok(
+        tokio::runtime::Handle::current().block_on(inspect_cli_settings_with_excluded(
             codex_path,
             agy_path,
             claude_path,
             excluded_root,
             state.home_override().cloned(),
-        ))
-        .await,
-    ))
+        )),
+    )
 }
 
 /// Prefer the query path, where blank means unset, unless the query's own excluded root covers it.
@@ -241,4 +275,50 @@ fn resolve_query_excluded_roots(
 
 pub(super) async fn get_cli_quotas(State(state): State<RunnerState>) -> Json<CliQuotasResponse> {
     Json(state.quota_prober().read_quotas_passive())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::state::RunnerConfig;
+
+    #[tokio::test]
+    async fn settings_requests_wait_for_a_permit_and_leave_none_behind()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = RunnerState::new(&RunnerConfig::parse_from(None, None, false)?)?;
+        // A root the inspection refuses, so no provider CLI is ever probed.
+        let inspect = || {
+            let query = CliPathQuery {
+                codex_path: None,
+                agy_path: None,
+                claude_path: None,
+                excluded_build_root: Some("relative/bad".to_owned()),
+            };
+            get_cli_settings(State(state.clone()), Query(query))
+        };
+
+        let all = SETTINGS_INSPECTIONS
+            .acquire_many(u32::try_from(MAX_SETTINGS_INSPECTIONS)?)
+            .await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), inspect())
+                .await
+                .is_err()
+        );
+        assert_eq!(SETTINGS_INSPECTIONS.available_permits(), 0);
+        drop(all);
+
+        assert!(
+            inspect()
+                .await
+                .is_err_and(|(status, _)| status == StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            SETTINGS_INSPECTIONS.available_permits(),
+            MAX_SETTINGS_INSPECTIONS
+        );
+        Ok(())
+    }
 }

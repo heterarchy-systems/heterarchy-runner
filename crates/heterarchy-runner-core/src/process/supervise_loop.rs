@@ -145,8 +145,8 @@ pub(super) async fn run_spawned_child(
         live_reasoning: collected.live_reasoning,
     };
     let response = match collected.termination {
-        Some(reason) => settle_terminated_turn(request, &collected.meta, reason, output),
-        None => output.settle(request, &collected.meta),
+        Some(reason) => settle_terminated_turn(request, &collected.meta, reason, output).await,
+        None => output.settle(request, &collected.meta).await,
     };
     if ledger_recorded && response.process_reclamation != ProcessReclamationOutcome::Unconfirmed {
         options
@@ -192,9 +192,9 @@ async fn spawn_cold_child(plan: &mut PreparedLaunchPlan) -> Result<SpawnedChild,
         LaunchError::failed(format!("failed to allocate child stdio pipes: {err}"))
     })?;
     let handle = spawn_isolated_child(
-        plan.binary_path.clone(),
+        std::mem::take(&mut plan.binary_path),
         std::mem::take(&mut plan.argv),
-        plan.effective_cwd.clone(),
+        std::mem::take(&mut plan.effective_cwd),
         std::mem::take(&mut plan.child_env),
         [stdin_stdio, stdout_stdio, stderr_stdio],
     )
@@ -317,7 +317,7 @@ async fn pump_and_reclaim_child(
                 break;
             }
             () = sleep_until_some(agy_idle_deadline) => {
-                if let Some(idle_ms) = agy_watchdog.on_idle_deadline(&mut feed) {
+                if let Some(idle_ms) = agy_watchdog.on_idle_deadline(&mut feed).await {
                     termination = Some(TerminationReason::AgyBackgroundIdleStall { idle_ms });
                     break;
                 }
@@ -325,13 +325,13 @@ async fn pump_and_reclaim_child(
             res = stdout_rx.read(&mut out_chunk), if !stdout_eof => match res {
                 Ok(0) | Err(_) => {
                     stdout_eof = true;
-                    feed.flush();
+                    feed.flush().await;
                 }
                 Ok(n) => {
                     saw_first_event = true;
                     deadlines.first_event_seen();
                     let accepted = append_capped(&mut stdout, &out_chunk[..n], MAX_CLI_STDOUT_BYTES);
-                    feed.push_bytes(accepted);
+                    feed.push_bytes(accepted).await;
                     leader_poll.restart(LEADER_POLL_INITIAL_INTERVAL);
                     agy_watchdog.on_stdout_bytes(accepted);
                     if accepted.len() < n {
@@ -346,7 +346,7 @@ async fn pump_and_reclaim_child(
                 Ok(n) => {
                     let accepted = append_capped(&mut stderr, &err_chunk[..n], MAX_CLI_STDERR_BYTES);
                     leader_poll.restart(LEADER_POLL_INITIAL_INTERVAL);
-                    agy_watchdog.on_stderr_bytes(accepted, &mut feed);
+                    agy_watchdog.on_stderr_bytes(accepted, &mut feed).await;
                     if accepted.len() < n {
                         stderr_truncated = true;
                         termination = Some(TerminationReason::OutputLimit);
@@ -354,7 +354,7 @@ async fn pump_and_reclaim_child(
                     }
                 }
             },
-            () = agy_watchdog.poll_tick() => agy_watchdog.on_poll_tick(&mut feed),
+            () = agy_watchdog.poll_tick() => agy_watchdog.on_poll_tick(&mut feed).await,
             () = leader_poll.tick() => {
                 if check_leader_exited_blocking(&handle).await {
                     break;
@@ -382,6 +382,7 @@ async fn pump_and_reclaim_child(
         )
     );
     if output_wanted {
+        let drained_from = stdout.len();
         let _ = tokio::time::timeout(POST_REAP_DRAIN_TIMEOUT, async {
             while !stdout_eof && !stdout_truncated {
                 match stdout_rx.read(&mut out_chunk).await {
@@ -389,7 +390,6 @@ async fn pump_and_reclaim_child(
                     Ok(n) => {
                         let accepted =
                             append_capped(&mut stdout, &out_chunk[..n], MAX_CLI_STDOUT_BYTES);
-                        feed.push_bytes(accepted);
                         stdout_truncated = accepted.len() < n;
                     }
                 }
@@ -406,11 +406,13 @@ async fn pump_and_reclaim_child(
             }
         })
         .await;
+        // Outside the time limit: slow projection must not cost output that is ready to be read.
+        feed.push_bytes(&stdout[drained_from..]).await;
         if stdout_truncated || stderr_truncated {
             termination = Some(TerminationReason::OutputLimit);
         }
     }
-    feed.flush();
+    feed.flush().await;
 
     CollectedOutput {
         meta: ChildProcessMeta {

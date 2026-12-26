@@ -180,17 +180,13 @@ pub struct CliConfig {
 }
 
 impl CliConfig {
-    /// Return a copy safe for HTTP responses with all MCP env secret values masked.
+    /// Mask all MCP env secret values so the config is safe for HTTP responses.
     #[must_use]
-    pub fn redacted_for_http(&self) -> Self {
-        Self {
-            mcp_servers: self
-                .mcp_servers
-                .iter()
-                .map(McpServerRegistration::redacted)
-                .collect(),
-            ..self.clone()
+    pub fn redacted_for_http(mut self) -> Self {
+        for server in &mut self.mcp_servers {
+            server.redact();
         }
+        self
     }
 }
 

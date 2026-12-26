@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::{RouteError, error_envelope, load_cli_config, validate_route_run_id};
+use super::{RouteError, error_envelope, load_cli_config, run_blocking, validate_route_run_id};
 use crate::mcp_hub::{
     ActiveMcpCall, FreezeWritesCommand, McpBridgeReply, McpHubError, RunnerMcpHub,
     called_tool_name, find_mcp_registration, unhealthy_probe,
@@ -125,8 +125,11 @@ pub(super) async fn post_mcp_server_diagnostic_probe(
     Query(query): Query<McpDiagnosticProbeQuery>,
     Json(expected): Json<McpServerRegistration>,
 ) -> Result<Json<McpDiagnosticProbeResponse>, RouteError> {
-    let (registration, excluded_build_root) =
-        resolve_mcp_diagnostic_registration(&state, &server_id, query.workspace_id, expected)?;
+    let config_state = state.clone();
+    let (registration, excluded_build_root) = run_blocking(move || {
+        resolve_mcp_diagnostic_registration(&config_state, &server_id, query.workspace_id, expected)
+    })
+    .await??;
     let response = probe_registration(&state, registration, excluded_build_root).await;
     Ok(Json(to_mcp_diagnostic_probe_response(response)))
 }
@@ -177,7 +180,7 @@ fn resolve_mcp_diagnostic_registration(
     let registration = find_registration(&config, server_id)?;
     let workspace_id = workspace_id.map(|id| id.to_string());
     if !registration.enabled
-        || expected != [registration.clone()]
+        || expected != std::slice::from_ref(&registration)
         || !registration.matches_workspace(workspace_id.as_deref())
     {
         return Err(error_envelope(
@@ -422,12 +425,12 @@ where
     T: Send + 'static,
     Fut: Future<Output = T> + Send,
 {
-    let task_state = state.clone();
-    let task = state.task_tracker().spawn(async move {
-        let hub = Arc::clone(task_state.mcp_hub());
-        with_warm_ledger(&task_state, |ledger_sink| work(hub, ledger_sink)).await
-    });
-    task.await.ok()
+    state
+        .finish_on_tracked_task(|state| async move {
+            let hub = Arc::clone(state.mcp_hub());
+            with_warm_ledger(&state, |ledger_sink| work(hub, ledger_sink)).await
+        })
+        .await
 }
 
 async fn probe_registration(

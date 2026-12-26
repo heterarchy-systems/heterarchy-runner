@@ -1,11 +1,17 @@
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use super::{WarmPoolInner, WarmSessionSlot};
-use crate::types::{ApprovalMode, CliProvider};
-use crate::warm_session::{WarmSessionIsolationKey, WarmSessionPhase};
+use super::{WarmPoolInner, WarmSessionSlot, drain_slots};
+use crate::path_guard::TempIsolatedCwd;
+use crate::process::{ChildTimingConfig, CliRunSupervisionOptions, ProcessLedgerSink};
+use crate::types::{ApprovalMode, CliErrorCode, CliProvider, CliRunRequest, ValidatedEnvContext};
+use crate::warm_session::spec::prepare_warm_spec;
+use crate::warm_session::{
+    WarmSessionIsolationKey, WarmSessionPhase, WarmSessionPool, WarmSessionPoolConfig,
+};
 
 const TTL: Duration = Duration::from_secs(60);
 
@@ -23,7 +29,13 @@ fn isolation() -> WarmSessionIsolationKey {
 }
 
 fn idle_slot(key: &str, session_id: &str) -> Arc<WarmSessionSlot> {
-    let slot = Arc::new(WarmSessionSlot::new(key.to_owned(), isolation(), TTL, 1));
+    let slot = Arc::new(WarmSessionSlot::new(
+        key.to_owned(),
+        isolation(),
+        TTL,
+        1,
+        None,
+    ));
     assert!(slot.mark_idle_if_active(TTL, 2, Some(session_id.to_owned())));
     slot
 }
@@ -124,5 +136,113 @@ fn pressure_eviction_takes_only_idle_slots_and_defers_resume_until_reap()
             .take_matching_resume("room-idle", &isolation())
             .is_none()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_drain_leaves_a_running_child_but_never_a_parked_one() {
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let sink = ProcessLedgerSink::Untracked;
+
+    let running = idle_slot("room-running", "conv-running");
+    assert!(running.try_begin_turn());
+    running.set_phase(WarmSessionPhase::Draining);
+    let _turn = running.turn_lock.lock().await;
+    drain_slots(vec![Arc::clone(&running)], TTL, &sink, &cancelled).await;
+
+    let parked = idle_slot("room-parked", "conv-parked");
+    parked.set_phase(WarmSessionPhase::Draining);
+    let turn = parked.turn_lock.lock().await;
+    let mut drain = std::pin::pin!(drain_slots(
+        vec![Arc::clone(&parked)],
+        TTL,
+        &sink,
+        &cancelled
+    ));
+    let gave_up = tokio::select! {
+        biased;
+        _ = &mut drain => true,
+        () = tokio::task::yield_now() => false,
+    };
+    assert!(!gave_up);
+    drop(turn);
+    drain.await;
+}
+
+#[tokio::test]
+async fn a_turn_cancelled_before_it_claims_its_slot_gives_slot_and_session_back()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempIsolatedCwd::new("heterarchy-unclaimed-slot-")?;
+    let agy = dir.path().join("mock-agy");
+    std::fs::write(&agy, "#!/bin/sh\nexit 1\n")?;
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755))?;
+    let request: CliRunRequest = serde_json::from_value(serde_json::json!({
+        "run_id": "run-unclaimed",
+        "provider": "agy",
+        "binary_override": agy,
+        "model_id": "gemini-4-hydrogen",
+        "effect": "high",
+        "prompt": "hello",
+        "session_key": "room",
+    }))?;
+    let options = CliRunSupervisionOptions::new(
+        "00000000-0000-4000-8000-000000000001".to_owned(),
+        ChildTimingConfig::default(),
+    );
+    let env_ctx = ValidatedEnvContext::empty();
+    let spec = prepare_warm_spec(&request, "room".to_owned(), &env_ctx, &options, TTL)
+        .await
+        .map_err(|_| "request was refused")?;
+
+    let pool = WarmSessionPool::new(WarmSessionPoolConfig {
+        max_sessions: 1,
+        default_idle_ttl: TTL,
+    });
+    let evicted = Arc::new(WarmSessionSlot::new(
+        "room".to_owned(),
+        spec.isolation.clone(),
+        TTL,
+        1,
+        Some("conv-room".to_owned()),
+    ));
+    let neighbour = idle_slot("room-neighbour", "conv-neighbour");
+    {
+        let mut inner = pool.inner.lock().map_err(|err| err.to_string())?;
+        inner.remember_evicted_slot(&evicted);
+        inner
+            .entries
+            .insert("room-neighbour".to_owned(), Arc::clone(&neighbour));
+    }
+    let has_slot = || {
+        pool.inner
+            .lock()
+            .is_ok_and(|inner| inner.entries.contains_key("room"))
+    };
+
+    // Evicting the neighbour keeps the new turn between its slot and its turn lock.
+    let neighbour_turn = neighbour.turn_lock.lock().await;
+    let cancel = CancellationToken::new();
+    let turn = Box::pin(pool.execute_turn(request, env_ctx, options, cancel.clone(), None));
+    let cancel_once_acquired = async {
+        while !has_slot() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        cancel.cancel();
+        drop(neighbour_turn);
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(turn, cancel_once_acquired)
+    })
+    .await?;
+
+    assert_eq!(response.error_code, Some(CliErrorCode::CliCancelled));
+    assert!(!has_slot());
+    let resumed = pool
+        .inner
+        .lock()
+        .map_err(|err| err.to_string())?
+        .take_matching_resume("room", &spec.isolation);
+    assert_eq!(resumed.as_deref(), Some("conv-room"));
     Ok(())
 }

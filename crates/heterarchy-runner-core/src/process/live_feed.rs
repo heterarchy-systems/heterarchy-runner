@@ -29,7 +29,7 @@ impl<'a> LiveFeed<'a> {
     }
 
     /// Feed raw stdout bytes, projecting each completed line and discarding oversized ones.
-    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) async fn push_bytes(&mut self, bytes: &[u8]) {
         for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
             let segment = piece.strip_suffix(b"\n").unwrap_or(piece);
             if self.pending_line.len() + segment.len() > MAX_LINE_BUFFER_BYTES {
@@ -38,21 +38,25 @@ impl<'a> LiveFeed<'a> {
             }
             self.pending_line.extend_from_slice(segment);
             if segment.len() < piece.len() {
-                self.flush();
+                self.flush().await;
             }
         }
     }
 
     /// Project the buffered partial line, if any.
-    pub(crate) fn flush(&mut self) {
+    pub(crate) async fn flush(&mut self) {
         let mut line = std::mem::take(&mut self.pending_line);
-        self.project_line(&line);
+        self.project_line(&line).await;
         line.clear();
         self.pending_line = line;
     }
 
-    pub(crate) fn project_line(&mut self, line: &[u8]) {
-        for event in self.projector.project_line_events(line, &mut self.sequence) {
+    pub(crate) async fn project_line(&mut self, line: &[u8]) {
+        let events = self
+            .projector
+            .project_line_events(line, &mut self.sequence)
+            .await;
+        for event in events {
             self.send(event);
         }
     }
@@ -66,10 +70,11 @@ impl<'a> LiveFeed<'a> {
     }
 
     /// Poll the AGY transcript; returns whether an event was projected and whether it advanced.
-    pub(super) fn poll_transcript(&mut self) -> (bool, bool) {
+    pub(super) async fn poll_transcript(&mut self) -> (bool, bool) {
         let (event, advanced) = self
             .projector
-            .poll_transcript_with_progress(self.sequence + 1);
+            .poll_transcript_with_progress(self.sequence + 1)
+            .await;
         let Some(event) = event else {
             return (false, advanced);
         };
@@ -78,8 +83,8 @@ impl<'a> LiveFeed<'a> {
         (true, advanced)
     }
 
-    pub(super) fn agy_reply_ready(&mut self) -> bool {
-        self.projector.check_agy_reply_ready()
+    pub(super) async fn agy_reply_ready(&mut self) -> bool {
+        self.projector.check_agy_reply_ready().await
     }
 
     pub(crate) fn reasoning_summary(&self) -> Option<String> {

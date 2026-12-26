@@ -296,18 +296,18 @@ pub fn failure_response(request: &CliRunRequest) -> CliRunResponse {
 /// process group (`pgid == pid`), streaming parsed live events and deterministically
 /// tearing down the entire process group on exit, timeout, output limit, or cancellation.
 pub(crate) async fn supervise_cli_run(
-    request: CliRunRequest,
-    validated_env_ctx: ValidatedEnvContext,
-    options: CliRunSupervisionOptions,
-    cancel_token: CancellationToken,
-    live_tx: Option<mpsc::Sender<StreamOutboundEvent>>,
+    request: &CliRunRequest,
+    validated_env_ctx: &ValidatedEnvContext,
+    options: &CliRunSupervisionOptions,
+    cancel_token: &CancellationToken,
+    live_tx: Option<&mpsc::Sender<StreamOutboundEvent>>,
 ) -> CliRunResponse {
     let started_at = Instant::now();
     let admitted = async {
         if cancel_token.is_cancelled() {
             return Err(LaunchError::cancelled("before launch"));
         }
-        let plan = launch_plan::prepare_launch_plan(&request, &validated_env_ctx, &options).await?;
+        let plan = launch_plan::prepare_launch_plan(request, validated_env_ctx, options).await?;
         if cancel_token.is_cancelled() {
             return Err(LaunchError::cancelled("before process spawn"));
         }
@@ -316,20 +316,22 @@ pub(crate) async fn supervise_cli_run(
     };
     let (mut plan, mcp_turn_guard) = match admitted.await {
         Ok(admitted) => admitted,
-        Err(err) => return err.into_response(&request, started_at),
+        Err(err) => return err.into_response(request, started_at),
     };
     let response = Box::pin(supervise_loop::run_spawned_child(
-        &request,
+        request,
         &mut plan,
-        &options,
-        &cancel_token,
-        live_tx.as_ref(),
+        options,
+        cancel_token,
+        live_tx,
         started_at,
     ))
     .await;
 
     drop(mcp_turn_guard);
     // Removes directories and writes refreshed AGY tokens back to the host.
-    let _ = tokio::task::spawn_blocking(move || drop(plan)).await;
+    if let Err(err) = tokio::task::spawn_blocking(move || drop(plan)).await {
+        tracing::error!(run_id = %request.run_id, error = %err, "removing the run's temporary files failed");
+    }
     response
 }

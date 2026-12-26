@@ -135,8 +135,8 @@ impl TurnContext<'_> {
 /// Process-wide pool managing persistent warm CLI sessions across multi-turn requests.
 pub struct WarmSessionPool {
     config: WarmSessionPoolConfig,
-    inner: Arc<Mutex<WarmPoolInner>>,
-    wakeup: Arc<Notify>,
+    inner: Mutex<WarmPoolInner>,
+    wakeup: Notify,
 }
 
 impl WarmSessionPool {
@@ -153,11 +153,11 @@ impl WarmSessionPool {
         let started_at = Instant::now();
         let Some(session_key) = request.session_key.clone() else {
             return Box::pin(supervise_cli_run(
-                request,
-                validated_env_ctx,
-                options,
-                cancel_token,
-                live_tx,
+                &request,
+                &validated_env_ctx,
+                &options,
+                &cancel_token,
+                live_tx.as_ref(),
             ))
             .await;
         };
@@ -197,6 +197,7 @@ impl WarmSessionPool {
             let SlotAcquisition {
                 slot,
                 slots_to_drain,
+                unclaimed: _unclaimed,
             } = match self.acquire_slot(&spec) {
                 Ok(acquired) => acquired,
                 Err(err) => return err.into_response(&request, started_at),
@@ -208,20 +209,17 @@ impl WarmSessionPool {
                 &cancel_token,
             )
             .await;
-            let Some((slot, remembered_resume_id)) = slot else {
+            let Some(slot) = slot else {
                 return Box::pin(supervise_cli_run(
-                    request,
-                    validated_env_ctx,
-                    options,
-                    cancel_token,
-                    live_tx,
+                    &request,
+                    &validated_env_ctx,
+                    &options,
+                    &cancel_token,
+                    live_tx.as_ref(),
                 ))
                 .await;
             };
-            if let Some(response) = self
-                .execute_on_acquired_slot(slot, remembered_resume_id, turn)
-                .await
-            {
+            if let Some(response) = self.execute_on_acquired_slot(slot, turn).await {
                 return response;
             }
         }
@@ -233,7 +231,6 @@ impl WarmSessionPool {
     async fn execute_on_acquired_slot(
         &self,
         slot: Arc<WarmSessionSlot>,
-        remembered_resume_id: Option<String>,
         turn: TurnContext<'_>,
     ) -> Option<CliRunResponse> {
         let spec = turn.spec;
@@ -250,13 +247,19 @@ impl WarmSessionPool {
         let active_cancel = slot.begin_turn(turn.cancel_token)?;
 
         let mut drop_guard = ActiveSlotDropGuard {
-            inner: Arc::clone(&self.inner),
-            slot: Arc::clone(&slot),
+            pool: self,
+            slot: &slot,
             disarmed: false,
         };
 
         let existing_proc = proc_guard.take();
-        let previous_live_session_id = slot.cached_provider_session_id();
+        let known_session_id = slot.cached_provider_session_id();
+        // A slot without a child is new, and starts with the session its evicted predecessor had.
+        let (previous_live_session_id, remembered_resume_id) = if existing_proc.is_some() {
+            (known_session_id, None)
+        } else {
+            (None, known_session_id)
+        };
         let explicit_resume_id = turn.request.resume_provider_session_id.clone();
         let resume_from_evicted_slot =
             explicit_resume_id.is_none() && remembered_resume_id.is_some();
@@ -416,7 +419,7 @@ async fn ensure_live_warm_process(
             return Err(turn.launch_failure(err));
         }
     };
-    if let Some(mut proc) = reusable {
+    if let Some(proc) = reusable {
         proc.drain_stale_stderr();
         return Ok((proc, true, mcp_turn_guard));
     }

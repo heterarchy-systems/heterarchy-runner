@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 
 use super::agy_transcript::{
-    AgyDirs, read_agy_conversation_thinking, read_agy_terminal_planner_reply,
+    AgyDirs, read_agy_conversation_thinking, read_agy_terminal_planner_reply, read_conversation,
 };
 use super::telemetry::{ObservedRateLimitSignal, UsageReceiptAccumulator, observe_rate_limit_json};
 use super::{
@@ -232,11 +232,11 @@ impl AgyParseState {
 /// # Errors
 /// Returns [`ReplyLimitExceeded`] if the assembled assistant reply exceeds
 /// [`MAX_CLI_REPLY_CHARS`].
-pub(crate) fn parse_agy_output(
+pub(crate) async fn parse_agy_output(
     stdout: &[u8],
-    dirs: AgyDirs<'_>,
+    dirs: &AgyDirs,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
-    parse_agy_output_inner(stdout, dirs, false)
+    parse_agy_output_inner(stdout, dirs, false).await
 }
 
 /// Extract `agy` output after timeout or idle interruption, recovering any
@@ -245,16 +245,16 @@ pub(crate) fn parse_agy_output(
 /// # Errors
 /// Returns [`ReplyLimitExceeded`] if the recovered assistant reply exceeds
 /// [`MAX_CLI_REPLY_CHARS`].
-pub(crate) fn parse_agy_recovery_output(
+pub(crate) async fn parse_agy_recovery_output(
     stdout: &[u8],
-    dirs: AgyDirs<'_>,
+    dirs: &AgyDirs,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
-    parse_agy_output_inner(stdout, dirs, true)
+    parse_agy_output_inner(stdout, dirs, true).await
 }
 
-fn parse_agy_output_inner(
+async fn parse_agy_output_inner(
     stdout: &[u8],
-    dirs: AgyDirs<'_>,
+    dirs: &AgyDirs,
     recover_transcript_reply: bool,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
     let mut state = AgyParseState::default();
@@ -264,7 +264,10 @@ fn parse_agy_output_inner(
     let conversation_id = state.conversation_id.as_deref();
 
     if state.reasoning.is_empty() {
-        for thought in read_agy_conversation_thinking(conversation_id, 0, dirs).0 {
+        let thoughts = read_conversation(conversation_id, dirs, |id, dirs| {
+            read_agy_conversation_thinking(id, 0, dirs).0
+        });
+        for thought in thoughts.await.unwrap_or_default() {
             state.reasoning.push(&thought);
         }
     }
@@ -272,7 +275,9 @@ fn parse_agy_output_inner(
     let delta_reply = Some(state.delta_reply).filter(|text| !text.trim().is_empty());
     let mut reply = state.reply.or(state.step_reply).or(delta_reply);
     if recover_transcript_reply && reply.is_none() {
-        reply = read_agy_terminal_planner_reply(conversation_id, dirs);
+        reply = read_conversation(conversation_id, dirs, read_agy_terminal_planner_reply)
+            .await
+            .flatten();
     }
 
     Ok(CliParsedOutput {

@@ -24,12 +24,12 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use heterarchy_runner_core::{
-    McpServerRegistration, McpTransportConfig, McpTurnActivationState, McpTurnAuthorizationContext,
-    ProcessLedgerSink, compute_mcp_tool_acl_digest,
+    CliConfig, McpServerRegistration, McpTransportConfig, McpTurnActivationState,
+    McpTurnAuthorizationContext, ProcessLedgerSink, compute_mcp_tool_acl_digest,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -123,6 +123,24 @@ pub struct McpHubRuntimeContext {
     pub excluded_build_root: Option<PathBuf>,
     pub home_override: Option<PathBuf>,
     pub termination_grace: Duration,
+    pub live_config: Arc<RwLock<CliConfig>>,
+}
+
+impl McpHubRuntimeContext {
+    /// Refuse a registration the live config has dropped or changed since the caller read it.
+    /// Call it under the slot gate: any later config update then finds the slot and drains it.
+    fn ensure_registered(&self, registration: &McpServerRegistration) -> Result<(), McpHubError> {
+        let registered = self.live_config.read().is_ok_and(|config| {
+            find_mcp_registration(&config.mcp_servers, &registration.server_id)
+                .is_some_and(|live| live.config_fingerprint() == registration.config_fingerprint())
+        });
+        if registered {
+            return Ok(());
+        }
+        Err(McpHubError::ServerDisabled {
+            server_id: registration.server_id.clone(),
+        })
+    }
 }
 
 /// Process-wide supervisor and Streamable HTTP multiplexer for pre-warmed stdio MCP servers.
@@ -138,7 +156,7 @@ pub struct RunnerMcpHub {
 }
 
 struct ActiveMcpTurnBinding {
-    claims: McpCapabilityClaims,
+    claims: Arc<McpCapabilityClaims>,
     server_config_fingerprints: Vec<(String, String)>,
     activation: Arc<McpTurnActivationState>,
 }
@@ -187,7 +205,7 @@ impl RunnerMcpHub {
         turns.insert(
             session_handle_id,
             ActiveMcpTurnBinding {
-                claims,
+                claims: Arc::new(claims),
                 server_config_fingerprints: context.server_config_fingerprints,
                 activation,
             },
@@ -198,14 +216,14 @@ impl RunnerMcpHub {
     pub(crate) fn active_turn(
         &self,
         session_handle_id: &str,
-    ) -> Option<(McpCapabilityClaims, Arc<McpTurnActivationState>)> {
+    ) -> Option<(Arc<McpCapabilityClaims>, Arc<McpTurnActivationState>)> {
         let mut turns = self.active_turns.lock().ok()?;
         turns.retain(|_, binding| !binding.activation.is_closed());
         let binding = turns.get(session_handle_id)?;
         binding
             .activation
             .is_active()
-            .then(|| (binding.claims.clone(), Arc::clone(&binding.activation)))
+            .then(|| (Arc::clone(&binding.claims), Arc::clone(&binding.activation)))
     }
 
     pub(crate) fn unbind_active_turn(&self, session_handle_id: &str, generation: u64) {
@@ -260,6 +278,7 @@ impl RunnerMcpHub {
         let slot = self.get_or_create_slot(&registration.server_id);
         let mut guard = slot.gate.lock().await;
         self.ensure_slot_open(&guard, registration)?;
+        runtime.ensure_registered(registration)?;
         SlotCall {
             slot: &slot,
             registration,

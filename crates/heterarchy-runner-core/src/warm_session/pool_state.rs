@@ -22,9 +22,21 @@ use crate::types::{CliErrorCode, DriverEpoch, ExecutionStatus};
 const MAX_EVICTED_RESUME_ENTRIES: usize = 256;
 const MAX_EPOCH_WATERMARKS: usize = 4_096;
 
+/// Who is responsible for the child process of a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotChild {
+    /// No turn has claimed the slot yet, so there is no child.
+    Unclaimed,
+    /// The turn holding `turn_lock`, which reclaims it when it finds the slot draining.
+    WithTurn,
+    /// Whoever takes `turn_lock` next: the child waits there between turns.
+    Parked,
+}
+
 #[derive(Debug)]
 struct WarmSlotMeta {
     phase: WarmSessionPhase,
+    child: SlotChild,
     last_used_at: Instant,
     idle_ttl: Duration,
     usage_seq: u64,
@@ -45,16 +57,18 @@ impl WarmSessionSlot {
         isolation: WarmSessionIsolationKey,
         idle_ttl: Duration,
         usage_seq: u64,
+        provider_session_id: Option<String>,
     ) -> Self {
         Self {
             session_key,
             isolation,
             meta: Mutex::new(WarmSlotMeta {
                 phase: WarmSessionPhase::RunningTurn,
+                child: SlotChild::Unclaimed,
                 last_used_at: Instant::now(),
                 idle_ttl,
                 usage_seq,
-                provider_session_id: None,
+                provider_session_id,
             }),
             active_cancel: Mutex::new(None),
             turn_lock: tokio::sync::Mutex::new(None),
@@ -120,7 +134,23 @@ impl WarmSessionSlot {
             return false;
         }
         meta.phase = WarmSessionPhase::RunningTurn;
+        meta.child = SlotChild::WithTurn;
         true
+    }
+
+    /// Retire a slot that no turn has claimed; `false` once one has, or when it already drains.
+    fn try_abandon(&self) -> bool {
+        let mut meta = self.meta.lock().unwrap_or_else(PoisonError::into_inner);
+        if meta.child != SlotChild::Unclaimed || meta.phase == WarmSessionPhase::Draining {
+            return false;
+        }
+        meta.phase = WarmSessionPhase::Draining;
+        true
+    }
+
+    fn holds_parked_child(&self) -> bool {
+        let meta = self.meta.lock().unwrap_or_else(PoisonError::into_inner);
+        meta.child == SlotChild::Parked
     }
 
     fn try_mark_draining_if_idle(&self) -> bool {
@@ -160,6 +190,7 @@ impl WarmSessionSlot {
             return false;
         }
         meta.phase = WarmSessionPhase::Idle;
+        meta.child = SlotChild::Parked;
         meta.last_used_at = Instant::now();
         meta.idle_ttl = idle_ttl;
         meta.usage_seq = usage_seq;
@@ -320,10 +351,33 @@ impl WarmPoolInner {
 }
 
 /// Admission outcome; `slots_to_drain` were displaced and must be drained by the caller.
-pub(super) struct SlotAcquisition {
-    /// The slot to run on and the session to resume in it; `None` when every slot is busy.
-    pub(super) slot: Option<(Arc<WarmSessionSlot>, Option<String>)>,
+pub(super) struct SlotAcquisition<'a> {
+    /// The slot to run on; `None` when every slot is busy.
+    pub(super) slot: Option<Arc<WarmSessionSlot>>,
     pub(super) slots_to_drain: Vec<Arc<WarmSessionSlot>>,
+    /// Set when `slot` is new; hold it until the turn has claimed the slot.
+    pub(super) unclaimed: Option<UnclaimedSlotGuard<'a>>,
+}
+
+/// Takes a new slot out of the pool again when its turn ends before claiming it, and keeps the
+/// session it was going to resume.
+pub(super) struct UnclaimedSlotGuard<'a> {
+    pool: &'a WarmSessionPool,
+    slot: Arc<WarmSessionSlot>,
+}
+
+impl Drop for UnclaimedSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut pool = self
+            .pool
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.slot.try_abandon() {
+            pool.remove_exact(&self.slot);
+            pool.remember_evicted_slot(&self.slot);
+        }
+    }
 }
 
 pub(super) struct ActiveTurnCancelGuard<'a> {
@@ -336,22 +390,19 @@ impl Drop for ActiveTurnCancelGuard<'_> {
     }
 }
 
-pub(super) struct ActiveSlotDropGuard {
-    pub(super) inner: Arc<Mutex<WarmPoolInner>>,
-    pub(super) slot: Arc<WarmSessionSlot>,
+pub(super) struct ActiveSlotDropGuard<'a> {
+    pub(super) pool: &'a WarmSessionPool,
+    pub(super) slot: &'a Arc<WarmSessionSlot>,
     pub(super) disarmed: bool,
 }
 
-impl Drop for ActiveSlotDropGuard {
+impl Drop for ActiveSlotDropGuard<'_> {
     fn drop(&mut self) {
         if self.disarmed {
             return;
         }
         self.slot.set_phase(WarmSessionPhase::Draining);
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove_exact(&self.slot);
+        self.pool.remove_exact_slot(self.slot);
     }
 }
 
@@ -373,8 +424,8 @@ impl WarmSessionPool {
                 max_sessions: config.max_sessions.max(1),
                 default_idle_ttl: config.default_idle_ttl.max(Duration::from_millis(50)),
             },
-            inner: Arc::new(Mutex::new(WarmPoolInner::new())),
-            wakeup: Arc::new(Notify::new()),
+            inner: Mutex::new(WarmPoolInner::new()),
+            wakeup: Notify::new(),
         }
     }
 
@@ -385,8 +436,8 @@ impl WarmSessionPool {
     /// Return the wakeup notifier triggered whenever a warm session enters `Idle`
     /// with a potentially shorter TTL.
     #[must_use]
-    pub fn wakeup_notify(&self) -> Arc<Notify> {
-        Arc::clone(&self.wakeup)
+    pub const fn wakeup_notify(&self) -> &Notify {
+        &self.wakeup
     }
 
     /// Compute the delay until the earliest currently idle warm session expires.
@@ -482,7 +533,7 @@ impl WarmSessionPool {
     pub(super) fn acquire_slot(
         &self,
         spec: &PreparedWarmSpec,
-    ) -> Result<SlotAcquisition, LaunchError> {
+    ) -> Result<SlotAcquisition<'_>, LaunchError> {
         let shutting_down = || LaunchError::cancelled("before pool shutdown");
         let mut pool = self.inner.lock().map_err(|_| shutting_down())?;
         if pool.shutting_down {
@@ -531,8 +582,9 @@ impl WarmSessionPool {
                     meta.idle_ttl = spec.idle_ttl;
                 }
                 return Ok(SlotAcquisition {
-                    slot: Some((existing, None)),
+                    slot: Some(existing),
                     slots_to_drain,
+                    unclaimed: None,
                 });
             }
             // A session started under other isolation must never be resumed under this one.
@@ -547,6 +599,7 @@ impl WarmSessionPool {
                 return Ok(SlotAcquisition {
                     slot: None,
                     slots_to_drain,
+                    unclaimed: None,
                 });
             };
             pool.remember_evicted_slot(&evicted);
@@ -560,12 +613,17 @@ impl WarmSessionPool {
             spec.isolation.clone(),
             spec.idle_ttl,
             usage_seq,
+            remembered_resume_id,
         ));
         pool.entries
             .insert(spec.session_key.clone(), Arc::clone(&slot));
 
         Ok(SlotAcquisition {
-            slot: Some((slot, remembered_resume_id)),
+            unclaimed: Some(UnclaimedSlotGuard {
+                pool: self,
+                slot: Arc::clone(&slot),
+            }),
+            slot: Some(slot),
             slots_to_drain,
         })
     }
@@ -579,8 +637,8 @@ impl WarmSessionPool {
 }
 
 /// Reclaim the child of each slot once its running turn releases it; returns the confirmed reaps.
-/// After `cancel_token` fires, busy slots are left to their running turn, which reclaims its own
-/// child when it finds the slot draining.
+/// After `cancel_token` fires, only parked children are still reclaimed here; a running turn
+/// reclaims its own when it finds the slot draining.
 pub(super) async fn drain_slots(
     slots: Vec<Arc<WarmSessionSlot>>,
     grace: Duration,
@@ -592,7 +650,7 @@ pub(super) async fn drain_slots(
         let proc = tokio::select! {
             biased;
             mut held = slot.turn_lock.lock() => held.take(),
-            () = cancel_token.cancelled() => continue,
+            () = cancel_token.cancelled(), if !slot.holds_parked_child() => continue,
         };
         if let Some(proc) = proc {
             reaped_events.extend(proc.reclaim(grace, ledger_sink).await.reaped_event);

@@ -139,6 +139,7 @@ async fn read_until_exit(stdout: &mut ProbePipe, stderr: &mut ProbePipe, leader_
                         && count_live_group_members(leader_pid).is_ok_and(|live| live > 0)
                 })
                 .await
+                // An inconclusive check reads on; the probe timeout still ends the wait.
                 .unwrap_or(false);
                 if exited_with_descendants {
                     break;

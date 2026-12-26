@@ -95,9 +95,12 @@ fn run_sysctl(key: &str) -> Result<String, ProcessError> {
     Ok(value)
 }
 
+/// `lstart` follows the locale and time zone, yet it is stored and compared across Runner restarts.
 fn run_ps(args: &[&str]) -> Result<std::process::Output, ProcessError> {
     Command::new(PS_BINARY)
         .args(args)
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .stdin(Stdio::null())
         .output()
         .map_err(|err| {

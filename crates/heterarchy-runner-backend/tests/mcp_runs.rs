@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::header::AUTHORIZATION;
@@ -29,8 +30,8 @@ use support::mcp;
 use support::scripts::{self, write_executable};
 use support::sse::stream_run;
 use support::{
-    TestResult, TestServer, assert_refused, get_ok, ok_json, post_run_json, put_cli_config,
-    run_body, wait_for_pid_death,
+    HangingCli, TestResult, TestServer, assert_refused, cancel_run, get_ok, ok_json, post_run_json,
+    put_cli_config, run_body, wait_for_pid_death,
 };
 
 fn mounted_run(run_id: &str, codex: &Path, approval_mode: &str, policy: Value) -> Value {
@@ -260,6 +261,55 @@ done
     server.stop().await;
     assert!(wait_for_pid_death(mounted_pid).await);
     assert!(!mounted_dir.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_that_waited_for_a_slot_does_not_start_a_server_removed_meanwhile() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-mcp-stale-prewarm-")?;
+    let init_log = dir.path().join("init.log");
+    let holder = HangingCli::write(dir.path(), "holder")?;
+    let codex = write_executable(dir.path(), "fast-codex", scripts::CODEX_OK)?;
+    let command = mcp::write_counting_mcp_server(dir.path())?;
+    let mut reader = mcp::stdio_server("reader", &command, "read_only", &[]);
+    reader["args"] = json!([init_log]);
+    let server = TestServer::start(1).await?;
+    let addr = server.addr;
+    put_cli_config(addr, &json!({"mcp_servers": [reader]})).await?;
+
+    let held_body = run_body("holder", "codex", &holder.bin, "hang");
+    let held = tokio::spawn(async move { post_run_json(addr, held_body).await });
+    holder.running_pids().await?;
+    let mut body = mounted_run(
+        "queued",
+        &codex,
+        "read-only",
+        json!({"server_ids": ["reader"]}),
+    );
+    body["acquire_timeout_ms"] = json!(10_000);
+    // A protected run shows when it has read the config and is waiting: its receipt is pending.
+    body["target_runner_instance_id"] = json!(server.state.runner_instance_id());
+    let queued = tokio::spawn(async move { post_run_json(addr, body).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server
+            .state
+            .protected_run_receipt_async("queued")
+            .await
+            .outcome
+            != ProtectedRunOutcome::Pending
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+
+    put_cli_config(addr, &json!({"mcp_servers": []})).await?;
+    assert!(cancel_run(addr, "holder").await?);
+    held.await??;
+    let response = queued.await??;
+    assert_eq!(response.reply.as_deref(), Some("codex-ok"), "{response:?}");
+    assert!(!init_log.exists(), "a removed server was started");
+    server.stop().await;
     Ok(())
 }
 

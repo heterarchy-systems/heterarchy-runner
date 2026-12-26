@@ -15,7 +15,6 @@ use crate::types::{
 };
 
 /// Child identity, cleanup evidence and capture limits stamped onto a terminal response.
-#[derive(Clone)]
 pub(crate) struct ChildProcessMeta {
     pub(crate) ownership: ProcessOwnershipIdentity,
     pub(crate) exit_code: Option<i32>,
@@ -102,23 +101,27 @@ pub(crate) fn reply_limit_response(
 pub(crate) struct TurnOutput<'a> {
     pub(crate) stdout: &'a [u8],
     pub(crate) stderr: &'a [u8],
-    pub(crate) agy_dirs: AgyDirs<'a>,
+    pub(crate) agy_dirs: AgyDirs,
     pub(crate) live_reasoning: Option<String>,
 }
 
 impl TurnOutput<'_> {
     /// Parse stdout with the provider's parser and settle the turn.
-    pub(crate) fn settle(self, request: &CliRunRequest, meta: &ChildProcessMeta) -> CliRunResponse {
+    pub(crate) async fn settle(
+        self,
+        request: &CliRunRequest,
+        meta: &ChildProcessMeta,
+    ) -> CliRunResponse {
         let parsed = match request.provider {
             CliProvider::Codex => parse_codex_output(self.stdout),
-            CliProvider::Agy => parse_agy_output(self.stdout, self.agy_dirs),
+            CliProvider::Agy => parse_agy_output(self.stdout, &self.agy_dirs).await,
             CliProvider::Claude => parse_claude_output(self.stdout),
         };
-        settle_parsed_turn(request, meta, parsed, self)
+        settle_parsed_turn(request, meta, parsed, self).await
     }
 
     /// Recover an AGY reply that was already complete when the turn was cut short.
-    pub(crate) fn recover_agy(
+    pub(crate) async fn recover_agy(
         &self,
         request: &CliRunRequest,
         meta: &ChildProcessMeta,
@@ -127,7 +130,7 @@ impl TurnOutput<'_> {
         if request.provider != CliProvider::Agy {
             return None;
         }
-        let Ok(parsed) = parse_agy_recovery_output(self.stdout, self.agy_dirs) else {
+        let Ok(parsed) = parse_agy_recovery_output(self.stdout, &self.agy_dirs).await else {
             return Some(reply_limit_response(
                 request,
                 meta,
@@ -151,7 +154,7 @@ impl TurnOutput<'_> {
 }
 
 /// Settle a finished turn: reply overflow, provider failure, missing reply, or success.
-pub(crate) fn settle_parsed_turn(
+pub(crate) async fn settle_parsed_turn(
     request: &CliRunRequest,
     meta: &ChildProcessMeta,
     parsed: Result<CliParsedOutput, ReplyLimitExceeded>,
@@ -167,11 +170,13 @@ pub(crate) fn settle_parsed_turn(
 
     let settled = if parsed.has_error_event || !(retained || meta.exit_code == Some(0)) {
         if is_timeout_diagnostic(failure_text.as_deref())
-            && let Some(recovered) = output.recover_agy(
-                request,
-                meta,
-                "agy root turn completed prior to --print-timeout".to_owned(),
-            )
+            && let Some(recovered) = output
+                .recover_agy(
+                    request,
+                    meta,
+                    "agy root turn completed prior to --print-timeout".to_owned(),
+                )
+                .await
         {
             return recovered;
         }
@@ -219,7 +224,7 @@ pub(crate) fn settle_parsed_turn(
 }
 
 /// Settle a cold run Runner itself terminated, preferring an AGY reply that was already done.
-pub(crate) fn settle_terminated_turn(
+pub(crate) async fn settle_terminated_turn(
     request: &CliRunRequest,
     meta: &ChildProcessMeta,
     reason: TerminationReason,
@@ -236,7 +241,9 @@ pub(crate) fn settle_terminated_turn(
         | TerminationReason::FirstEventTimedOut { .. }
         | TerminationReason::OutputLimit => None,
     };
-    if let Some(recovered) = note.and_then(|note| output.recover_agy(request, meta, note)) {
+    if let Some(note) = note
+        && let Some(recovered) = output.recover_agy(request, meta, note).await
+    {
         return recovered;
     }
     let (code, diagnostic) = reason.failure(bounded_stderr_diagnostic(output.stderr));

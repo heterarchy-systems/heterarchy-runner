@@ -91,6 +91,7 @@ async fn forward(
         excluded_build_root: None,
         home_override: None,
         termination_grace: Duration::from_secs(1),
+        live_config: Arc::default(),
     };
     let call = ActiveMcpCall {
         claims: &claims,

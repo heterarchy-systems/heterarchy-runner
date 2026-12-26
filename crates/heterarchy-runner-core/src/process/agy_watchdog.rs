@@ -57,7 +57,7 @@ impl AgyIdleWatchdog {
         }
     }
 
-    pub(crate) fn on_stderr_bytes(&mut self, accepted: &[u8], feed: &mut LiveFeed<'_>) {
+    pub(crate) async fn on_stderr_bytes(&mut self, accepted: &[u8], feed: &mut LiveFeed<'_>) {
         let Some(poll_interval) = self.poll_interval.as_mut() else {
             return;
         };
@@ -65,29 +65,29 @@ impl AgyIdleWatchdog {
             && self.idle_since.is_none()
         {
             self.idle_since = Some(Instant::now());
-            self.reply_ready = feed.agy_reply_ready();
+            self.reply_ready = feed.agy_reply_ready().await;
             poll_interval.reset();
         }
     }
 
-    pub(crate) fn on_poll_tick(&mut self, feed: &mut LiveFeed<'_>) {
-        let (projected, advanced) = feed.poll_transcript();
+    pub(crate) async fn on_poll_tick(&mut self, feed: &mut LiveFeed<'_>) {
+        let (projected, advanced) = feed.poll_transcript().await;
         if projected {
             self.mark_active();
         } else if advanced && self.idle_since.is_some() {
-            self.refresh_idle(feed);
+            self.refresh_idle(feed).await;
         }
     }
 
     /// Re-check progress at the idle deadline; returns the idle milliseconds on a real stall.
-    pub(crate) fn on_idle_deadline(&mut self, feed: &mut LiveFeed<'_>) -> Option<u64> {
-        let (projected, advanced) = feed.poll_transcript();
+    pub(crate) async fn on_idle_deadline(&mut self, feed: &mut LiveFeed<'_>) -> Option<u64> {
+        let (projected, advanced) = feed.poll_transcript().await;
         if projected {
             self.mark_active();
             return None;
         }
         if advanced && !self.reply_ready {
-            self.refresh_idle(feed);
+            self.refresh_idle(feed).await;
             return None;
         }
         Some(self.idle_since.map_or(0, |since| {
@@ -100,8 +100,8 @@ impl AgyIdleWatchdog {
         self.reply_ready = false;
     }
 
-    fn refresh_idle(&mut self, feed: &mut LiveFeed<'_>) {
-        self.reply_ready = feed.agy_reply_ready();
+    async fn refresh_idle(&mut self, feed: &mut LiveFeed<'_>) {
+        self.reply_ready = feed.agy_reply_ready().await;
         if !self.reply_ready {
             self.idle_since = Some(Instant::now());
         }
