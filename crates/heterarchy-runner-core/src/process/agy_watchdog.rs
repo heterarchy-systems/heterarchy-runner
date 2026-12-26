@@ -121,8 +121,12 @@ fn scan_stderr_for_agy_idle(bytes: &[u8], pending_line: &mut Vec<u8>) -> bool {
     for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
         let fits = pending_line.len() + piece.len() <= MAX_LINE_BUFFER_BYTES;
         if fits {
+            // A marker split across reads starts within the last marker length of the old bytes.
+            let from = pending_line
+                .len()
+                .saturating_sub(AGY_BACKGROUND_IDLE_MARKER.len());
             pending_line.extend_from_slice(piece);
-            detected |= pending_line
+            detected |= pending_line[from..]
                 .windows(AGY_BACKGROUND_IDLE_MARKER.len())
                 .any(|window| window.eq_ignore_ascii_case(AGY_BACKGROUND_IDLE_MARKER));
         }

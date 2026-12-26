@@ -18,6 +18,10 @@ use crate::sync::lock_or_recover;
 
 const MAX_RETAINED_COMPLETED_RUN_STREAMS: usize = 128;
 
+/// Every delta event repeats the whole reasoning and preview so far, up to about 100 KB each, so
+/// the event count alone would let one journal keep about 50 MB.
+const MAX_REPLAY_BYTES_PER_RUN: usize = 4 * 1024 * 1024;
+
 /// Next frame yielded by [`RunStreamJournal::poll_next_frame`].
 #[derive(Debug, Clone)]
 pub(crate) enum ReplayStep {
@@ -33,9 +37,20 @@ struct RunStreamBuffer {
     started: Option<CliRunStartedEvent>,
     /// Sequences are contiguous, so a cursor maps to an index without a scan.
     events: VecDeque<CliLiveEvent>,
+    /// Sum of [`text_bytes`] over `events`.
+    event_bytes: usize,
     next_seq: u64,
     final_response: Option<Arc<CliRunResponse>>,
     closed: bool,
+}
+
+/// Size of the event texts that grow with the turn; the other fields are short.
+fn text_bytes(event: &CliLiveEvent) -> usize {
+    [&event.reasoning_summary, &event.text_preview, &event.detail]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum()
 }
 
 /// Per-run bounded event ring buffer and change notifier shared by the
@@ -60,10 +75,15 @@ impl RunStreamJournal {
         self.update(|buf| {
             buf.next_seq += 1;
             event.sequence = buf.next_seq;
-            if buf.events.len() >= MAX_REPLAY_EVENTS_PER_RUN {
-                buf.events.pop_front();
-            }
+            buf.event_bytes += text_bytes(&event);
             buf.events.push_back(event);
+            while buf.events.len() > MAX_REPLAY_EVENTS_PER_RUN
+                || (buf.events.len() > 1 && buf.event_bytes > MAX_REPLAY_BYTES_PER_RUN)
+            {
+                if let Some(oldest) = buf.events.pop_front() {
+                    buf.event_bytes -= text_bytes(&oldest);
+                }
+            }
         });
     }
 

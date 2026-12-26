@@ -91,6 +91,8 @@ pub struct BoundedPipeLineReader {
     rx: pipe::Receiver,
     read_buf: Vec<u8>,
     pending: Vec<u8>,
+    /// Length of the `pending` prefix already known to hold no newline.
+    scanned: usize,
     eof: bool,
 }
 
@@ -102,6 +104,7 @@ impl BoundedPipeLineReader {
             rx,
             read_buf: vec![0_u8; chunk_bytes.max(1)],
             pending: Vec::with_capacity(chunk_bytes.clamp(64, 8 * 1024)),
+            scanned: 0,
             eof: false,
         }
     }
@@ -116,18 +119,22 @@ impl BoundedPipeLineReader {
     /// [`PipeLineRead::LineTooLong`] before buffering a line longer than `max_line_bytes`.
     pub async fn next_line(&mut self, max_line_bytes: usize) -> PipeLineRead {
         loop {
-            if let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
-                let mut line: Vec<u8> = self.pending.drain(..=pos).collect();
+            let unscanned = &self.pending[self.scanned..];
+            if let Some(pos) = unscanned.iter().position(|&b| b == b'\n') {
+                let mut line: Vec<u8> = self.pending.drain(..=self.scanned + pos).collect();
+                self.scanned = 0;
                 line.pop();
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
                 return PipeLineRead::Line(line);
             }
+            self.scanned = self.pending.len();
             if self.eof {
                 if self.pending.is_empty() {
                     return PipeLineRead::Eof;
                 }
+                self.scanned = 0;
                 return PipeLineRead::Line(std::mem::take(&mut self.pending));
             }
             match self.rx.read(&mut self.read_buf).await {
@@ -137,6 +144,7 @@ impl BoundedPipeLineReader {
                     let line_part = chunk.iter().position(|&b| b == b'\n').unwrap_or(n);
                     if self.pending.len().saturating_add(line_part) > max_line_bytes {
                         self.pending.clear();
+                        self.scanned = 0;
                         return PipeLineRead::LineTooLong;
                     }
                     self.pending.extend_from_slice(chunk);
