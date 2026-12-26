@@ -192,14 +192,9 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
 -> TestResult {
     let home = TempIsolatedCwd::new("heterarchy-agy-recover-")?;
     let cid = "22222222-3333-4444-8555-666666666666";
-    let logs_dir = home
-        .path()
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("brain")
-        .join(cid)
-        .join(".system_generated")
-        .join("logs");
+    let logs_dir = home.path().join(format!(
+        ".gemini/antigravity-cli/brain/{cid}/.system_generated/logs"
+    ));
     fs::create_dir_all(&logs_dir)?;
     let transcript = logs_dir.join("transcript_full.jsonl");
     let init_line = format!(r#"{{"event":"init","conversation_id":"{cid}"}}"#);
@@ -279,14 +274,22 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
     );
     content.push('\n');
     fs::write(&transcript, &content)?;
-    for stdout in [&live, &interim] {
+    let stopped = format!(
+        "{live}{}\n",
+        r#"{"event":"result","result":{"status":"ERROR","response":"","error":"interrupted","num_turns":1,"finished_reason":"interrupted"}}"#
+    );
+    for stdout in [&live, &interim, &stopped] {
         let recovered = recover(stdout).await?;
+        assert!(!recovered.has_error_event, "{stdout}");
         assert_eq!(recovered.reply.as_deref(), Some("Recovered final answer"));
-        assert_eq!(
-            recovered.reasoning_summary.as_deref(),
-            Some("Final synthesis")
-        );
+        let thinking = recovered.reasoning_summary;
+        assert_eq!(thinking.as_deref(), Some("Final synthesis"));
     }
+    // Outside recovery, or with any other reason, a cut-off is an error of the turn.
+    let unrecovered = parse_agy_output(stopped.as_bytes(), &dirs).await;
+    assert!(unrecovered.is_ok_and(|parsed| parsed.has_error_event));
+    let timed_out = stopped.replace("interrupted", "print_timeout");
+    assert!(recover(&timed_out).await?.has_error_event);
     assert_eq!(recover(&unannounced).await?.reply, None);
 
     // A kill can tear the message that woke the agent; the step before it is then no proof.
@@ -294,8 +297,7 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
     fs::write(&transcript, &content)?;
     assert_eq!(recover(&interim).await?.reply, None);
 
-    content.push_str(r#""content":"Background task finished"}"#);
-    content.push('\n');
+    content.push_str("\"content\":\"Background task finished\"}\n");
     fs::write(&transcript, &content)?;
     assert_eq!(recover(&interim).await?.reply, None);
     Ok(())

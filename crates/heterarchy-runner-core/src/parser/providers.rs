@@ -149,7 +149,8 @@ struct AgyParseState {
 }
 
 impl AgyParseState {
-    fn fold_event(&mut self, event: &Map<String, Value>) {
+    /// `recovering`: Runner stopped the turn and looks for a reply that was already final.
+    fn fold_event(&mut self, event: &Map<String, Value>, recovering: bool) {
         let Some(event_type) = string_field(event, &["event", "type"]) else {
             return;
         };
@@ -201,22 +202,35 @@ impl AgyParseState {
             }
         }
         if event_type == "result" {
-            self.fold_result_event(event, result_obj);
+            self.fold_result_event(event, result_obj, recovering);
         }
     }
 
-    fn fold_result_event(&mut self, event: &Map<String, Value>, result_obj: &Map<String, Value>) {
+    fn fold_result_event(
+        &mut self,
+        event: &Map<String, Value>,
+        result_obj: &Map<String, Value>,
+        recovering: bool,
+    ) {
+        let finished_reasons = [result_obj, event].map(|obj| {
+            string_field(obj, &["finished_reason"])
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        });
+        // This is the CLI's answer to Runner's own stop; it says nothing about the turn.
+        if recovering
+            && finished_reasons
+                .iter()
+                .any(|reason| reason == "interrupted")
+        {
+            return;
+        }
         self.reply = string_field(result_obj, &["response"]).or_else(|| self.reply.take());
         self.reasoning
             .push(&extract_reasoning_summary(result_obj, false).unwrap_or_default());
         let result_status = string_field(result_obj, &["status"])
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let finished_reasons = [result_obj, event].map(|obj| {
-            string_field(obj, &["finished_reason"])
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-        });
         // The reasons `agy` gives for cutting an answer off; any other one is a normal end.
         self.print_timeout |= finished_reasons
             .iter()
@@ -287,11 +301,11 @@ pub(crate) async fn parse_agy_recovery_output(
 async fn parse_agy_output_inner(
     stdout: &[u8],
     dirs: &AgyDirs,
-    recover_transcript_reply: bool,
+    recovering: bool,
 ) -> Result<CliParsedOutput, ReplyLimitExceeded> {
     let mut state = AgyParseState::default();
     for event in json_objects(stdout) {
-        state.fold_event(&event);
+        state.fold_event(&event, recovering);
     }
     let conversation_id = state.conversation_id.as_deref();
 
@@ -304,7 +318,7 @@ async fn parse_agy_output_inner(
         }
     }
 
-    let reply = if !recover_transcript_reply || state.terminal_success {
+    let reply = if !recovering || state.terminal_success {
         let delta_reply = Some(state.delta_reply).filter(|text| !text.trim().is_empty());
         state.reply.or(state.step_reply).or(delta_reply)
     } else if let Some(input_step) = state.input_step {

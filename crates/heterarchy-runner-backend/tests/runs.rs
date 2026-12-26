@@ -578,13 +578,17 @@ async fn agy_idle_watchdog_recovers_a_finished_reply_or_times_out_a_stall() -> T
         "mock-agy-idle",
         &format!(
             r#"#!/bin/sh
+interrupted() {{
+  printf '{{"event":"result","result":{{"conversation_id":"{ready}","status":"ERROR","response":"","error":"interrupted","finished_reason":"interrupted"}}}}\n'
+  exit 1
+}}
 idle() {{
   printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_index":0,"state":"DONE","step_type":"user_input"}}}}\n' "$1"
   printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_type":"agent_response","response":"Interim text"}}}}\n' "$1"
   printf 'root agent idle; waiting for 1 background task(s) to finish\n' >&2
 }}
 case "$*" in
-  *READY*) sleep 30 & echo $! > "{dir}/READY.pid"; idle {ready}; wait ;;
+  *READY*) trap interrupted TERM; sleep 30 & echo $! > "{dir}/READY.pid"; idle {ready}; wait ;;
   *STALL*) sleep 30 & echo $! > "{dir}/STALL.pid"; idle {stalled}; wait ;;
 esac
 idle {stalled}
