@@ -15,6 +15,8 @@ use workspace::{
 };
 
 const CHECK_ARGS: &[&str] = &["check", "--locked", "--workspace", "--all-targets"];
+// Test targets turn on dev-dependency features such as `test-support`; only this run compiles what ships.
+const PRODUCTION_CHECK_ARGS: &[&str] = &["check", "--locked", "--workspace"];
 const CLIPPY_ARGS: &[&str] = &["clippy", "--locked", "--workspace", "--all-targets"];
 const TEST_ARGS: &[&str] = &["test", "--locked", "--workspace", "--all-targets"];
 const DOC_TEST_ARGS: &[&str] = &["test", "--locked", "--workspace", "--doc"];
@@ -116,6 +118,10 @@ fn check() -> Result<(), String> {
     let mut command = cargo_command(&root)?;
     command.args(CHECK_ARGS).current_dir(&root);
     status(&mut command, "cargo check")?;
+
+    let mut command = cargo_command(&root)?;
+    command.args(PRODUCTION_CHECK_ARGS).current_dir(&root);
+    status(&mut command, "cargo check (production features)")?;
     clippy()
 }
 
