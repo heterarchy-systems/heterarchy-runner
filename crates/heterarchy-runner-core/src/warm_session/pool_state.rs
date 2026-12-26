@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::process::LiveWarmProcess;
@@ -511,7 +512,7 @@ impl WarmSessionPool {
 
     /// Drain and reap every warm session in the pool during graceful daemon shutdown.
     pub async fn shutdown(&self, grace: Duration) -> Vec<WarmLedgerEvent> {
-        let all_slots = {
+        let all_slots: Vec<_> = {
             let mut pool = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             pool.shutting_down = true;
             pool.entries
@@ -521,13 +522,22 @@ impl WarmSessionPool {
                 .collect()
         };
         self.wakeup.notify_waiters();
-        drain_slots(
-            all_slots,
-            grace,
-            &ProcessLedgerSink::Untracked,
-            &CancellationToken::new(),
-        )
-        .await
+        // One task per slot: a turn that is slow to end must not hold up the other children.
+        let mut drains: JoinSet<_> = all_slots
+            .into_iter()
+            .map(|slot| async move {
+                let (sink, never) = (ProcessLedgerSink::Untracked, CancellationToken::new());
+                drain_slots(vec![slot], grace, &sink, &never).await
+            })
+            .collect();
+        let mut reaped_events = Vec::new();
+        while let Some(drained) = drains.join_next().await {
+            match drained {
+                Ok(events) => reaped_events.extend(events),
+                Err(error) => tracing::error!(%error, "warm session drain task failed"),
+            }
+        }
+        reaped_events
     }
 
     pub(super) fn acquire_slot(

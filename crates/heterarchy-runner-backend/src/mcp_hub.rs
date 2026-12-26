@@ -33,6 +33,7 @@ use heterarchy_runner_core::{
 };
 use serde_json::Value;
 use thiserror::Error;
+use tokio::task::JoinSet;
 
 pub(crate) use self::acl::called_tool_name;
 pub use self::dispatch::ActiveMcpCall;
@@ -407,11 +408,21 @@ impl RunnerMcpHub {
             binding.activation.close();
         }
         let slots = std::mem::take(&mut *lock_or_recover(&self.slots));
+        // One task per slot: a request still holding one gate must not hold up the other children.
+        let mut drains: JoinSet<_> = slots
+            .into_values()
+            .map(|slot| async move {
+                let mut state = slot.gate.lock().await;
+                state.removed = true;
+                slot.drain(&mut state, grace).await
+            })
+            .collect();
         let mut drained_keys = Vec::new();
-        for slot in slots.into_values() {
-            let mut state = slot.gate.lock().await;
-            state.removed = true;
-            drained_keys.extend(slot.drain(&mut state, grace).await);
+        while let Some(drained) = drains.join_next().await {
+            match drained {
+                Ok(key) => drained_keys.extend(key),
+                Err(error) => tracing::error!(%error, "MCP server drain task failed"),
+            }
         }
         drained_keys
     }
