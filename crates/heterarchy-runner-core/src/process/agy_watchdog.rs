@@ -1,5 +1,6 @@
-//! AGY background-idle watchdog monitoring stderr idle markers, stdout activity resets, and
-//! `transcript.jsonl` / task-log progress. Inert for the other providers.
+//! AGY background-idle watchdog. A stderr idle marker, or a final reply in the transcript behind
+//! a silent stdout (a warm child prints no marker), starts the wait; stdout activity ends it and
+//! transcript / task-log progress extends it. Inert for the other providers.
 
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
@@ -15,10 +16,22 @@ struct IdleWait {
     last_progress: Instant,
 }
 
+impl IdleWait {
+    fn start() -> Self {
+        let now = Instant::now();
+        Self {
+            since: now,
+            last_progress: now,
+        }
+    }
+}
+
 pub(crate) struct AgyIdleWatchdog {
     poll_interval: Option<Interval>,
     stderr_pending_line: Vec<u8>,
     idle: Option<IdleWait>,
+    /// Last stdout activity or transcript probe, whichever is later.
+    quiet_since: Instant,
 }
 
 impl AgyIdleWatchdog {
@@ -33,6 +46,7 @@ impl AgyIdleWatchdog {
             poll_interval,
             stderr_pending_line: Vec::new(),
             idle: None,
+            quiet_since: Instant::now(),
         }
     }
 
@@ -55,6 +69,7 @@ impl AgyIdleWatchdog {
     pub(crate) fn on_stdout_bytes(&mut self, bytes: &[u8]) {
         if !bytes.trim_ascii().is_empty() {
             self.idle = None;
+            self.quiet_since = Instant::now();
         }
     }
 
@@ -64,22 +79,26 @@ impl AgyIdleWatchdog {
         };
         if scan_stderr_for_agy_idle(accepted, &mut self.stderr_pending_line) && self.idle.is_none()
         {
-            let now = Instant::now();
-            self.idle = Some(IdleWait {
-                since: now,
-                last_progress: now,
-            });
+            self.idle = Some(IdleWait::start());
             poll_interval.reset();
         }
     }
 
-    pub(crate) async fn on_poll_tick(&mut self, feed: &mut LiveFeed<'_>) {
-        // The final step's thinking is often read only after the idle marker, so it must not
-        // clear the wait: no second marker would arm it again.
-        if feed.poll_transcript().await
-            && let Some(idle) = self.idle.as_mut()
-        {
-            idle.last_progress = Instant::now();
+    pub(crate) async fn on_poll_tick(
+        &mut self,
+        timing: ChildTimingConfig,
+        feed: &mut LiveFeed<'_>,
+    ) {
+        let advanced = feed.poll_transcript().await;
+        if let Some(idle) = self.idle.as_mut() {
+            // The final step's thinking is often read only after the idle marker, so it must not
+            // clear the wait: no second marker would arm it again.
+            if advanced {
+                idle.last_progress = Instant::now();
+            }
+        } else if self.quiet_since.elapsed() >= timing.idle_probe {
+            self.quiet_since = Instant::now();
+            self.idle = feed.has_agy_final_reply().await.then(IdleWait::start);
         }
     }
 
@@ -90,7 +109,7 @@ impl AgyIdleWatchdog {
         timing: ChildTimingConfig,
         feed: &mut LiveFeed<'_>,
     ) -> Option<u64> {
-        self.on_poll_tick(feed).await;
+        self.on_poll_tick(timing, feed).await;
         let expired = self.idle_deadline(timing)? <= Instant::now();
         let idle_for = self.idle.as_ref()?.since.elapsed();
         expired.then(|| u64::try_from(idle_for.as_millis()).unwrap_or(u64::MAX))

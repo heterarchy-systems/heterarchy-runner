@@ -144,7 +144,7 @@ impl<'a> TurnPump<'a> {
                     }
                 },
                 () = self.agy_watchdog.poll_tick() => {
-                    self.agy_watchdog.on_poll_tick(&mut self.feed).await;
+                    self.agy_watchdog.on_poll_tick(timing, &mut self.feed).await;
                 }
                 () = self.leader_poll.tick() => {
                     if check_leader_exited_blocking(&proc.handle).await {

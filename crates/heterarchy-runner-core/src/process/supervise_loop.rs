@@ -354,7 +354,7 @@ async fn pump_and_reclaim_child(
                     }
                 }
             },
-            () = agy_watchdog.poll_tick() => agy_watchdog.on_poll_tick(&mut feed).await,
+            () = agy_watchdog.poll_tick() => agy_watchdog.on_poll_tick(timing, &mut feed).await,
             () = leader_poll.tick() => {
                 if check_leader_exited_blocking(&handle).await {
                     break;

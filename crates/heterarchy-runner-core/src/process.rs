@@ -56,6 +56,7 @@ pub(crate) const LEADER_POLL_MAX_INTERVAL: Duration = Duration::from_millis(2_00
 const AGY_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(800);
 const DEFAULT_TERMINATION_GRACE: Duration = Duration::from_millis(500);
 const DEFAULT_AGY_IDLE_STALL: Duration = Duration::from_mins(15);
+const DEFAULT_AGY_IDLE_PROBE: Duration = Duration::from_secs(10);
 const DEFAULT_AGY_IDLE_CAP: Duration = Duration::from_mins(60);
 pub(crate) const READ_CHUNK_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_LINE_BUFFER_BYTES: usize = 256 * 1024;
@@ -88,6 +89,9 @@ impl ProcessLedgerSink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChildTimingConfig {
     pub termination_grace: Duration,
+    /// How long AGY stdout must be silent before the transcript is asked for a final reply, and
+    /// the least time between two such looks.
+    pub idle_probe: Duration,
     /// How long an idle AGY turn may go without progress.
     pub idle_stall: Duration,
     /// How long log or transcript growth may keep an AGY turn waiting, counted from when it went idle.
@@ -99,6 +103,7 @@ impl Default for ChildTimingConfig {
     fn default() -> Self {
         Self {
             termination_grace: DEFAULT_TERMINATION_GRACE,
+            idle_probe: DEFAULT_AGY_IDLE_PROBE,
             idle_stall: DEFAULT_AGY_IDLE_STALL,
             idle_cap: DEFAULT_AGY_IDLE_CAP,
             first_event_timeout: None,

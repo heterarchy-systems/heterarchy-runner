@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value};
 
 use super::agy_transcript::{
-    AgyDirs, measure_agy_task_log_bytes, read_agy_conversation_thinking, read_conversation,
+    AgyDirs, measure_agy_task_log_bytes, read_agy_conversation_thinking, read_agy_final_reply,
+    read_conversation,
 };
-use super::providers::claude_content_blocks;
+use super::providers::{claude_content_blocks, note_agy_input_step};
 use super::{ReasoningLog, contains_any, extract_reasoning_summary, into_object, string_field};
 use crate::types::{
     CliActionKind, CliLiveEvent, MAX_CLI_SUMMARY_CHARS, MAX_STREAM_DETAIL_CHARS,
@@ -102,6 +103,7 @@ const GENERIC_ACTION: (CliActionKind, &str) = (CliActionKind::Lifecycle, "CLI ìž
 struct AgyProjectorState {
     dirs: AgyDirs,
     conversation_id: Option<String>,
+    input_step: Option<u64>,
     transcript_offset: u64,
     task_log_bytes: u64,
     seen_tool_steps: HashSet<i64>,
@@ -201,6 +203,16 @@ impl LiveCliStreamProjector {
             ..live_event("step_update", THINKING_ACTION, &self.reasoning)
         });
         (event, advanced)
+    }
+
+    /// Whether the transcript already holds the final reply of this `agy` turn.
+    pub(crate) async fn has_agy_final_reply(&self) -> bool {
+        let ProviderProjectorState::Agy(agy) = &self.state else {
+            return false;
+        };
+        read_agy_final_reply(agy.conversation_id.as_deref(), agy.input_step, &agy.dirs)
+            .await
+            .is_some()
     }
 
     /// Return the accumulated reasoning summary collected during live streaming.
@@ -308,6 +320,7 @@ async fn project_agy_event(
     agy.conversation_id = string_field(event, &["conversation_id"])
         .or_else(|| string_field(nested, &["conversation_id"]))
         .or_else(|| agy.conversation_id.take());
+    note_agy_input_step(&mut agy.input_step, &event_type, nested);
     let (has_new_transcript_thought, _) = sync_agy_transcript(agy, reasoning).await;
     let step_type = string_field(nested, &["step_type", "type"]);
     let step_index = nested.get("step_index").and_then(Value::as_i64);

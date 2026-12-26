@@ -285,6 +285,7 @@ while IFS= read -r line; do
   case "$line" in *FINISHED*) id={finished} ;; *) id={pending} ;; esac
   sleep 60 & echo $! > "{}/$id.pid"
   printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_index":0,"state":"DONE","step_type":"user_input"}}}}\n' "$id"
+  case "$line" in *SILENT*) continue ;; esac
   printf '{{"event":"step_update","conversation_id":"%s","step_update":{{"step_type":"agent_response","response":"Interim text"}}}}\n' "$id"
   printf 'root agent idle; waiting for 1 background task(s) to finish\n' >&2
 done
@@ -294,37 +295,46 @@ done
     )?;
     let mut config = loopback_test_config(2)?;
     config.home_override = Some(dir.path().to_path_buf());
+    config.timing.idle_probe = Duration::from_millis(200);
     config.timing.idle_stall = Duration::from_millis(450);
     let server = TestServer::start_with_config(config).await?;
 
-    for (prompt, conversation, status, code, reply) in [
+    // SILENT turns get no idle marker, like a real warm child: only a final reply in the
+    // transcript may start the wait, and a pending tool step runs to the limit.
+    let completed = (ExecutionStatus::Completed, None);
+    let timed_out = (ExecutionStatus::Failed, Some(CliErrorCode::CliTimeout));
+    let final_answer = Some("Final answer");
+    let stalled = "stalled background task(s)";
+    for (prompt, conversation, expected, reply, note) in [
+        ("FINISHED", finished, completed, final_answer, stalled),
+        ("PENDING", pending, timed_out, None, stalled),
         (
-            "FINISHED",
+            "SILENT_FINISHED",
             finished,
-            ExecutionStatus::Completed,
-            None,
-            Some("Final answer"),
+            completed,
+            final_answer,
+            stalled,
         ),
         (
-            "PENDING",
+            "SILENT_PENDING",
             pending,
-            ExecutionStatus::Failed,
-            Some(CliErrorCode::CliTimeout),
+            timed_out,
             None,
+            "timed out after",
         ),
     ] {
         let mut body = warm_body(prompt, "agy", &agy, prompt);
         body["prompt"] = json!(prompt);
-        body["timeout_ms"] = json!(15_000);
+        body["timeout_ms"] = json!(4_000);
         let response = post_run_json(server.addr, body).await?;
         assert_eq!(
             (response.execution_status, response.error_code),
-            (status, code),
+            expected,
             "{prompt}"
         );
         assert_eq!(response.reply.as_deref(), reply);
         let diagnostic = response.diagnostic.as_deref().unwrap_or_default();
-        assert!(diagnostic.contains("stalled background task(s)"));
+        assert!(diagnostic.contains(note), "{prompt}: {diagnostic}");
         assert_eq!(
             response.process_reclamation,
             ProcessReclamationOutcome::Reaped

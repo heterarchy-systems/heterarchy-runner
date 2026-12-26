@@ -82,6 +82,10 @@ impl<'a> LiveFeed<'a> {
         advanced
     }
 
+    pub(super) async fn has_agy_final_reply(&self) -> bool {
+        self.projector.has_agy_final_reply().await
+    }
+
     pub(crate) fn reasoning_summary(&self) -> Option<String> {
         self.projector.current_reasoning_summary()
     }

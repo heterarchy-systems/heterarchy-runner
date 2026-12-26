@@ -114,15 +114,26 @@ pub(super) fn measure_agy_task_log_bytes(id: Uuid, dirs: &AgyDirs) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+/// Return this turn's final reply when the transcript proves one; a turn that announced no input
+/// step has no proof.
+pub(super) async fn read_agy_final_reply(
+    conversation_id: Option<&str>,
+    input_step: Option<u64>,
+    dirs: &AgyDirs,
+) -> Option<String> {
+    let input_step = input_step?;
+    read_conversation(conversation_id, dirs, move |id, dirs| {
+        read_agy_terminal_planner_reply(id, input_step, dirs)
+    })
+    .await
+    .flatten()
+}
+
 /// Return the reply of the last `PLANNER_RESPONSE` when it comes after `input_step`, is done,
 /// awaits no tool call and no later message woke the agent again. `transcript.jsonl` cuts long
 /// replies, so only the full file counts, and only when its last line is whole: a torn step may
 /// be that later message.
-pub(super) fn read_agy_terminal_planner_reply(
-    id: Uuid,
-    input_step: u64,
-    dirs: &AgyDirs,
-) -> Option<String> {
+fn read_agy_terminal_planner_reply(id: Uuid, input_step: u64, dirs: &AgyDirs) -> Option<String> {
     let file = open_transcript(id, dirs, "transcript_full.jsonl")?;
     let len = file.metadata().map_or(0, |meta| meta.len());
     let offset = len.saturating_sub(MAX_TRANSCRIPT_READ_BYTES);

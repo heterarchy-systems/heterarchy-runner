@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 
 use super::agy_transcript::{
-    AgyDirs, read_agy_conversation_thinking, read_agy_terminal_planner_reply, read_conversation,
+    AgyDirs, read_agy_conversation_thinking, read_agy_final_reply, read_conversation,
 };
 use super::telemetry::{ObservedRateLimitSignal, UsageReceiptAccumulator, observe_rate_limit_json};
 use super::{
@@ -148,6 +148,19 @@ struct AgyParseState {
     usage: UsageReceiptAccumulator,
 }
 
+/// Keep the `step_index` of the input a `user_input` step announces; without a usable index
+/// nothing proves which steps are this turn's.
+pub(super) fn note_agy_input_step(
+    input_step: &mut Option<u64>,
+    event_type: &str,
+    step_update: &Map<String, Value>,
+) {
+    let step_type = step_update.get("step_type").and_then(Value::as_str);
+    if event_type == "step_update" && step_type == Some("user_input") {
+        *input_step = step_update.get("step_index").and_then(Value::as_u64);
+    }
+}
+
 impl AgyParseState {
     /// `recovering`: Runner stopped the turn and looks for a reply that was already final.
     fn fold_event(&mut self, event: &Map<String, Value>, recovering: bool) {
@@ -191,9 +204,7 @@ impl AgyParseState {
             self.reasoning
                 .push(&extract_reasoning_summary(step_update, true).unwrap_or_default());
         }
-        if event_type == "step_update" && step_type == Some("user_input") {
-            self.input_step = step_update.get("step_index").and_then(Value::as_u64);
-        }
+        note_agy_input_step(&mut self.input_step, &event_type, step_update);
         if event_type == "step_update" && step_type == Some("agent_response") {
             self.step_reply = string_field(step_update, &["response", "text", "content"])
                 .or_else(|| self.step_reply.take());
@@ -321,14 +332,8 @@ async fn parse_agy_output_inner(
     let reply = if !recovering || state.terminal_success {
         let delta_reply = Some(state.delta_reply).filter(|text| !text.trim().is_empty());
         state.reply.or(state.step_reply).or(delta_reply)
-    } else if let Some(input_step) = state.input_step {
-        read_conversation(conversation_id, dirs, move |id, dirs| {
-            read_agy_terminal_planner_reply(id, input_step, dirs)
-        })
-        .await
-        .flatten()
     } else {
-        None
+        read_agy_final_reply(conversation_id, state.input_step, dirs).await
     };
 
     Ok(CliParsedOutput {
