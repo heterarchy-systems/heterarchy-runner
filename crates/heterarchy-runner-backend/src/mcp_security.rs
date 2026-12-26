@@ -2,13 +2,12 @@
 //! ledger client for Zero-Trust MCP bridge enforcement.
 
 use std::fmt;
-use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use heterarchy_runner_core::{
-    base64url_decode_nopad, base64url_encode_nopad, constant_time_eq, hmac_sha256,
+    CapabilityScope, DriverEpoch, WriteIntentLedgerWire, base64url_decode_nopad,
+    base64url_encode_nopad, constant_time_eq, hmac_sha256,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
@@ -21,7 +20,7 @@ use uuid::Uuid;
 
 const ORCHESTRATION_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ORCHESTRATION_RESPONSE_BYTES: usize = 64 * 1024;
-const MAX_BEARER_FILE_BYTES: usize = 4096;
+const MAX_INTERNAL_TOKEN_BYTES: usize = 4096;
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
@@ -53,19 +52,45 @@ pub enum McpCapError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpCapabilityClaims {
     pub run_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dag_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_id: Option<String>,
+    pub scope: CapabilityScope,
     pub role: String,
     pub read_only_tools: bool,
-    pub driver_epoch: i64,
     pub server_ids: Vec<String>,
     pub tool_acl_digest: String,
     pub exp: u64,
     pub nonce: String,
+}
+
+impl McpCapabilityClaims {
+    /// Return the bound workspace ID when present.
+    #[must_use]
+    pub fn workspace_id(&self) -> Option<&str> {
+        self.scope.workspace_id()
+    }
+
+    /// Return the bound DAG run ID when this capability belongs to a DAG run.
+    #[must_use]
+    pub fn dag_run_id(&self) -> Option<&str> {
+        self.scope.dag_run_id()
+    }
+
+    /// Return the bound DAG member ID when present.
+    #[must_use]
+    pub fn member_id(&self) -> Option<&str> {
+        self.scope.member_id()
+    }
+
+    /// Return the bound positive fencing epoch when present.
+    #[must_use]
+    pub const fn driver_epoch(&self) -> Option<DriverEpoch> {
+        self.scope.driver_epoch()
+    }
+
+    /// Return the canonical write-fence run key (`dag_run_id` when present, else `run_id`).
+    #[must_use]
+    pub fn run_key(&self) -> &str {
+        self.scope.dag_run_id().unwrap_or(&self.run_id)
+    }
 }
 
 /// Per-daemon HMAC-SHA256 signer/verifier for capability bearer tokens.
@@ -195,29 +220,129 @@ pub struct RunWriteFenceSummary {
     pub unresolved_intents: usize,
 }
 
-/// Optional orchestration write-intent ledger wiring captured from `RunEnvContext`.
-#[derive(Clone, Default)]
-pub struct RunWriteContext {
-    pub workspace_id: Option<String>,
-    pub dag_run_id: Option<String>,
-    pub orchestration_backend_addr: Option<SocketAddr>,
-    pub bearer_file: Option<String>,
+/// Validated internal-only orchestration write-intent ledger context for a DAG run.
+///
+/// Never forwarded to child CLI processes and always redacts `internal_token` in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DagWriteIntentContext {
+    pub workspace_id: String,
+    pub dag_run_id: String,
+    pub orchestration_backend_addr: SocketAddr,
+    internal_token: String,
 }
 
-impl fmt::Debug for RunWriteContext {
+impl DagWriteIntentContext {
+    /// Construct a validated [`DagWriteIntentContext`] from explicit components.
+    ///
+    /// # Errors
+    /// Returns an error description if any identifier is empty, `orchestration_backend_addr`
+    /// is not a non-zero loopback socket address, or `internal_token` is empty,
+    /// oversized, padded with whitespace, or contains ASCII control characters.
+    pub fn new(
+        workspace_id: &str,
+        dag_run_id: &str,
+        orchestration_backend_addr: SocketAddr,
+        internal_token: String,
+    ) -> Result<Self, String> {
+        let workspace_id = workspace_id.trim().to_owned();
+        if workspace_id.is_empty() {
+            return Err("write_intent_ledger.workspace_id must be non-empty".to_owned());
+        }
+        let dag_run_id = dag_run_id.trim().to_owned();
+        if dag_run_id.is_empty() {
+            return Err("write_intent_ledger.dag_run_id must be non-empty".to_owned());
+        }
+        if !orchestration_backend_addr.ip().to_canonical().is_loopback()
+            || orchestration_backend_addr.port() == 0
+        {
+            return Err(
+                "write_intent_ledger.orchestration_backend_addr must be a non-zero loopback address"
+                    .to_owned(),
+            );
+        }
+        if internal_token.is_empty()
+            || internal_token != internal_token.trim()
+            || internal_token.len() > MAX_INTERNAL_TOKEN_BYTES
+            || internal_token.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(
+                "write_intent_ledger.internal_token must be non-empty, <= 4096 bytes, and free of whitespace padding or control characters"
+                    .to_owned(),
+            );
+        }
+        Ok(Self {
+            workspace_id,
+            dag_run_id,
+            orchestration_backend_addr,
+            internal_token,
+        })
+    }
+
+    /// Validate and lower an incoming [`WriteIntentLedgerWire`] envelope against
+    /// the admitted run's `dag_run_id`, `workspace_id`, and optional `env_context` address.
+    ///
+    /// # Errors
+    /// Returns an error description if any wire field is invalid or inconsistent.
+    pub fn from_wire(
+        wire: &WriteIntentLedgerWire,
+        expected_dag_run_id: &str,
+        expected_workspace_id: &str,
+        env_orchestration_addr: Option<SocketAddr>,
+    ) -> Result<Self, String> {
+        let addr: SocketAddr = wire
+            .orchestration_backend_addr
+            .trim()
+            .parse()
+            .map_err(|_| {
+                "write_intent_ledger.orchestration_backend_addr must be a valid loopback host:port"
+                    .to_owned()
+            })?;
+        let ctx = Self::new(
+            &wire.workspace_id,
+            &wire.dag_run_id,
+            addr,
+            wire.internal_token.clone(),
+        )?;
+        if ctx.dag_run_id != expected_dag_run_id.trim() {
+            return Err(
+                "write_intent_ledger.dag_run_id does not match env_context.dag_run_id".to_owned(),
+            );
+        }
+        if ctx.workspace_id != expected_workspace_id.trim() {
+            return Err(
+                "write_intent_ledger.workspace_id does not match env_context.workspace_id"
+                    .to_owned(),
+            );
+        }
+        if let Some(parsed_env) = env_orchestration_addr
+            && parsed_env != ctx.orchestration_backend_addr
+        {
+            return Err(
+                "write_intent_ledger.orchestration_backend_addr does not match env_context.orchestration_backend_addr"
+                    .to_owned(),
+            );
+        }
+        Ok(ctx)
+    }
+
+    /// Return the validated internal bearer token used exclusively on loopback HTTP RPCs.
+    #[must_use]
+    pub fn internal_token(&self) -> &str {
+        &self.internal_token
+    }
+}
+
+impl fmt::Debug for DagWriteIntentContext {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("RunWriteContext")
+            .debug_struct("DagWriteIntentContext")
             .field("workspace_id", &self.workspace_id)
             .field("dag_run_id", &self.dag_run_id)
             .field(
                 "orchestration_backend_addr",
                 &self.orchestration_backend_addr,
             )
-            .field(
-                "bearer_file",
-                &self.bearer_file.as_ref().map(|_| "[REDACTED_PATH]"),
-            )
+            .field("internal_token", &"[REDACTED]")
             .finish()
     }
 }
@@ -288,34 +413,22 @@ pub fn current_epoch_ms() -> i64 {
 /// Record a pre-write intent durably on the Orchestration daemon before executing
 /// a write-capable MCP call. Fail-closed on rejection or transport errors.
 pub async fn begin_orchestration_write_intent(
-    ctx: &RunWriteContext,
+    ctx: &DagWriteIntentContext,
     intent_id: &str,
-    driver_epoch: i64,
+    driver_epoch: DriverEpoch,
     idempotency_key: &str,
     server_id: &str,
     tool_name: &str,
     created_at_ms: i64,
 ) -> OrchestrationBeginOutcome {
-    let (Some(addr), Some(bearer_path), Some(dag_run_id), Some(workspace_id)) = (
-        ctx.orchestration_backend_addr,
-        ctx.bearer_file.as_deref(),
-        ctx.dag_run_id.as_deref(),
-        ctx.workspace_id.as_deref(),
-    ) else {
-        return OrchestrationBeginOutcome::TransportError(
-            "incomplete orchestration write-intent context".to_owned(),
-        );
-    };
-
-    let bearer = match read_bearer_token_on_demand(Path::new(bearer_path)) {
-        Ok(tok) => tok,
-        Err(err) => return OrchestrationBeginOutcome::TransportError(err),
-    };
-    let path = format!("/internal/v1/dag-runs/{dag_run_id}/mcp-write-intents/begin");
+    let path = format!(
+        "/internal/v1/dag-runs/{}/mcp-write-intents/begin",
+        ctx.dag_run_id
+    );
     let body = match serde_json::to_vec(&BeginWriteIntentWire {
         intent_id,
-        workspace_id,
-        driver_epoch,
+        workspace_id: &ctx.workspace_id,
+        driver_epoch: driver_epoch.get(),
         idempotency_key,
         server_id,
         tool_name,
@@ -325,7 +438,14 @@ pub async fn begin_orchestration_write_intent(
         Err(err) => return OrchestrationBeginOutcome::TransportError(err.to_string()),
     };
 
-    let (status, resp_bytes) = match send_orchestration_post(addr, &path, &bearer, body).await {
+    let (status, resp_bytes) = match send_orchestration_post(
+        ctx.orchestration_backend_addr,
+        &path,
+        ctx.internal_token(),
+        body,
+    )
+    .await
+    {
         Ok(res) => res,
         Err(err) => return OrchestrationBeginOutcome::TransportError(err),
     };
@@ -365,29 +485,23 @@ pub async fn begin_orchestration_write_intent(
     }
 }
 
-/// Best-effort durability update advancing a persisted write-intent (`Sent`, `Confirmed`, `Unknown`).
+/// Advance a persisted write-intent (`Sent`, `Confirmed`, `Unknown`) on the Orchestration daemon.
 ///
 /// # Errors
-/// Returns an error string when `bearer_file` is invalid/unreadable, `orchestration_backend_addr`
-/// is non-loopback, serialization fails, or the orchestration daemon returns HTTP failure/timeout.
+/// Returns an error string when `orchestration_backend_addr` is invalid, serialization fails,
+/// or the orchestration daemon returns HTTP failure/timeout. Never silently succeeds.
 pub async fn transition_orchestration_write_intent(
-    ctx: &RunWriteContext,
+    ctx: &DagWriteIntentContext,
     intent_id: &str,
     expected_from: HubWriteIntentStatus,
     next_status: HubWriteIntentStatus,
     detail: Option<&str>,
     updated_at_ms: i64,
 ) -> Result<(), String> {
-    let (Some(addr), Some(bearer_path), Some(dag_run_id)) = (
-        ctx.orchestration_backend_addr,
-        ctx.bearer_file.as_deref(),
-        ctx.dag_run_id.as_deref(),
-    ) else {
-        return Ok(());
-    };
-    let bearer = read_bearer_token_on_demand(Path::new(bearer_path))?;
-    let path =
-        format!("/internal/v1/dag-runs/{dag_run_id}/mcp-write-intents/{intent_id}/transition");
+    let path = format!(
+        "/internal/v1/dag-runs/{}/mcp-write-intents/{intent_id}/transition",
+        ctx.dag_run_id
+    );
     let body = serde_json::to_vec(&TransitionWriteIntentWire {
         expected_from,
         next_status,
@@ -395,28 +509,19 @@ pub async fn transition_orchestration_write_intent(
         updated_at_ms,
     })
     .map_err(|err| err.to_string())?;
-    let (status, _) = send_orchestration_post(addr, &path, &bearer, body).await?;
+    let (status, _) = send_orchestration_post(
+        ctx.orchestration_backend_addr,
+        &path,
+        ctx.internal_token(),
+        body,
+    )
+    .await?;
     if !status.is_success() {
         return Err(format!(
             "orchestration write-intent transition returned HTTP {status}"
         ));
     }
     Ok(())
-}
-
-fn read_bearer_token_on_demand(path: &Path) -> Result<String, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| format!("failed inspecting bearer_file: {err}"))?;
-    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_BEARER_FILE_BYTES as u64 {
-        return Err("bearer_file is invalid or oversized".to_owned());
-    }
-    let raw =
-        fs::read_to_string(path).map_err(|err| format!("failed reading bearer_file: {err}"))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
-        return Err("bearer_file contains empty or control-character token".to_owned());
-    }
-    Ok(trimmed.to_owned())
 }
 
 async fn send_orchestration_post(

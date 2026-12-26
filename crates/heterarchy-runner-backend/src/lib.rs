@@ -10,12 +10,15 @@ mod stream_hub;
 
 use tokio::net::TcpListener;
 
-pub use mcp_hub::{McpBridgeReply, McpHubError, McpHubRuntimeContext, RunnerMcpHub};
+pub use mcp_hub::{
+    DriverEpochRegistrationError, FreezeWritesCommand, McpBridgeReply, McpHubError,
+    McpHubRuntimeContext, RunnerMcpHub,
+};
 pub use mcp_security::{
-    HubWriteIntent, HubWriteIntentStatus, McpCapError, McpCapabilityClaims, RunWriteContext,
+    DagWriteIntentContext, HubWriteIntent, HubWriteIntentStatus, McpCapError, McpCapabilityClaims,
     RunWriteFenceSummary,
 };
-pub use persistence::{ActiveProcessLedgerEntry, BootSweepReport};
+pub use persistence::ActiveProcessLedgerEntry;
 pub use routes::build_router;
 pub use scheduler::{
     DEFAULT_BACKGROUND_ACQUIRE_TIMEOUT_MS, DEFAULT_INTERACTIVE_RESERVED_SLOTS, LaneAcquireError,
@@ -24,8 +27,8 @@ pub use scheduler::{
 pub use state::{
     ActiveRunGuard, BACKGROUND_ACQUIRE_TIMEOUT_MS_ENV, BackendError, DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_WARM_SESSIONS, DEFAULT_RUNNER_BIND_ADDR, INTERACTIVE_RESERVED_SLOTS_ENV,
-    MAX_WARM_SESSIONS_ENV, PER_PROVIDER_CAP_ENV, RUNNER_STATE_DIR_ENV, RunnerConfig, RunnerState,
-    WARM_IDLE_TTL_MS_ENV,
+    MAX_WARM_SESSIONS_ENV, PER_PROVIDER_CAP_ENV, RUNNER_EPHEMERAL_STATE_ENV, RUNNER_STATE_DIR_ENV,
+    RunnerConfig, RunnerState, RuntimeStateMode, WARM_IDLE_TTL_MS_ENV,
 };
 
 /// Bind the configured loopback TCP listener and serve HTTP + SSE requests

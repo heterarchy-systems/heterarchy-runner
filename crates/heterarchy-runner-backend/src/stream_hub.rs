@@ -27,6 +27,7 @@ pub(crate) enum ReplayStep {
 struct RunStreamBuffer {
     started: Option<CliRunStartedEvent>,
     events: VecDeque<CliLiveEvent>,
+    next_seq: u64,
     final_response: Option<CliRunResponse>,
     closed: bool,
 }
@@ -50,14 +51,24 @@ impl RunStreamJournal {
     }
 
     pub(crate) fn record_started(&self, started: CliRunStartedEvent) {
-        if let Ok(mut buf) = self.inner.lock() {
+        {
+            let mut buf = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             buf.started = Some(started);
         }
         self.bump_version();
     }
 
-    pub(crate) fn record_live(&self, event: CliLiveEvent) {
-        if let Ok(mut buf) = self.inner.lock() {
+    pub(crate) fn record_live(&self, mut event: CliLiveEvent) {
+        {
+            let mut buf = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            buf.next_seq = buf.next_seq.saturating_add(1);
+            event.sequence = buf.next_seq;
             if buf.events.len() >= MAX_REPLAY_EVENTS_PER_RUN {
                 buf.events.pop_front();
             }
@@ -67,7 +78,11 @@ impl RunStreamJournal {
     }
 
     pub(crate) fn record_final(&self, response: CliRunResponse) {
-        if let Ok(mut buf) = self.inner.lock() {
+        {
+            let mut buf = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             buf.final_response = Some(response);
             buf.closed = true;
         }
@@ -75,14 +90,18 @@ impl RunStreamJournal {
     }
 
     pub(crate) fn close_without_final(&self) {
-        let should_notify = self.inner.lock().is_ok_and(|mut buf| {
+        let should_notify = {
+            let mut buf = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if buf.closed {
                 false
             } else {
                 buf.closed = true;
                 true
             }
-        });
+        };
         if should_notify {
             self.bump_version();
         }

@@ -31,11 +31,7 @@ pub struct LaneSchedulerConfig {
 }
 
 impl LaneSchedulerConfig {
-    /// Compute the effective reserved interactive slots, ensuring at least 1 slot
-    /// remains available to `BackgroundDag` when `max_concurrent_runs >= 1` while
-    /// preserving full reservation whenever `max_concurrent_runs > interactive_reserved_slots`.
-    #[must_use]
-    pub const fn effective_interactive_reserved(&self) -> usize {
+    const fn effective_interactive_reserved(&self) -> usize {
         let max_reservable = self.max_concurrent_runs.saturating_sub(1);
         if self.interactive_reserved_slots < max_reservable {
             self.interactive_reserved_slots
@@ -44,9 +40,7 @@ impl LaneSchedulerConfig {
         }
     }
 
-    /// Maximum simultaneous `BackgroundDag` runs permitted.
-    #[must_use]
-    pub const fn background_cap(&self) -> usize {
+    const fn background_cap(&self) -> usize {
         self.max_concurrent_runs
             .saturating_sub(self.effective_interactive_reserved())
     }
@@ -219,8 +213,9 @@ impl LaneScheduler {
     }
 
     /// Return currently executing `BackgroundDag` runs.
+    #[cfg(test)]
     #[must_use]
-    pub fn active_background(&self) -> usize {
+    pub(crate) fn active_background(&self) -> usize {
         self.inner
             .state
             .lock()
@@ -228,8 +223,9 @@ impl LaneScheduler {
     }
 
     /// Return currently executing runs for `provider`.
+    #[cfg(test)]
     #[must_use]
-    pub fn active_for_provider(&self, provider: CliProvider) -> usize {
+    pub(crate) fn active_for_provider(&self, provider: CliProvider) -> usize {
         let idx = SchedulerState::provider_idx(provider);
         self.inner
             .state

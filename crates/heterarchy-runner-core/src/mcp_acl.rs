@@ -464,38 +464,70 @@ pub fn is_forbidden_gateway_admin_mcp_url(raw_url: &str) -> bool {
         return false;
     }
 
-    let Some((host, port)) = split_host_port(authority) else {
+    let Some((host, port)) = parse_authority_host_port(authority) else {
         return false;
     };
-    let is_forbidden_host = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let canonical = ip.to_canonical();
-        canonical.is_loopback() || canonical.is_unspecified()
-    } else {
-        host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
-    };
+    let is_forbidden_host = is_canonical_loopback_host(host)
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_unspecified());
     port == Some(7979) && is_forbidden_host
 }
 
-fn split_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
-    if authority.is_empty() || authority.contains('@') {
+/// Return whether `host` is a canonical loopback IP (`127.0.0.0/8`, `::1`, or
+/// IPv4-mapped loopback) or `localhost` (with optional trailing DNS dot).
+#[must_use]
+pub fn is_canonical_loopback_host(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        ip.to_canonical().is_loopback()
+    } else {
+        host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+    }
+}
+
+/// Parse an HTTP/URL authority (`host`, `[ipv6]`, `host:port`, `[ipv6]:port`)
+/// rejecting empty input, userinfo (`@`), backslashes, whitespace/control bytes,
+/// stray brackets, non-digit ports, and port `0`.
+#[must_use]
+pub fn parse_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return None;
     }
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
-        if tail.is_empty() {
-            return Some((host, None));
-        }
-        let port = tail.strip_prefix(':')?.parse::<u16>().ok()?;
-        return Some((host, Some(port)));
-    }
-    if let Some((host, port_str)) = authority.rsplit_once(':') {
-        if host.contains(':') {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
-        let port = port_str.parse::<u16>().ok()?;
-        return Some((host, Some(port)));
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(parse_nonzero_port(tail.strip_prefix(':')?)?)
+        };
+        return Some((host, port));
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return None;
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        return Some((host, Some(parse_nonzero_port(port_str)?)));
     }
     Some((authority, None))
+}
+
+fn parse_nonzero_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok().filter(|&port| port > 0)
 }
 
 #[cfg(test)]

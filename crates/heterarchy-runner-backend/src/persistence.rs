@@ -8,8 +8,9 @@ use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use heterarchy_runner_core::types::validate_run_id;
-use heterarchy_runner_core::{CliConfig, ProcessOwnershipIdentity, ProtectedProcessIdentity};
+use heterarchy_runner_core::{
+    CliConfig, ProcessOwnershipIdentity, ProtectedProcessIdentity, validate_run_id,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -58,18 +59,11 @@ impl ActiveProcessLedgerEntry {
     }
 }
 
-/// Summary of the boot-time orphan `-pgid` reclamation sweep performed on startup.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BootSweepReport {
-    pub swept_run_ids: Vec<String>,
-    pub skipped_count: usize,
-    pub failed_run_ids: Vec<String>,
-}
-
 /// Validated local runtime state directory owning persisted Runner files.
 #[derive(Debug)]
 pub(crate) struct RuntimeStateDir {
     root: PathBuf,
+    home_override: Option<PathBuf>,
 }
 
 impl RuntimeStateDir {
@@ -78,8 +72,8 @@ impl RuntimeStateDir {
     /// # Errors
     /// Returns [`io::Error`] if the path is relative, contains NUL bytes, cannot
     /// be created, is a symlink/non-directory, or is not owner-only and owned by
-    /// the same user as `HOME`.
-    pub(crate) fn prepare(dir: &Path) -> io::Result<Self> {
+    /// the same user as `home_override` (or `HOME` when unset).
+    pub(crate) fn prepare(dir: &Path, home_override: Option<&Path>) -> io::Result<Self> {
         if dir.as_os_str().as_encoded_bytes().contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -118,10 +112,7 @@ impl RuntimeStateDir {
                 format!("state_dir {} must be a real directory", dir.display()),
             ));
         }
-        let home = std::env::var_os("HOME").ok_or_else(|| {
-            io::Error::new(io::ErrorKind::PermissionDenied, "HOME is unavailable")
-        })?;
-        let home_metadata = fs::metadata(home)?;
+        let home_metadata = resolve_owner_home_metadata(home_override)?;
         if !home_metadata.is_dir() || metadata.uid() != home_metadata.uid() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -136,6 +127,7 @@ impl RuntimeStateDir {
         }
         Ok(Self {
             root: dir.to_path_buf(),
+            home_override: home_override.map(Path::to_path_buf),
         })
     }
 
@@ -207,7 +199,7 @@ impl RuntimeStateDir {
                     ),
                 ));
             }
-            Self::validate_private_file(&path, &metadata)?;
+            self.validate_private_file(&path, &metadata)?;
             if metadata.len() > MAX_RECEIPT_JOURNAL_BYTES || metadata.nlink() != 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -274,7 +266,7 @@ impl RuntimeStateDir {
                     ),
                 )
             })?;
-            validate_run_id(&record.run_id).map_err(|error| {
+            validate_run_id(record.run_id()).map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -283,7 +275,7 @@ impl RuntimeStateDir {
                     ),
                 )
             })?;
-            run_ids.insert(record.run_id);
+            run_ids.insert(record.into_run_id());
             if run_ids.len() > MAX_RECOVERED_UNKNOWN_RECEIPTS {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -297,11 +289,8 @@ impl RuntimeStateDir {
         Ok(())
     }
 
-    fn validate_private_file(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
-        let home = std::env::var_os("HOME").ok_or_else(|| {
-            io::Error::new(io::ErrorKind::PermissionDenied, "HOME is unavailable")
-        })?;
-        let home_metadata = fs::metadata(home)?;
+    fn validate_private_file(&self, path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+        let home_metadata = resolve_owner_home_metadata(self.home_override.as_deref())?;
         if !home_metadata.is_dir() || metadata.uid() != home_metadata.uid() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -341,25 +330,24 @@ impl RuntimeStateDir {
         Ok(())
     }
 
-    /// Load persisted [`CliConfig`] if present and valid.
-    #[must_use]
-    pub(crate) fn load_cli_config(&self) -> Option<CliConfig> {
+    /// Load persisted [`CliConfig`] if present, failing closed on I/O or malformed JSON.
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if `cli_config.json` exists but cannot be read or parsed.
+    pub(crate) fn load_cli_config(&self) -> io::Result<Option<CliConfig>> {
         let path = self.root.join(CLI_CONFIG_FILE_NAME);
         let raw = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
-            Err(err) => {
-                tracing::warn!(path = %path.display(), %err, "failed to read persisted cli_config.json");
-                return None;
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
         };
-        match serde_json::from_slice::<CliConfig>(&raw) {
-            Ok(config) => Some(config),
-            Err(err) => {
-                tracing::warn!(path = %path.display(), %err, "ignoring malformed persisted cli_config.json");
-                None
-            }
-        }
+        let config = serde_json::from_slice::<CliConfig>(&raw).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("malformed persisted {}: {err}", path.display()),
+            )
+        })?;
+        Ok(Some(config))
     }
 
     /// Atomically persist [`CliConfig`] to `<state_dir>/cli_config.json`.
@@ -372,25 +360,24 @@ impl RuntimeStateDir {
         atomic_write_file(&self.root, CLI_CONFIG_FILE_NAME, &bytes)
     }
 
-    /// Load previously recorded active process entries for boot-time orphan sweep.
-    #[must_use]
-    pub(crate) fn load_active_processes(&self) -> Vec<ActiveProcessLedgerEntry> {
+    /// Load previously recorded active process entries for boot-time orphan sweep,
+    /// failing closed on I/O or malformed JSON.
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if `active_processes.json` exists but cannot be read or parsed.
+    pub(crate) fn load_active_processes(&self) -> io::Result<Vec<ActiveProcessLedgerEntry>> {
         let path = self.root.join(ACTIVE_PROCESSES_FILE_NAME);
         let raw = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
-            Err(err) => {
-                tracing::warn!(path = %path.display(), %err, "failed to read persisted active_processes.json");
-                return Vec::new();
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
         };
-        match serde_json::from_slice::<Vec<ActiveProcessLedgerEntry>>(&raw) {
-            Ok(entries) => entries,
-            Err(err) => {
-                tracing::warn!(path = %path.display(), %err, "ignoring malformed persisted active_processes.json");
-                Vec::new()
-            }
-        }
+        serde_json::from_slice::<Vec<ActiveProcessLedgerEntry>>(&raw).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("malformed persisted {}: {err}", path.display()),
+            )
+        })
     }
 
     /// Atomically persist the current active process ledger snapshot.
@@ -405,6 +392,15 @@ impl RuntimeStateDir {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         atomic_write_file(&self.root, ACTIVE_PROCESSES_FILE_NAME, &bytes)
     }
+}
+
+fn resolve_owner_home_metadata(home_override: Option<&Path>) -> io::Result<fs::Metadata> {
+    if let Some(override_path) = home_override {
+        return fs::metadata(override_path);
+    }
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "HOME is unavailable"))?;
+    fs::metadata(home)
 }
 
 fn atomic_write_file(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -439,34 +435,41 @@ pub(crate) enum SpillHandle {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct SpilledReceiptRecord {
-    run_id: String,
-    process_identity: Option<ProtectedProcessIdentity>,
-    #[serde(default)]
-    outcome: SpilledReceiptOutcome,
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum SpilledReceiptRecord {
+    Unknown {
+        run_id: String,
+    },
+    Reaped {
+        run_id: String,
+        #[serde(default)]
+        process_identity: Option<ProtectedProcessIdentity>,
+    },
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SpilledReceiptOutcome {
-    #[default]
-    Unknown,
-    Reaped,
-}
 impl SpilledReceiptRecord {
     fn unknown(run_id: &str) -> Self {
-        Self {
+        Self::Unknown {
             run_id: run_id.to_owned(),
-            process_identity: None,
-            outcome: SpilledReceiptOutcome::Unknown,
         }
     }
 
     fn reaped(run_id: &str, process_identity: Option<&ProtectedProcessIdentity>) -> Self {
-        Self {
+        Self::Reaped {
             run_id: run_id.to_owned(),
             process_identity: process_identity.cloned(),
-            outcome: SpilledReceiptOutcome::Reaped,
+        }
+    }
+
+    fn run_id(&self) -> &str {
+        match self {
+            Self::Unknown { run_id } | Self::Reaped { run_id, .. } => run_id,
+        }
+    }
+
+    fn into_run_id(self) -> String {
+        match self {
+            Self::Unknown { run_id } | Self::Reaped { run_id, .. } => run_id,
         }
     }
 }
@@ -695,24 +698,27 @@ impl ProtectedReceiptSpillStore {
                 reader.read_exact(&mut buf)?;
                 let decoded: SpilledReceiptRecord = serde_json::from_slice(&buf)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                if decoded.outcome != SpilledReceiptOutcome::Reaped {
-                    return Err(io::Error::new(
+                match decoded {
+                    SpilledReceiptRecord::Reaped {
+                        process_identity, ..
+                    } => Ok(process_identity),
+                    SpilledReceiptRecord::Unknown { .. } => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "receipt handle does not refer to a current Reaped record",
-                    ));
+                    )),
                 }
-                Ok(decoded.process_identity)
             }
-            (SpillBackend::InMemory { records }, SpillHandle::InMemory(idx)) => records
-                .get(idx)
-                .filter(|record| record.outcome == SpilledReceiptOutcome::Reaped)
-                .map(|record| record.process_identity.clone())
-                .ok_or_else(|| {
-                    io::Error::new(
+            (SpillBackend::InMemory { records }, SpillHandle::InMemory(idx)) => {
+                match records.get(idx) {
+                    Some(SpilledReceiptRecord::Reaped {
+                        process_identity, ..
+                    }) => Ok(process_identity.clone()),
+                    _ => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "receipt handle does not refer to a current Reaped record",
-                    )
-                }),
+                    )),
+                }
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "spill handle does not match store backend",
@@ -732,7 +738,7 @@ mod tests {
     fn state_directory_creation_is_private_and_symlink_is_rejected() -> TestResult {
         let temp = heterarchy_runner_core::TempIsolatedCwd::new("runner-private-state-")?;
         let state_path = temp.path().join("state");
-        let _state_dir = RuntimeStateDir::prepare(&state_path)?;
+        let _state_dir = RuntimeStateDir::prepare(&state_path, None)?;
         assert_eq!(
             fs::symlink_metadata(&state_path)?.permissions().mode() & 0o777,
             0o700
@@ -740,7 +746,7 @@ mod tests {
 
         let link_path = temp.path().join("state-link");
         symlink(&state_path, &link_path)?;
-        let error = RuntimeStateDir::prepare(&link_path)
+        let error = RuntimeStateDir::prepare(&link_path, None)
             .err()
             .ok_or("state directory symlink was accepted")?;
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -754,7 +760,7 @@ mod tests {
         fs::create_dir(&state_path)?;
         fs::set_permissions(&state_path, fs::Permissions::from_mode(0o750))?;
 
-        let error = RuntimeStateDir::prepare(&state_path)
+        let error = RuntimeStateDir::prepare(&state_path, None)
             .err()
             .ok_or("group-accessible state directory was accepted")?;
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -768,7 +774,7 @@ mod tests {
     #[test]
     fn receipt_journal_is_private_and_unknown_records_cannot_read_as_reaped() -> TestResult {
         let temp = heterarchy_runner_core::TempIsolatedCwd::new("runner-private-receipts-")?;
-        let state_dir = RuntimeStateDir::prepare(&temp.path().join("state"))?;
+        let state_dir = RuntimeStateDir::prepare(&temp.path().join("state"), None)?;
         let path = state_dir.receipt_journal_path(&Uuid::new_v4().to_string());
         let mut store = ProtectedReceiptSpillStore::file(path.clone());
 
