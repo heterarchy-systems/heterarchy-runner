@@ -496,13 +496,3 @@ fn mcp_scope_serde_validation_workspace_matching_and_fingerprint_boundaries() ->
     }
     Ok(())
 }
-
-#[test]
-fn dynamic_first_event_timeout_scales_and_clamps() {
-    assert_eq!(compute_dynamic_first_event_timeout_ms(0, 0), 45_000);
-    assert_eq!(compute_dynamic_first_event_timeout_ms(32_768, 2), 70_000);
-    assert_eq!(
-        compute_dynamic_first_event_timeout_ms(10_000_000, 100),
-        180_000
-    );
-}

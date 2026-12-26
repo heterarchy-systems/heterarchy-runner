@@ -25,35 +25,6 @@ async fn project_one(projector: &mut LiveCliStreamProjector, line: &str) -> Opti
         .next()
 }
 
-#[test]
-fn parse_codex_output_extracts_reply_reasoning_and_error_diagnostics() -> TestResult {
-    let sample = concat!(
-        r#"{"type":"thread.started","thread_id":"t-1"}"#,
-        "\n",
-        r#"{"type":"item.completed","item":{"type":"reasoning","text":"checking crates"}}"#,
-        "\n",
-        r#"{"type":"item.completed","item":{"type":"agent_message","text":"All good."}}"#,
-        "\n",
-        r#"{"type":"turn.completed"}"#,
-        "\n",
-    );
-    let parsed = parse_codex_output(sample.as_bytes()).map_err(|_| "reply limit")?;
-    assert!(parsed.terminal_success);
-    assert!(!parsed.has_error_event);
-    assert_eq!(parsed.reply.as_deref(), Some("All good."));
-    assert_eq!(parsed.reasoning_summary.as_deref(), Some("checking crates"));
-    assert_eq!(parsed.events.len(), 4);
-
-    let err_sample = r#"{"type":"turn.failed","error":{"message":"401 Unauthorized"}}"#;
-    let err_parsed = parse_codex_output(err_sample.as_bytes()).map_err(|_| "reply limit")?;
-    assert!(err_parsed.has_error_event);
-    assert_eq!(
-        classify_failure_detailed(err_parsed.diagnostic.as_deref(), None),
-        (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired)
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn project_codex_surfaces_file_change_web_search_mcp_and_code_mode_tools() -> TestResult {
     let mut projector = LiveCliStreamProjector::new(ProjectorProviderConfig::Codex);

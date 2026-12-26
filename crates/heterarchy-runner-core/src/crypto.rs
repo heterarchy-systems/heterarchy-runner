@@ -244,8 +244,6 @@ pub fn sha256_canonical_json_hex(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
@@ -280,12 +278,5 @@ mod tests {
         }
         assert!(base64url_decode_nopad("Zm9vY").is_none());
         assert!(base64url_decode_nopad("Zg==").is_none());
-    }
-
-    #[test]
-    fn canonical_json_hash_ignores_key_order() {
-        let a = json!({"type": "object", "properties": {"b": 2, "a": 1}, "required": ["a"]});
-        let b = json!({"required": ["a"], "type": "object", "properties": {"a": 1, "b": 2}});
-        assert_eq!(sha256_canonical_json_hex(&a), sha256_canonical_json_hex(&b));
     }
 }

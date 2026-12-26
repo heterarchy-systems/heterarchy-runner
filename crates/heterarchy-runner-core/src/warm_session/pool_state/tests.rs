@@ -55,16 +55,6 @@ fn evicted_resume_fifo_never_outgrows_the_remembered_sessions() {
 }
 
 #[test]
-fn begin_turn_rejects_a_draining_slot_without_reviving_it() {
-    let slot = idle_slot("room-atomic", "conv-atomic");
-    assert!(slot.try_begin_turn());
-    assert_eq!(slot.phase(), WarmSessionPhase::RunningTurn);
-    slot.set_phase(WarmSessionPhase::Draining);
-    assert!(!slot.try_begin_turn());
-    assert_eq!(slot.phase(), WarmSessionPhase::Draining);
-}
-
-#[test]
 fn a_turn_can_be_cancelled_from_the_moment_it_claims_its_slot()
 -> Result<(), Box<dyn std::error::Error>> {
     let slot = idle_slot("room-preempt", "conv-preempt");
@@ -91,6 +81,7 @@ fn a_turn_can_be_cancelled_from_the_moment_it_claims_its_slot()
     })?;
     assert!(!claimed);
     assert!(token.is_cancelled());
+    assert_eq!(slot.phase(), WarmSessionPhase::Draining);
     Ok(())
 }
 

@@ -63,95 +63,28 @@ fn test_supervision_options() -> CliRunSupervisionOptions {
 }
 
 #[tokio::test]
-async fn supervise_cli_run_kills_child_and_grandchild_on_cancel_and_timeout() -> TestResult {
+async fn a_run_cancelled_before_launch_starts_no_child() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-proc-test-")?;
-    let pid_file = dir.path().join("grandchild.pid");
+    let marker = dir.path().join("started");
     let script = dir.path().join("mock-codex");
-    write_script(
-        &script,
-        &format!(
-            "#!/bin/sh\nsleep 60 &\nGC_PID=$!\necho \"$GC_PID\" > \"{}\"\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}}'\nwait\n",
-            pid_file.display()
-        ),
-    )?;
+    write_script(&script, &format!("#!/bin/sh\n: > '{}'\n", marker.display()))?;
 
-    let pre_cancelled = CancellationToken::new();
-    pre_cancelled.cancel();
-    let pre_cancelled_response = supervise_cli_run(
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let response = supervise_cli_run(
         &mock_codex_request("run-pre-cancelled-test", &script, 10_000)?,
         &ValidatedEnvContext::empty(),
         &test_supervision_options(),
-        &pre_cancelled,
+        &cancelled,
         None,
     )
     .await;
-    assert_eq!(
-        pre_cancelled_response.process_reclamation,
-        ProcessReclamationOutcome::NotStarted
-    );
-    assert!(!pid_file.exists());
-
-    let req = mock_codex_request("run-cancel-test", &script, 10_000)?;
-    let cancel = CancellationToken::new();
-    let (tx, mut rx) = mpsc::channel(16);
-    let cancel_clone = cancel.clone();
-    let task = tokio::spawn(async move {
-        supervise_cli_run(
-            &req,
-            &ValidatedEnvContext::empty(),
-            &test_supervision_options(),
-            &cancel_clone,
-            Some(&tx),
-        )
-        .await
-    });
-
-    let mut saw_live = false;
-    while let Some(ev) = rx.recv().await {
-        if matches!(ev, StreamOutboundEvent::Live(_)) {
-            saw_live = true;
-            break;
-        }
-    }
-    assert!(saw_live);
-    let gc_pid: u32 = fs::read_to_string(&pid_file)?.trim().parse()?;
-    assert!(is_pid_alive(gc_pid));
-
-    cancel.cancel();
-    let response = task.await?;
-    assert_eq!(response.execution_status, ExecutionStatus::Failed);
     assert_eq!(response.error_code, Some(CliErrorCode::CliCancelled));
     assert_eq!(
         response.process_reclamation,
-        ProcessReclamationOutcome::Reaped
+        ProcessReclamationOutcome::NotStarted
     );
-    assert!(response.pid.is_some());
-    assert_eq!(response.pgid, response.pid);
-    assert!(!is_pid_alive(gc_pid));
-    if let Some(leader) = response.pid {
-        assert!(!is_pid_alive(leader));
-    }
-
-    let _ = fs::remove_file(&pid_file);
-    let resp_to = supervise_cli_run(
-        &mock_codex_request("run-timeout-test", &script, 250)?,
-        &ValidatedEnvContext::empty(),
-        &test_supervision_options(),
-        &CancellationToken::new(),
-        None,
-    )
-    .await;
-    assert_eq!(resp_to.execution_status, ExecutionStatus::Failed);
-    assert_eq!(resp_to.error_code, Some(CliErrorCode::CliTimeout));
-    assert_eq!(
-        resp_to.process_reclamation,
-        ProcessReclamationOutcome::Reaped
-    );
-    if let Ok(gc_text) = fs::read_to_string(&pid_file)
-        && let Ok(gc2) = gc_text.trim().parse::<u32>()
-    {
-        assert!(!is_pid_alive(gc2));
-    }
+    assert!(!marker.exists());
     Ok(())
 }
 

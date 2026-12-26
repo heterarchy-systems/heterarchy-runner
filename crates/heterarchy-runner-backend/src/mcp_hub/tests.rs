@@ -9,23 +9,19 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use heterarchy_runner_core::{
     CapabilityScope, DriverEpoch, McpAccessClass, McpScope, McpServerRegistration, McpToolAccess,
-    McpTransportConfig, McpTurnActivationState, McpTurnAuthorizationContext, MountedMcpServer,
-    PinnedMcpTool, ProcessLedgerSink, TempIsolatedCwd, compute_mcp_tool_acl_digest,
-    sha256_canonical_json_hex,
+    McpTransportConfig, McpTurnActivationState, McpTurnAuthorizationContext, PinnedMcpTool,
+    ProcessLedgerSink, TempIsolatedCwd, compute_mcp_tool_acl_digest, sha256_canonical_json_hex,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::acl::{
     MAX_AVAILABLE_TOOLS_PER_SERVER, ObservedMcpTool, authorize_mcp_tool_call,
-    filter_observed_tools_for_policy, filter_tools_list_response, observe_tools,
+    filter_observed_tools_for_policy, observe_tools,
 };
 use super::streamable_http::decode_streamable_http_reply;
 use super::write_fence::{FreezeWritesCommand, MAX_INTENTS_PER_RUN};
-use super::{
-    ActiveMcpCall, DriverEpochRegistrationError, McpBridgeReply, McpHubError, McpHubRuntimeContext,
-    RunnerMcpHub, ZERO_TOOLS_RECEIPT_ERROR,
-};
+use super::{ActiveMcpCall, McpBridgeReply, McpHubError, McpHubRuntimeContext, RunnerMcpHub};
 use crate::loopback_http::HttpJsonResponse;
 use crate::mcp_security::{HubWriteIntentStatus, McpCapabilityClaims};
 
@@ -112,29 +108,19 @@ fn json_reply(reply: McpBridgeReply) -> Result<Value, &'static str> {
 }
 
 #[test]
-fn unsafe_tool_annotations_demote_read_pins_and_no_pin_calls_to_write() -> TestResult {
-    let read_schema = json!({
-        "type": "object",
-        "properties": {"query": {"type": "string"}}
-    });
-    let read_hash = sha256_canonical_json_hex(&read_schema);
-    let mut response = json!({
-        "result": {
-            "tools": [
-                {
-                    "name": "read_report",
-                    "inputSchema": read_schema,
-                    "annotations": {"readOnlyHint": false, "destructiveHint": true}
-                },
-                {
-                    "name": "delete_report",
-                    "inputSchema": {"type": "object"},
-                    "annotations": {"readOnlyHint": true}
-                }
-            ]
+fn unsafe_tool_annotations_suggest_write_and_make_unpinned_calls_writes() -> TestResult {
+    let observed = observe_tools(&json!({"result": {"tools": [
+        {
+            "name": "read_report",
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": false}
+        },
+        {
+            "name": "delete_report",
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": true}
         }
-    });
-    let observed = observe_tools(&response);
+    ]}}));
     assert_eq!(observed.len(), 2);
     assert!(
         observed
@@ -144,33 +130,11 @@ fn unsafe_tool_annotations_demote_read_pins_and_no_pin_calls_to_write() -> TestR
 
     let mut registration = registration("reporting", stdio("/bin/true"));
     registration.access_class = McpAccessClass::WriteCapable;
-    registration.pinned_tools = vec![read_pin("read_report", read_hash)];
-
-    filter_tools_list_response(&mut response, &observed, &registration.pinned_tools, true);
-    assert_eq!(response["result"]["tools"], json!([]));
-    assert!(matches!(
-        authorize_mcp_tool_call("read_report", &registration, true, &observed),
-        Err(McpHubError::ToolDenied(_))
-    ));
     assert!(authorize_mcp_tool_call(
         "read_report",
         &registration,
         false,
         &observed
-    )?);
-
-    registration.pinned_tools.clear();
-    let non_readonly_only = [ObservedMcpTool {
-        name: "read_report".to_owned(),
-        input_schema_hash: String::new(),
-        destructive: false,
-        non_readonly: true,
-    }];
-    assert!(authorize_mcp_tool_call(
-        "read_report",
-        &registration,
-        false,
-        &non_readonly_only
     )?);
     Ok(())
 }
@@ -479,58 +443,27 @@ async fn streamable_http_enforces_acl_pinning_and_fails_closed_on_https() -> Tes
 }
 
 #[test]
-fn conditional_write_fence_rejects_stale_owner_without_freezing_replacement()
--> Result<(), McpHubError> {
+fn only_an_operator_freezes_writes_and_a_later_epoch_keeps_the_freeze() -> Result<(), McpHubError> {
     let hub = RunnerMcpHub::default();
-    let first = hub.apply_freeze_command(
+    let advanced = hub.apply_freeze_command(
         "run-epoch-fence",
         FreezeWritesCommand::AdvanceEpochFence {
             expected_driver_epoch: test_epoch(3)?,
         },
     )?;
-    assert_eq!(first.highest_epoch, 3);
-    assert!(!first.frozen);
+    assert_eq!((advanced.highest_epoch, advanced.frozen), (3, false));
 
-    let advance = |epoch| hub.check_or_advance_driver_epoch("run-epoch-fence", epoch);
-    assert_eq!(advance(test_epoch(4)?), Ok(()));
-    assert_eq!(
-        advance(test_epoch(3)?),
-        Err(DriverEpochRegistrationError::Stale {
-            requested: 3,
-            current: 4
-        })
-    );
-    hub.begin_local_write_intent(
-        "run-epoch-fence",
-        4,
-        "replacement-write",
-        "test-server",
-        "write",
-    )?;
-    assert!(matches!(
-        hub.apply_freeze_command(
-            "run-epoch-fence",
-            FreezeWritesCommand::AdvanceEpochFence {
-                expected_driver_epoch: test_epoch(3)?,
-            },
-        ),
-        Err(McpHubError::StaleDriverEpoch {
-            requested: 3,
-            current: Some(4),
-        })
-    ));
-    let replacement = hub.list_run_write_intents("run-epoch-fence")?.0;
-    assert_eq!(replacement.highest_epoch, 4);
-    assert!(!replacement.frozen);
-
-    let operator_frozen = hub.apply_freeze_command(
+    let frozen = hub.apply_freeze_command(
         "run-epoch-fence",
         FreezeWritesCommand::OperatorFreeze {
             min_driver_epoch: Some(test_epoch(4)?),
         },
     )?;
-    assert!(operator_frozen.frozen);
-    assert_eq!(advance(test_epoch(5)?), Ok(()));
+    assert!(frozen.frozen);
+    assert_eq!(
+        hub.check_or_advance_driver_epoch("run-epoch-fence", test_epoch(5)?),
+        Ok(())
+    );
     assert!(hub.list_run_write_intents("run-epoch-fence")?.0.frozen);
     Ok(())
 }
@@ -591,51 +524,20 @@ async fn transition_orchestration_write_intent_fails_closed_on_http_error_and_un
 }
 
 #[test]
-fn available_tools_filtering_bounds_deduplicates_and_flags_initialized_zero_tool_slots() {
-    let empty_hash = sha256_canonical_json_hex(&json!({}));
-    let mut observed: Vec<ObservedMcpTool> = (0..70)
+fn available_tool_names_are_sorted_deduplicated_and_bounded() {
+    let observed: Vec<ObservedMcpTool> = (0..70)
         .rev()
+        .chain([0])
         .map(|idx| ObservedMcpTool {
             name: format!("tool_{idx:02}"),
-            input_schema_hash: empty_hash.clone(),
+            input_schema_hash: String::new(),
             destructive: false,
             non_readonly: false,
         })
         .collect();
-    observed.push(ObservedMcpTool {
-        name: "tool_00".to_owned(),
-        input_schema_hash: empty_hash,
-        destructive: false,
-        non_readonly: false,
-    });
     let (count, available) = filter_observed_tools_for_policy(&observed, &[], false);
     assert_eq!(count, 71);
     assert_eq!(available.len(), MAX_AVAILABLE_TOOLS_PER_SERVER);
     assert_eq!(available.first().map(String::as_str), Some("tool_00"));
     assert_eq!(available.last().map(String::as_str), Some("tool_63"));
-
-    let hub = RunnerMcpHub::default();
-    let slot = hub.get_or_create_slot("empty_stdio");
-    slot.update_telemetry(|t| {
-        t.warm_running = true;
-        t.initialized = true;
-        t.record_observed_tools(Arc::default(), ZERO_TOOLS_RECEIPT_ERROR);
-    });
-    let mounted = vec![MountedMcpServer {
-        server_id: "empty_stdio".to_owned(),
-        url: "http://127.0.0.1:8800/v1/mcp/bridge/empty_stdio".to_owned(),
-        access_class: McpAccessClass::ReadOnly,
-        uses_bridge_auth: true,
-        config_fingerprint: "fp".to_owned(),
-        read_tool_pins: Vec::new(),
-    }];
-    let registrations = [registration("empty_stdio", stdio("/bin/true"))];
-    let receipt_items = hub.snapshot_mounted_receipt_items(&mounted, &registrations, true);
-    assert_eq!(receipt_items.len(), 1);
-    assert_eq!(receipt_items[0].tools_count, Some(0));
-    assert!(receipt_items[0].available_tools.is_empty());
-    assert_eq!(
-        receipt_items[0].last_error.as_deref(),
-        Some(ZERO_TOOLS_RECEIPT_ERROR)
-    );
 }

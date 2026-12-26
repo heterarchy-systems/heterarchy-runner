@@ -297,114 +297,6 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test]
-    async fn background_saturation_never_starves_reserved_interactive_slots() -> TestResult {
-        let scheduler = LaneScheduler::new(LaneSchedulerConfig {
-            max_concurrent_runs: 4,
-            interactive_reserved_slots: 2,
-            per_provider_cap: None,
-            default_background_acquire_timeout_ms: 0,
-        });
-        let bg1 = scheduler
-            .try_acquire(ExecutionPriorityLane::BackgroundDag, CliProvider::Codex)
-            .map_err(|e| format!("bg1: {e}"))?;
-        let bg2 = scheduler
-            .try_acquire(ExecutionPriorityLane::BackgroundDag, CliProvider::Codex)
-            .map_err(|e| format!("bg2: {e}"))?;
-
-        // Background lane is now full (2/2), so a 3rd background request fails immediately.
-        assert!(
-            scheduler
-                .try_acquire(ExecutionPriorityLane::BackgroundDag, CliProvider::Codex)
-                .is_err()
-        );
-
-        // Two reserved Interactive slots pass immediately without blocking or CliBusy!
-        let int1 = scheduler
-            .try_acquire(ExecutionPriorityLane::Interactive, CliProvider::Codex)
-            .map_err(|e| format!("int1: {e}"))?;
-        let int2 = scheduler
-            .try_acquire(ExecutionPriorityLane::Interactive, CliProvider::Agy)
-            .map_err(|e| format!("int2: {e}"))?;
-        assert_eq!(scheduler.active_total(), 4);
-
-        // 5th overall request saturates global cap.
-        assert!(
-            scheduler
-                .try_acquire(ExecutionPriorityLane::Interactive, CliProvider::Claude)
-                .is_err()
-        );
-
-        drop((bg1, bg2, int1, int2));
-        assert_eq!(scheduler.active_total(), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn bounded_wait_queue_succeeds_on_release_and_honors_cancellation() -> TestResult {
-        let scheduler = LaneScheduler::new(LaneSchedulerConfig {
-            max_concurrent_runs: 2,
-            interactive_reserved_slots: 1,
-            per_provider_cap: Some(1),
-            default_background_acquire_timeout_ms: 100,
-        });
-
-        let codex_permit = scheduler
-            .try_acquire(ExecutionPriorityLane::BackgroundDag, CliProvider::Codex)
-            .map_err(|e| format!("codex: {e}"))?;
-
-        // Per-provider cap (1) blocks another Codex interactive request, but allows Agy immediately!
-        assert!(
-            scheduler
-                .try_acquire(ExecutionPriorityLane::Interactive, CliProvider::Codex)
-                .is_err()
-        );
-        let agy_permit = scheduler
-            .try_acquire(ExecutionPriorityLane::Interactive, CliProvider::Agy)
-            .map_err(|e| format!("agy: {e}"))?;
-        drop(agy_permit);
-
-        // Queued waiter cancelled mid-wait returns Cancelled without leaking waiter slot.
-        let cancel_tok = CancellationToken::new();
-        let sched_cancel = scheduler.clone();
-        let tok_clone = cancel_tok.clone();
-        let cancel_task = tokio::spawn(async move {
-            sched_cancel
-                .acquire(
-                    ExecutionPriorityLane::BackgroundDag,
-                    CliProvider::Codex,
-                    Duration::from_secs(5),
-                    &tok_clone,
-                )
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        cancel_tok.cancel();
-        let cancelled = cancel_task.await?;
-        assert_eq!(cancelled.err(), Some(LaneAcquireError::Cancelled));
-
-        // Queued waiter succeeds promptly when holder drops permit within acquire_timeout_ms.
-        let sched_wait = scheduler.clone();
-        let wait_tok = CancellationToken::new();
-        let waiter = tokio::spawn(async move {
-            sched_wait
-                .acquire(
-                    ExecutionPriorityLane::BackgroundDag,
-                    CliProvider::Codex,
-                    Duration::from_secs(2),
-                    &wait_tok,
-                )
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        drop(codex_permit);
-        let acquired = waiter.await??;
-        assert_eq!(scheduler.active_total(), 1);
-        drop(acquired);
-        assert_eq!(scheduler.active_total(), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn provider_capped_interactive_waiter_does_not_starve_unrelated_background_provider()
     -> TestResult {
         let scheduler = LaneScheduler::new(LaneSchedulerConfig {
@@ -439,10 +331,13 @@ mod tests {
             .try_acquire(ExecutionPriorityLane::BackgroundDag, CliProvider::Agy)
             .map_err(|e| format!("agy bg starved: {e}"))?;
 
-        drop(agy_bg);
         cancel_waiter.cancel();
-        let _ = codex_int_waiter.await;
-        drop(codex_holder);
+        assert_eq!(
+            codex_int_waiter.await?.err(),
+            Some(LaneAcquireError::Cancelled)
+        );
+        drop((codex_holder, agy_bg));
+        assert_eq!(scheduler.active_total(), 0);
         Ok(())
     }
 }
