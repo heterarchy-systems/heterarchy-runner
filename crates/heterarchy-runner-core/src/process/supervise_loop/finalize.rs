@@ -106,9 +106,10 @@ pub(crate) struct TurnOutput<'a> {
 }
 
 impl TurnOutput<'_> {
-    /// Parse stdout with the provider's parser and settle the turn.
+    /// Parse stdout with the provider's parser and settle the turn, preferring an AGY reply that
+    /// was already final when the CLI's own limit cut the turn short.
     pub(crate) async fn settle(
-        self,
+        mut self,
         request: &CliRunRequest,
         meta: &ChildProcessMeta,
     ) -> CliRunResponse {
@@ -117,7 +118,18 @@ impl TurnOutput<'_> {
             CliProvider::Agy => parse_agy_output(self.stdout, &self.agy_dirs).await,
             CliProvider::Claude => parse_claude_output(self.stdout),
         };
-        settle_parsed_turn(request, meta, parsed, self.stderr, self.live_reasoning)
+        let print_timeout = parsed.as_ref().is_ok_and(|output| output.print_timeout);
+        let live_reasoning = self.live_reasoning.take();
+        let settled = settle_parsed_turn(request, meta, parsed, self.stderr, live_reasoning);
+        // Any other code means a rate limit outranked the cut.
+        if print_timeout && settled.error_code == Some(CliErrorCode::CliTimeout) {
+            self.live_reasoning.clone_from(&settled.reasoning_summary);
+            let note = "agy root turn completed prior to --print-timeout".to_owned();
+            if let Some(recovered) = self.recover_agy(request, meta, note).await {
+                return recovered;
+            }
+        }
+        settled
     }
 
     /// Recover an AGY reply that was already complete when the turn was cut short.

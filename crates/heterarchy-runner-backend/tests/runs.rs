@@ -634,29 +634,33 @@ printf '{{"event":"result","conversation_id":"{stalled}","result":{{"status":"SU
 }
 
 #[tokio::test]
-async fn agy_reporting_its_own_timeout_never_finishes_a_text_only_turn() -> TestResult {
+async fn agy_print_timeout_completes_only_a_turn_with_a_final_reply() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-http-agy-print-timeout-")?;
-    let conversation = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
-    write_agy_transcript(
-        dir.path(),
-        conversation,
-        &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE", "content": "Waiting for the build"}),
-    )?;
+    let finished = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    let cut = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+    for (conversation, status) in [(finished, "DONE"), (cut, "CANCELED")] {
+        write_agy_transcript(
+            dir.path(),
+            conversation,
+            &json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": status, "content": "Final answer"}),
+        )?;
+    }
     let agy = write_executable(
         dir.path(),
         "mock-agy-print-timeout",
         &format!(
             r#"#!/bin/sh
-printf '{{"event":"init","conversation_id":"{conversation}"}}\n'
+case "$*" in *CUT*) id={cut} ;; *) id={finished} ;; esac
+printf '{{"event":"init","conversation_id":"%s"}}\n' "$id"
 printf '{{"event":"step_update","step_update":{{"step_index":0,"state":"DONE","step_type":"user_input"}}}}\n'
 case "$*" in
   *STDERR*) printf 'print timeout: turn in progress, 1 background task(s) still running\n' >&2; exit 3 ;;
-  *RESULT*)
+  *RESULT* | *CUT*)
     printf 'network notice\n' >&2
-    printf '{{"event":"result","conversation_id":"{conversation}","result":{{"status":"SUCCESS","response":"Waiting for the build","finished_reason":"print_timeout"}}}}\n'
-    exit 0 ;;
+    printf '{{"event":"result","result":{{"status":"ERROR","response":"Held text","error":"timed out","finished_reason":"print_timeout"}}}}\n'
+    exit 3 ;;
   *QUOTA*)
-    printf '{{"event":"result","conversation_id":"{conversation}","result":{{"status":"ERROR","error_code":"QUOTA_EXHAUSTED","error":"Model quota exhausted","retry_after_seconds":90,"finished_reason":"print_timeout"}}}}\n'
+    printf '{{"event":"result","result":{{"status":"ERROR","error_code":"QUOTA_EXHAUSTED","error":"Model quota exhausted","retry_after_seconds":90,"finished_reason":"print_timeout"}}}}\n'
     exit 0 ;;
 esac
 printf '{{"event":"error","message":"print timeout: turn in progress"}}\n'
@@ -667,16 +671,18 @@ sleep 30
     let mut config = loopback_test_config(2)?;
     config.home_override = Some(dir.path().to_path_buf());
     let server = TestServer::start_with_config(config).await?;
+    let completed = (ExecutionStatus::Completed, None);
     let timed_out = (ExecutionStatus::Failed, Some(CliErrorCode::CliTimeout));
     let quota = (
         ExecutionStatus::Unavailable,
         Some(CliErrorCode::CliQuotaExhausted),
     );
-    for (prompt, expected, retry_after_sec, exit_code) in [
-        ("STDERR", timed_out, None, 3),
-        ("RESULT", timed_out, None, 0),
-        ("QUOTA", quota, Some(90), 0),
-        ("HANG", timed_out, None, 128 + 15),
+    for (prompt, expected, reply, retry_after_sec, exit_code) in [
+        ("RESULT", completed, Some("Final answer"), None, 3),
+        ("CUT", timed_out, None, None, 3),
+        ("QUOTA", quota, None, Some(90), 0),
+        ("STDERR", timed_out, None, None, 3),
+        ("HANG", timed_out, None, None, 128 + 15),
     ] {
         let mut body = run_body(&format!("agy-{prompt}"), "agy", &agy, prompt);
         body["timeout_ms"] = json!(2_000);
@@ -689,8 +695,13 @@ sleep 30
             retry_after_sec
         );
         assert_eq!(
-            (response.exit_code, response.reply),
-            (Some(exit_code), None)
+            (response.exit_code, response.reply.as_deref()),
+            (Some(exit_code), reply)
+        );
+        let note = "agy root turn completed prior to --print-timeout";
+        assert_eq!(
+            response.diagnostic.as_deref() == Some(note),
+            reply.is_some()
         );
     }
     server.stop().await;

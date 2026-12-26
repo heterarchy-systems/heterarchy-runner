@@ -228,11 +228,11 @@ impl AgyParseState {
                 .unwrap_or_default()
                 .to_ascii_lowercase()
         });
-        // This is the CLI's answer to Runner's own stop; it says nothing about the turn.
+        // These only report the cut, by Runner or by the CLI's own limit; the transcript decides.
         if recovering
             && finished_reasons
                 .iter()
-                .any(|reason| reason == "interrupted")
+                .any(|reason| matches!(reason.as_str(), "interrupted" | "print_timeout"))
         {
             return;
         }

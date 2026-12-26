@@ -259,7 +259,6 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
     for stdout in [
         &interim,
         &ended_by("PRINT_TIMEOUT"),
-        &ended_by("interrupted"),
         &ended_by("error"),
         &event_level_cut,
     ] {
@@ -278,7 +277,8 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
         "{live}{}\n",
         r#"{"event":"result","result":{"status":"ERROR","response":"","error":"interrupted","num_turns":1,"finished_reason":"interrupted"}}"#
     );
-    for stdout in [&live, &interim, &stopped] {
+    let timed_out = stopped.replace("interrupted", "print_timeout");
+    for stdout in [&live, &interim, &stopped, &timed_out] {
         let recovered = recover(stdout).await?;
         assert!(!recovered.has_error_event, "{stdout}");
         assert_eq!(recovered.reply.as_deref(), Some("Recovered final answer"));
@@ -288,8 +288,8 @@ async fn parse_agy_recovery_output_distinguishes_terminal_reply_from_pending_too
     // Outside recovery, or with any other reason, a cut-off is an error of the turn.
     let unrecovered = parse_agy_output(stopped.as_bytes(), &dirs).await;
     assert!(unrecovered.is_ok_and(|parsed| parsed.has_error_event));
-    let timed_out = stopped.replace("interrupted", "print_timeout");
-    assert!(recover(&timed_out).await?.has_error_event);
+    let failed = stopped.replace("interrupted", "error");
+    assert!(recover(&failed).await?.has_error_event);
     assert_eq!(recover(&unannounced).await?.reply, None);
 
     // A kill can tear the message that woke the agent; the step before it is then no proof.
