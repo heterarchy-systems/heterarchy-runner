@@ -539,7 +539,12 @@ const FAILURE_SENTENCES: &[(CliErrorCode, Option<&str>, &str)] = &[
     (CliErrorCode::CliRouteUnavailable, None, "status: 503"),
     (CliErrorCode::CliRouteUnavailable, None, "504 Gateway Timeout"),
     (CliErrorCode::CliQuotaExhausted, None, "HTTP 503: quota exceeded for this model"),
+    (CliErrorCode::CliAuthRequired, None, "HTTP/1.1 401"),
+    (CliErrorCode::CliRouteUnavailable, None, "HTTP/2 503"),
+    (CliErrorCode::CliRouteUnavailable, None, "server returned 503"),
+    (CliErrorCode::CliAuthRequired, None, "request failed (401)"),
     // Look-alikes
+    (CliErrorCode::CliFailed, None, "stopped after 503 steps (401 of 503)"),
     (CliErrorCode::CliFailed, None, "at run (worker.js line 503)"),
     (CliErrorCode::CliFailed, None, "Error loading config.toml: invalid table"),
     (CliErrorCode::CliFailed, None, "mcp handshake failed: json-rpc transport closed"),

@@ -436,11 +436,19 @@ fn contains_http_status_token(lowered: &str, code: &str) -> bool {
     status_token_prefixes(lowered, code).next().is_some()
 }
 
-/// Whether `code` follows a word that makes it an HTTP status, unlike `line 401` or `cli.js:401`.
+/// Whether `code` is written as an HTTP status, unlike `line 401` or `cli.js:401`: after a word
+/// that says so, after `HTTP/x.y`, or alone in parentheses.
 fn contains_http_status_error(lowered: &str, code: &str) -> bool {
+    if lowered.contains(&format!("({code})")) {
+        return true;
+    }
     status_token_prefixes(lowered, code).any(|before| {
         let before = before.trim_end_matches([' ', ':', '=', '(', '"', '-']);
-        ["http", "status", "statuscode", "error", "code"]
+        let last_word = before.rsplit([' ', '\n', '\t', '"']).next();
+        if last_word.is_some_and(|word| word.starts_with("http/")) {
+            return true;
+        }
+        ["http", "status", "statuscode", "error", "code", "returned"]
             .iter()
             .filter_map(|word| before.strip_suffix(word))
             .any(|rest| !rest.ends_with(|c: char| c.is_ascii_alphanumeric()))
