@@ -419,7 +419,7 @@ async fn ensure_live_warm_process(
             return Err(turn.launch_failure(err));
         }
     };
-    if let Some(proc) = reusable {
+    if let Some(mut proc) = reusable {
         proc.drain_stale_stderr();
         return Ok((proc, true, mcp_turn_guard));
     }

@@ -1,5 +1,7 @@
 //! Stream-JSON turn driver and turn settlement for warm sessions.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use super::codex_rpc::run_codex_rpc_turn;
@@ -7,21 +9,15 @@ use super::process::LiveWarmProcess;
 use super::turn_pump::{TurnPump, TurnStop};
 use super::{TurnContext, WarmLedgerEvent};
 use crate::command::{format_agy_stream_json_turn, format_claude_stream_json_turn};
-use crate::parser::resolve_cli_failure;
-use crate::process::{ChildProcessMeta, TerminationReason, TurnOutput, child_response};
-use crate::types::{
-    CliErrorCode, CliEventMetadata, CliProvider, CliRunResponse, ExecutionStatus,
-    ProcessReclamationOutcome,
+use crate::process::{
+    ChildProcessMeta, TerminationReason, TurnOutput, bounded_stderr_diagnostic, stopped_response,
 };
+use crate::types::{CliProvider, CliRunResponse};
 
 /// A turn that never reached its boundary; its child must not serve another one.
 pub(super) enum WarmTurnFailure {
-    WriteFailed(String),
-    ChildGone {
-        diagnostic: String,
-        events: Vec<CliEventMetadata>,
-        reasoning_summary: Option<String>,
-    },
+    /// The child took no prompt; a reused one may simply have died idle.
+    WriteFailed(Box<CliRunResponse>),
     Terminated {
         reason: TerminationReason,
         stdout_truncated: bool,
@@ -32,12 +28,21 @@ pub(super) enum WarmTurnFailure {
     Settled(Box<CliRunResponse>),
 }
 
-impl From<TerminationReason> for WarmTurnFailure {
-    fn from(reason: TerminationReason) -> Self {
-        Self::Terminated {
-            reason,
-            stdout_truncated: false,
-            stderr_truncated: false,
+impl WarmTurnFailure {
+    /// `unexplained` is the diagnostic of a child that gave no reason itself.
+    pub(super) fn child_gone(
+        mut response: CliRunResponse,
+        write_failed: bool,
+        unexplained: String,
+    ) -> Self {
+        if response.error_code.is_some() {
+            response.diagnostic.get_or_insert(unexplained);
+        }
+        let response = Box::new(response);
+        if write_failed {
+            Self::WriteFailed(response)
+        } else {
+            Self::Settled(response)
         }
     }
 }
@@ -56,6 +61,28 @@ pub(super) async fn execute_provider_turn(
     Box::pin(run_stream_json_turn(proc, &payload, turn)).await
 }
 
+/// Read into `stdout` up to the turn's `result`; `Some` when the turn stopped before it.
+async fn read_to_boundary(
+    proc: &mut LiveWarmProcess,
+    pump: &mut TurnPump<'_>,
+    provider: CliProvider,
+    stdout: &mut Vec<u8>,
+) -> Option<TurnStop> {
+    loop {
+        match pump.next_line(proc).await {
+            Ok(line) => {
+                stdout.extend_from_slice(&line);
+                stdout.push(b'\n');
+                pump.feed.project_line(&line).await;
+                if is_turn_boundary(provider, &line) {
+                    return None;
+                }
+            }
+            Err(stop) => return Some(stop),
+        }
+    }
+}
+
 async fn run_stream_json_turn(
     proc: &mut LiveWarmProcess,
     payload: &[u8],
@@ -64,49 +91,42 @@ async fn run_stream_json_turn(
     let request = turn.request;
     let provider = request.provider;
     let mut pump = TurnPump::new(proc, turn);
-    pump.deliver_prompt(proc.write_bytes(payload))
-        .await?
-        .map_err(|err| {
-            WarmTurnFailure::WriteFailed(format!("warm {provider} stdin write failed: {err}"))
-        })?;
-
     let mut stdout = Vec::with_capacity(16 * 1024);
-    let stop = loop {
-        match pump.next_line(proc).await {
-            Ok(line) => {
-                stdout.extend_from_slice(&line);
-                stdout.push(b'\n');
-                pump.feed.project_line(&line).await;
-                if is_turn_boundary(provider, &line) {
-                    break None;
-                }
-            }
-            Err(stop) => break Some(stop),
+    let delivered = pump.deliver_prompt(proc.write_bytes(payload)).await;
+    let write_failed = matches!(delivered, Ok(Err(_)));
+    let stop = match delivered {
+        Ok(Ok(())) => read_to_boundary(proc, &mut pump, provider, &mut stdout).await,
+        Ok(Err(_)) => {
+            // What the child said before it closed stdin names the cause.
+            let said = read_to_boundary(proc, &mut pump, provider, &mut stdout);
+            let _ = tokio::time::timeout(turn.grace(), said).await;
+            Some(TurnStop::CLOSED_STDIN)
         }
+        Err(reason) => Some(TurnStop::terminated(reason)),
     };
+    let last_words = match stop {
+        Some(TurnStop::ChildGone(_)) => turn.grace(),
+        Some(TurnStop::Terminated { .. }) | None => Duration::ZERO,
+    };
+    proc.collect_stderr(last_words).await;
 
     let meta = ChildProcessMeta::warm_retained(proc.handle.ownership().clone(), turn.started_at);
     let output = TurnOutput {
         stdout: &stdout,
-        stderr: &pump.stderr,
+        stderr: &proc.stderr,
         agy_dirs: proc.resources.agy_dirs(),
         live_reasoning: pump.feed.reasoning_summary(),
     };
     match stop {
         None => Ok(output.settle(request, &meta).await),
         Some(TurnStop::ChildGone(what)) => {
-            // Not retained, so the turn settles as a failure whatever the child still said.
-            let gone = ChildProcessMeta {
-                reclamation: ProcessReclamationOutcome::Unconfirmed,
-                ..meta
-            };
-            let mut response = output.settle(request, &gone).await;
-            if response.error_code.is_some() {
-                response
-                    .diagnostic
-                    .get_or_insert_with(|| format!("warm {provider} {what} before turn result"));
-            }
-            Err(WarmTurnFailure::Settled(Box::new(response)))
+            let response = output.settle(request, &meta.gone()).await;
+            let unexplained = format!("warm {provider} {what} before turn result");
+            Err(WarmTurnFailure::child_gone(
+                response,
+                write_failed,
+                unexplained,
+            ))
         }
         Some(TurnStop::Terminated {
             reason,
@@ -171,31 +191,12 @@ pub(super) async fn settle_warm_turn(
     };
 
     let provider_session_id = proc.provider_session_id.take();
+    proc.collect_stderr(Duration::ZERO).await;
+    let stderr = std::mem::take(&mut proc.stderr);
     let reclaimed = proc.reclaim(turn.grace(), &turn.options.ledger_sink).await;
     let mut meta =
         ChildProcessMeta::reclaimed(reclaimed.ownership, reclaimed.exit_status, turn.started_at);
     let response = match failure {
-        WarmTurnFailure::WriteFailed(diagnostic) => child_response(
-            request,
-            &meta,
-            ExecutionStatus::Failed,
-            Some(CliErrorCode::CliFailed),
-            Some(diagnostic),
-        ),
-        WarmTurnFailure::ChildGone {
-            diagnostic,
-            events,
-            reasoning_summary,
-        } => {
-            let (status, code, rate_limit) = resolve_cli_failure(Some(&diagnostic), None, None);
-            CliRunResponse {
-                rate_limit,
-                reasoning_summary,
-                events,
-                provider_session_id,
-                ..child_response(request, &meta, status, Some(code), Some(diagnostic))
-            }
-        }
         WarmTurnFailure::Terminated {
             reason,
             stdout_truncated,
@@ -203,19 +204,13 @@ pub(super) async fn settle_warm_turn(
         } => {
             meta.stdout_truncated = stdout_truncated;
             meta.stderr_truncated = stderr_truncated;
-            let (code, diagnostic) = reason.failure(None);
+            let stop = reason.failure(bounded_stderr_diagnostic(&stderr));
             CliRunResponse {
                 provider_session_id,
-                ..child_response(
-                    request,
-                    &meta,
-                    ExecutionStatus::Failed,
-                    Some(code),
-                    Some(diagnostic),
-                )
+                ..stopped_response(request, &meta, stop, &stderr)
             }
         }
-        WarmTurnFailure::Settled(response) => {
+        WarmTurnFailure::WriteFailed(response) | WarmTurnFailure::Settled(response) => {
             let response = *response;
             CliRunResponse {
                 process_reclamation: meta.reclamation,

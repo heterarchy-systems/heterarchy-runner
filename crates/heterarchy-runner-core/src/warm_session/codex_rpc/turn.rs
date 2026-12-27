@@ -1,13 +1,13 @@
 //! Codex `app-server` turn driver and reducer-to-response settlement.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use super::state::CodexTurnState;
 use super::{decline_server_request, rpc_error_message, send_rpc};
 use crate::parser::CliParsedOutput;
-use crate::process::{
-    ChildProcessMeta, bounded_stderr_diagnostic, reply_limit_response, settle_parsed_turn,
-};
+use crate::process::{ChildProcessMeta, reply_limit_response, settle_parsed_turn};
 use crate::types::{CliRunResponse, MAX_CLI_REPLY_CHARS};
 use crate::warm_session::TurnContext;
 use crate::warm_session::process::LiveWarmProcess;
@@ -75,65 +75,78 @@ async fn fold_rpc_line(
     Ok(())
 }
 
+/// Fold the app-server's messages until the turn finishes; `Some` when it stopped before that.
+async fn read_to_completion(
+    proc: &mut LiveWarmProcess,
+    turn_rpc_id: u64,
+    state: &mut CodexTurnState,
+    pump: &mut TurnPump<'_>,
+) -> Option<TurnStop> {
+    while !state.turn_finished {
+        let folded = match pump.next_line(proc).await {
+            Ok(line) => fold_rpc_line(proc, &line, turn_rpc_id, state, pump).await,
+            Err(stop) => Err(stop),
+        };
+        if let Err(stop) = folded {
+            return Some(stop);
+        }
+    }
+    None
+}
+
 pub(in crate::warm_session) async fn run_codex_rpc_turn(
     proc: &mut LiveWarmProcess,
     turn: TurnContext<'_>,
 ) -> Result<CliRunResponse, WarmTurnFailure> {
     let params = turn_start_params(proc, turn);
     let mut pump = TurnPump::new(proc, turn);
-    let turn_rpc_id = pump
-        .deliver_prompt(send_rpc(proc, "turn/start", params))
-        .await?
-        .map_err(|err| {
-            WarmTurnFailure::WriteFailed(format!("codex turn/start write failed: {err}"))
-        })?;
-
     let mut state = CodexTurnState::default();
     state.usage.observed_model_id = Some(turn.request.model_id.clone());
-    while !state.turn_finished {
-        let folded = match pump.next_line(proc).await {
-            Ok(line) => fold_rpc_line(proc, &line, turn_rpc_id, &mut state, &mut pump).await,
-            Err(stop) => Err(stop),
-        };
-        match folded {
-            Ok(()) => {}
-            Err(TurnStop::ChildGone(what)) => {
-                let reasoning_summary = state.reasoning_summary();
-                return Err(WarmTurnFailure::ChildGone {
-                    diagnostic: bounded_stderr_diagnostic(&pump.stderr)
-                        .or(state.diagnostic)
-                        .unwrap_or_else(|| {
-                            format!("codex app-server {what} before turn/completed")
-                        }),
-                    events: state.events,
-                    reasoning_summary,
-                });
-            }
-            Err(TurnStop::Terminated {
-                reason,
-                stdout_truncated,
-                stderr_truncated,
-            }) => {
-                return Err(WarmTurnFailure::Terminated {
-                    reason,
-                    stdout_truncated,
-                    stderr_truncated,
-                });
-            }
-        }
-    }
+    let started = pump
+        .deliver_prompt(send_rpc(proc, "turn/start", params))
+        .await;
+    let write_failed = matches!(started, Ok(Err(_)));
+    let stop = match started {
+        Ok(Ok(rpc_id)) => read_to_completion(proc, rpc_id, &mut state, &mut pump).await,
+        Ok(Err(_)) => Some(TurnStop::CLOSED_STDIN),
+        Err(reason) => Some(TurnStop::terminated(reason)),
+    };
 
-    state.usage.codex_quota_update = proc.codex.take_quota_update();
-    Ok(settle_codex_turn(proc, turn, state, &pump.stderr))
+    let meta = ChildProcessMeta::warm_retained(proc.handle.ownership().clone(), turn.started_at);
+    match stop {
+        None => {
+            proc.collect_stderr(Duration::ZERO).await;
+            state.usage.codex_quota_update = proc.codex.take_quota_update();
+            Ok(settle_codex_turn(proc, turn, state, &meta))
+        }
+        Some(TurnStop::ChildGone(what)) => {
+            proc.collect_stderr(turn.grace()).await;
+            let response = settle_codex_turn(proc, turn, state, &meta.gone());
+            let unexplained = format!("codex app-server {what} before turn/completed");
+            Err(WarmTurnFailure::child_gone(
+                response,
+                write_failed,
+                unexplained,
+            ))
+        }
+        Some(TurnStop::Terminated {
+            reason,
+            stdout_truncated,
+            stderr_truncated,
+        }) => Err(WarmTurnFailure::Terminated {
+            reason,
+            stdout_truncated,
+            stderr_truncated,
+        }),
+    }
 }
 
 fn settle_codex_turn(
     proc: &LiveWarmProcess,
     turn: TurnContext<'_>,
     state: CodexTurnState,
-    stderr: &[u8],
+    meta: &ChildProcessMeta,
 ) -> CliRunResponse {
-    let meta = ChildProcessMeta::warm_retained(proc.handle.ownership().clone(), turn.started_at);
     let reply = state.reply();
     let reasoning_summary = state.reasoning_summary();
     let usage_receipt = (!state.usage.is_empty()).then_some(state.usage);
@@ -144,17 +157,14 @@ fn settle_codex_turn(
         return CliRunResponse {
             usage_receipt,
             events: state.events,
-            ..reply_limit_response(turn.request, &meta, reasoning_summary)
+            ..reply_limit_response(turn.request, meta, reasoning_summary)
         };
     }
     let parsed = CliParsedOutput {
         reply,
         reasoning_summary,
         events: state.events,
-        // The app-server logs to stderr freely, so its own error text ranks first.
-        diagnostic: state
-            .diagnostic
-            .or_else(|| bounded_stderr_diagnostic(stderr)),
+        diagnostic: state.diagnostic,
         has_error_event: state.has_error,
         print_timeout: false,
         terminal_success: state.terminal_success,
@@ -163,5 +173,5 @@ fn settle_codex_turn(
         usage_receipt,
         provider_session_id: proc.provider_session_id.clone(),
     };
-    settle_parsed_turn(turn.request, &meta, Ok(parsed), &[], None)
+    settle_parsed_turn(turn.request, meta, Ok(parsed), &proc.stderr, None)
 }

@@ -17,33 +17,28 @@ use tokio_util::sync::CancellationToken;
 use super::TurnContext;
 use super::process::LiveWarmProcess;
 use crate::command::codex_sandbox_mode_str;
-use crate::process::{MAX_LINE_BUFFER_BYTES, PipeLineRead, READ_CHUNK_BYTES};
-use crate::types::CliErrorCode;
+use crate::process::{MAX_LINE_BUFFER_BYTES, PipeLineRead, READ_CHUNK_BYTES, append_capped};
+use crate::types::{CliErrorCode, MAX_CLI_STDERR_BYTES};
 
 const CODEX_RPC_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const CODEX_QUOTA_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub(super) enum CodexInitError {
-    Cancelled,
-    TimedOut,
+    /// Runner itself ended the handshake.
+    Stopped(CliErrorCode, &'static str),
     Failed(String),
 }
 
 impl CodexInitError {
-    pub(super) fn into_failure(self) -> (CliErrorCode, String) {
-        match self {
-            Self::Cancelled => (
-                CliErrorCode::CliCancelled,
-                "codex app-server initialization cancelled".to_owned(),
-            ),
-            Self::TimedOut => (
-                CliErrorCode::CliTimeout,
-                "codex app-server initialization timed out".to_owned(),
-            ),
-            Self::Failed(diagnostic) => (CliErrorCode::CliFailed, diagnostic),
-        }
-    }
+    const CANCELLED: Self = Self::Stopped(
+        CliErrorCode::CliCancelled,
+        "codex app-server initialization cancelled",
+    );
+    const TIMED_OUT: Self = Self::Stopped(
+        CliErrorCode::CliTimeout,
+        "codex app-server initialization timed out",
+    );
 }
 
 struct RpcReply {
@@ -136,8 +131,8 @@ async fn bounded<T>(
 ) -> Result<T, CodexInitError> {
     tokio::select! {
         biased;
-        () = cancel_token.cancelled() => Err(CodexInitError::Cancelled),
-        () = tokio::time::sleep_until(deadline) => Err(CodexInitError::TimedOut),
+        () = cancel_token.cancelled() => Err(CodexInitError::CANCELLED),
+        () = tokio::time::sleep_until(deadline) => Err(CodexInitError::TIMED_OUT),
         done = step => done,
     }
 }
@@ -197,7 +192,12 @@ async fn wait_for_rpc_reply(
             biased;
             line = proc.stdout_reader.next_line(MAX_LINE_BUFFER_BYTES) => line,
             res = proc.stderr_rx.read(&mut err_chunk), if !stderr_eof => {
-                stderr_eof = !matches!(res, Ok(n) if n > 0);
+                match res {
+                    Ok(n @ 1..) => {
+                        append_capped(&mut proc.stderr, &err_chunk[..n], MAX_CLI_STDERR_BYTES);
+                    }
+                    Ok(0) | Err(_) => stderr_eof = true,
+                }
                 continue;
             }
         };

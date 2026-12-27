@@ -4,8 +4,8 @@ mod finalize;
 
 use finalize::settle_terminated_turn;
 pub(crate) use finalize::{
-    ChildProcessMeta, TurnOutput, bounded_stderr_diagnostic, child_response, reply_limit_response,
-    settle_parsed_turn,
+    ChildProcessMeta, TurnOutput, bounded_stderr_diagnostic, reply_limit_response,
+    settle_parsed_turn, stopped_response,
 };
 
 use std::collections::BTreeMap;

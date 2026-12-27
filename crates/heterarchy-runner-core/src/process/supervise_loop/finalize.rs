@@ -44,6 +44,14 @@ impl ChildProcessMeta {
         }
     }
 
+    /// The child closed a pipe or exited before its turn ended, so the turn cannot settle as clean.
+    pub(crate) fn gone(self) -> Self {
+        Self {
+            reclamation: ProcessReclamationOutcome::Unconfirmed,
+            ..self
+        }
+    }
+
     pub(crate) fn warm_retained(ownership: ProcessOwnershipIdentity, started_at: Instant) -> Self {
         Self {
             reclamation: ProcessReclamationOutcome::WarmRetained,
@@ -53,7 +61,7 @@ impl ChildProcessMeta {
 }
 
 /// Response skeleton carrying the child evidence; callers fill in the output fields.
-pub(crate) fn child_response(
+fn child_response(
     request: &CliRunRequest,
     meta: &ChildProcessMeta,
     execution_status: ExecutionStatus,
@@ -192,10 +200,10 @@ fn failure_text(own: Option<String>, stderr: Option<String>) -> Option<String> {
                 _ => 0,
             },
         );
-    if own_rank > 0 && own_rank >= stderr_rank {
+    if own.is_some() && own_rank >= stderr_rank {
         own
     } else {
-        stderr.or(own)
+        stderr
     }
 }
 
@@ -269,20 +277,31 @@ pub(crate) async fn settle_terminated_turn(
     {
         return recovered;
     }
-    let stderr = bounded_stderr_diagnostic(output.stderr);
+    let stop = reason.failure(bounded_stderr_diagnostic(output.stderr));
+    CliRunResponse {
+        reasoning_summary: output.live_reasoning,
+        ..stopped_response(request, meta, stop, output.stderr)
+    }
+}
+
+/// Answer a turn that Runner stopped with `stop`. A deadline that ran out while stderr named a
+/// limit or sign-in cause ran out for that cause.
+pub(crate) fn stopped_response(
+    request: &CliRunRequest,
+    meta: &ChildProcessMeta,
+    stop: (CliErrorCode, String),
+    stderr: &[u8],
+) -> CliRunResponse {
+    let stderr = bounded_stderr_diagnostic(stderr);
     let named_cause = resolve_cli_failure(stderr.as_deref(), None, None);
-    let (stop_code, stop_diagnostic) = reason.failure(stderr.clone());
-    // A turn that ran into the deadline while stderr named a limit or sign-in failed for that.
     let ((status, code, rate_limit), diagnostic) =
-        if stop_code == CliErrorCode::CliTimeout && is_limit_or_auth(named_cause.1) {
+        if stop.0 == CliErrorCode::CliTimeout && is_limit_or_auth(named_cause.1) {
             (named_cause, stderr)
         } else {
-            let stopped = (ExecutionStatus::Failed, stop_code, None);
-            (stopped, Some(stop_diagnostic))
+            ((ExecutionStatus::Failed, stop.0, None), Some(stop.1))
         };
     CliRunResponse {
         rate_limit,
-        reasoning_summary: output.live_reasoning,
         ..child_response(request, meta, status, Some(code), diagnostic)
     }
 }

@@ -39,8 +39,9 @@ pub use pgid::{
 pub(crate) use pgid::{check_leader_exited_blocking, run_isolated_probe_command};
 pub use pipes::{BoundedPipeLineReader, ChildStdioPipes, PipeLineRead};
 pub(crate) use supervise_loop::{
-    ChildProcessMeta, TurnOutput, bounded_stderr_diagnostic, child_response, emit_started_event,
+    ChildProcessMeta, TurnOutput, bounded_stderr_diagnostic, emit_started_event,
     reclaim_child_group, reply_limit_response, settle_parsed_turn, spawn_isolated_child,
+    stopped_response,
 };
 pub(crate) use turn_watch::{LeaderPoll, TurnDeadlines, append_capped, sleep_until_some};
 

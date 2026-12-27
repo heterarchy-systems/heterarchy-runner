@@ -4,20 +4,21 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::unix::pipe;
 use uuid::Uuid;
 
-use super::codex_rpc::{CodexWarmState, initialize_codex_app_server};
+use super::codex_rpc::{CodexInitError, CodexWarmState, initialize_codex_app_server};
 use super::{TurnContext, WarmLedgerEvent};
 use crate::command::build_warm_cli_argv;
+use crate::parser::CliParsedOutput;
 use crate::process::{
     BoundedPipeLineReader, ChildProcessMeta, ChildStdioPipes, LaunchError, LaunchFiles,
     LaunchResources, McpLaunchBinding, ProcessLedgerSink, ProcessOwnershipIdentity,
-    READ_CHUNK_BYTES, SpawnedProcessHandle, child_response, materialize_launch_files,
-    reclaim_child_group, spawn_isolated_child,
+    READ_CHUNK_BYTES, SpawnedProcessHandle, append_capped, materialize_launch_files,
+    reclaim_child_group, settle_parsed_turn, spawn_isolated_child, stopped_response,
 };
-use crate::types::{CliProvider, CliRunResponse, ExecutionStatus};
+use crate::types::{CliProvider, CliRunResponse, MAX_CLI_STDERR_BYTES};
 
 /// Bridge identity the child was launched with; its token cannot be swapped while it lives.
 pub(super) struct WarmMcpBridge {
@@ -31,6 +32,8 @@ pub(super) struct LiveWarmProcess {
     stdin_tx: pipe::Sender,
     pub(super) stdout_reader: BoundedPipeLineReader,
     pub(super) stderr_rx: pipe::Receiver,
+    /// What the child wrote to stderr since this turn began.
+    pub(super) stderr: Vec<u8>,
     pub(super) effective_cwd: PathBuf,
     pub(super) resources: LaunchResources,
     pub(super) codex: CodexWarmState,
@@ -59,23 +62,36 @@ impl LiveWarmProcess {
         let init_err = match initialize_codex_app_server(&mut proc, resume_hint, turn).await {
             Ok(thread_id) => {
                 proc.provider_session_id = Some(thread_id);
+                proc.stderr.clear();
                 return Ok(proc);
             }
             Err(err) => err,
         };
+        let last_words = match init_err {
+            CodexInitError::Failed(_) => turn.grace(),
+            CodexInitError::Stopped(..) => Duration::ZERO,
+        };
+        proc.collect_stderr(last_words).await;
+        let stderr = std::mem::take(&mut proc.stderr);
         let reclaimed = proc.reclaim(turn.grace(), &turn.options.ledger_sink).await;
-        let (code, diagnostic) = init_err.into_failure();
-        Err(Box::new(child_response(
-            turn.request,
-            &ChildProcessMeta::reclaimed(
-                reclaimed.ownership,
-                reclaimed.exit_status,
-                turn.started_at,
-            ),
-            ExecutionStatus::Failed,
-            Some(code),
-            Some(diagnostic),
-        )))
+        let meta = ChildProcessMeta::reclaimed(
+            reclaimed.ownership,
+            reclaimed.exit_status,
+            turn.started_at,
+        );
+        Err(Box::new(match init_err {
+            CodexInitError::Stopped(code, diagnostic) => {
+                stopped_response(turn.request, &meta, (code, diagnostic.to_owned()), &stderr)
+            }
+            CodexInitError::Failed(diagnostic) => {
+                let failed = CliParsedOutput {
+                    diagnostic: Some(diagnostic),
+                    has_error_event: true,
+                    ..CliParsedOutput::default()
+                };
+                settle_parsed_turn(turn.request, &meta, Ok(failed), &stderr, None)
+            }
+        }))
     }
 
     async fn launch(turn: TurnContext<'_>, resume_hint: Option<&str>) -> Result<Self, LaunchError> {
@@ -133,6 +149,7 @@ impl LiveWarmProcess {
             stdin_tx: pipes.stdin_tx,
             stdout_reader: BoundedPipeLineReader::new(pipes.stdout_rx, READ_CHUNK_BYTES),
             stderr_rx: pipes.stderr_rx,
+            stderr: Vec::new(),
             effective_cwd: cwd,
             resources,
             codex: CodexWarmState::default(),
@@ -146,8 +163,23 @@ impl LiveWarmProcess {
         self.stdin_tx.flush().await
     }
 
+    /// Take in what the child wrote to stderr but nobody has read yet. Up to `wait`, also what is
+    /// still to come before it closes the pipe.
+    pub(super) async fn collect_stderr(&mut self, wait: Duration) {
+        let mut chunk = vec![0_u8; READ_CHUNK_BYTES];
+        let read_rest = async {
+            while let Ok(n @ 1..) = self.stderr_rx.read(&mut chunk).await {
+                if append_capped(&mut self.stderr, &chunk[..n], MAX_CLI_STDERR_BYTES).len() < n {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(wait, read_rest).await;
+    }
+
     /// Discard stderr left over from the previous turn so it cannot label the next one.
-    pub(super) fn drain_stale_stderr(&self) {
+    pub(super) fn drain_stale_stderr(&mut self) {
+        self.stderr.clear();
         let mut scratch = [0_u8; 4096];
         for _ in 0..64 {
             if !matches!(self.stderr_rx.try_read(&mut scratch), Ok(n) if n > 0) {

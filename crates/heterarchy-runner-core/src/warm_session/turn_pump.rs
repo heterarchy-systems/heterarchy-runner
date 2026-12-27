@@ -19,7 +19,7 @@ pub(super) enum TurnStop {
         stdout_truncated: bool,
         stderr_truncated: bool,
     },
-    /// The child closed stdout or exited; carries what it did.
+    /// The child closed a pipe or exited; carries what it did.
     ChildGone(&'static str),
 }
 
@@ -31,6 +31,9 @@ impl TurnStop {
             stderr_truncated: false,
         }
     }
+
+    /// The prompt could not be written.
+    pub(super) const CLOSED_STDIN: Self = Self::ChildGone("closed stdin");
 
     const STDOUT_LIMIT: Self = Self::Terminated {
         reason: TerminationReason::OutputLimit,
@@ -48,7 +51,6 @@ impl TurnStop {
 pub(super) struct TurnPump<'a> {
     turn: TurnContext<'a>,
     pub(super) feed: LiveFeed<'a>,
-    pub(super) stderr: Vec<u8>,
     deadlines: TurnDeadlines,
     leader_poll: LeaderPoll,
     agy_watchdog: AgyIdleWatchdog,
@@ -62,7 +64,6 @@ impl<'a> TurnPump<'a> {
         Self {
             turn,
             feed: LiveFeed::new(proc.resources.projector_config(), turn.live_tx),
-            stderr: Vec::new(),
             deadlines: TurnDeadlines::new(turn.request.effective_timeout_ms()),
             leader_poll: LeaderPoll::new(LEADER_POLL_INITIAL_INTERVAL),
             agy_watchdog: AgyIdleWatchdog::for_provider(turn.request.provider),
@@ -136,7 +137,7 @@ impl<'a> TurnPump<'a> {
                     Ok(0) | Err(_) => self.stderr_eof = true,
                     Ok(n) => {
                         let accepted =
-                            append_capped(&mut self.stderr, &self.err_chunk[..n], MAX_CLI_STDERR_BYTES);
+                            append_capped(&mut proc.stderr, &self.err_chunk[..n], MAX_CLI_STDERR_BYTES);
                         self.agy_watchdog.on_stderr_bytes(accepted);
                         if accepted.len() < n {
                             return Err(TurnStop::STDERR_LIMIT);

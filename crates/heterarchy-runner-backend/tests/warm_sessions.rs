@@ -379,6 +379,87 @@ done
 }
 
 #[tokio::test]
+async fn failed_prompt_write_reports_the_sign_in_cause_from_stderr() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-warm-write-")?;
+    let script = "#!/bin/sh\necho 'Not logged in' >&2\nexit 1\n";
+    let claude = write_executable(dir.path(), "mock-claude", script)?;
+    let server = TestServer::start(1).await?;
+    let mut body = warm_body("write-1", "claude", &claude, "write");
+    // Larger than a pipe buffer, so the write cannot finish without a reader.
+    body["prompt"] = json!("x".repeat(200 * 1024));
+    let response = post_run_json(server.addr, body).await?;
+    assert_eq!(response.error_code, Some(CliErrorCode::CliAuthRequired));
+    assert_eq!(response.diagnostic.as_deref(), Some("Not logged in"));
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_start_error_reports_the_quota_it_names() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-codex-start-")?;
+    let codex = write_executable(
+        dir.path(),
+        "mock-codex-app-server",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  ID=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$ID" ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"You hit your usage limit."}}\n' "$ID" ;;
+  esac
+done
+"#,
+    )?;
+    let server = TestServer::start(1).await?;
+    let body = warm_body("start-1", "codex", &codex, "start");
+    let response = post_run_json(server.addr, body).await?;
+    assert_eq!(
+        (response.execution_status, response.error_code),
+        (
+            ExecutionStatus::Unavailable,
+            Some(CliErrorCode::CliQuotaExhausted)
+        )
+    );
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_deadline_takes_its_cause_only_from_this_turns_stderr() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-warm-deadline-")?;
+    let claude = write_executable(
+        dir.path(),
+        "mock-claude",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in *QUIET*) ;; *) echo 'individual quota reached' >&2 ;; esac
+  case "$line" in *ANSWER*) ;; *) exec sleep 60 ;; esac
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"ok"}\n'
+done
+"#,
+    )?;
+    let server = TestServer::start(1).await?;
+    for (prompt, warm_hit, expected) in [
+        ("ANSWER", false, None),
+        ("QUIET", true, Some(CliErrorCode::CliTimeout)),
+        ("NAMED", false, Some(CliErrorCode::CliQuotaExhausted)),
+    ] {
+        let mut body = warm_body(prompt, "claude", &claude, "deadline");
+        body["prompt"] = json!(prompt);
+        body["timeout_ms"] = json!(1_000);
+        let response = post_run_json(server.addr, body).await?;
+        assert_eq!(
+            (response.warm_hit, response.error_code),
+            (warm_hit, expected),
+            "{prompt}"
+        );
+    }
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn codex_app_server_quota_and_context_usage_come_from_scoped_observations() -> TestResult {
     let dir = TempIsolatedCwd::new("heterarchy-codex-quota-")?;
     let codex = CodexAppServer::write(dir.path(), QUOTA_READ, QUOTA_UPDATE)?;
