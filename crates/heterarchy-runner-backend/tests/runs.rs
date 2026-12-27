@@ -177,6 +177,7 @@ case "$*" in
   *STDERR_CAUSE*) echo '401 Unauthorized' >&2; echo '{"type":"turn.failed","error":{"message":"turn failed"}}'; exit 1 ;;
   *WEAK_ERROR*) echo 'individual quota reached' >&2; echo '{"type":"turn.failed","error":{"message":"network error"}}'; exit 1 ;;
   *NO_REPLY_QUOTA*) echo 'individual quota reached' >&2 ;;
+  *NO_REPLY_OUTAGE*) echo '503 Service Unavailable' >&2 ;;
   *LATE_QUOTA*) echo 'individual quota reached' >&2; exec sleep 5 ;;
   *MISSING_OUT*) echo '{"type":"thread.started","thread_id":"th-empty"}' ;;
   *SILENT*) sleep 5 ;;
@@ -206,6 +207,11 @@ esac
         ),
         ("MISSING_OUT", None, failed(CliErrorCode::CliOutputMissing)),
         ("NO_REPLY_QUOTA", None, quota),
+        (
+            "NO_REPLY_OUTAGE",
+            None,
+            failed(CliErrorCode::CliRouteUnavailable),
+        ),
         ("LATE_QUOTA", Some("timeout_ms"), quota),
         (
             "SILENT",

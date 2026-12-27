@@ -236,7 +236,9 @@ pub(crate) fn settle_parsed_turn(
         let text = failure_text(parsed.diagnostic, bounded_stderr_diagnostic(stderr));
         let (mut status, mut code, rate_limit) =
             resolve_cli_failure(text.as_deref(), parsed.rate_limit_kind, parsed.rate_limit);
-        if !is_limit_or_auth(code) && (ended_cleanly || parsed.print_timeout) {
+        let named =
+            is_limit_or_auth(code) || (ended_cleanly && code == CliErrorCode::CliRouteUnavailable);
+        if !named && (ended_cleanly || parsed.print_timeout) {
             status = ExecutionStatus::Failed;
             code = if ended_cleanly {
                 CliErrorCode::CliOutputMissing
