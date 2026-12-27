@@ -14,7 +14,7 @@ use crate::types::{CliErrorCode, CliRateLimitDetail, ExecutionStatus, truncate_p
 const MAX_WINDOW_KIND_CHARS: usize = 64;
 const MILLIS_EPOCH_THRESHOLD: i64 = 1_000_000_000_000;
 
-const QUOTA_EXHAUSTED_MARKERS: [&str; 34] = [
+const QUOTA_EXHAUSTED_MARKERS: [&str; 35] = [
     "usage_limit_reached",
     "usage limit",
     "quota_exhausted",
@@ -36,7 +36,8 @@ const QUOTA_EXHAUSTED_MARKERS: [&str; 34] = [
     "plan limit",
     "hit your limit",
     "reached your limit",
-    "limit reached",
+    "opus limit",
+    "sonnet limit",
     "exceeded your current quota",
     "quota reached",
     "quota limit",
@@ -104,7 +105,7 @@ fn is_quota_exhausted_text(lowered: &str, limited: bool) -> bool {
 }
 
 fn is_rate_limited_text(lowered: &str) -> bool {
-    contains_any(lowered, &RATE_LIMIT_MARKERS) || contains_http_status_token(lowered, "429")
+    contains_any(lowered, &RATE_LIMIT_MARKERS) || contains_http_status_error(lowered, "429")
 }
 
 /// The model's route cannot serve the request: no network, no such model, or a provider outage.
@@ -422,27 +423,18 @@ fn extract_reset_epoch_sec(obj: &Map<String, Value>, keys: &[&str]) -> Option<i6
     None
 }
 
-/// The text before each `code` that stands alone as a word.
-fn status_token_prefixes<'a>(lowered: &'a str, code: &'a str) -> impl Iterator<Item = &'a str> {
-    lowered.match_indices(code).filter_map(|(idx, _)| {
-        let (before, after) = (&lowered[..idx], &lowered[idx + code.len()..]);
-        let alone = !before.ends_with(|c: char| c.is_ascii_alphanumeric())
-            && !after.starts_with(|c: char| c.is_ascii_alphanumeric());
-        alone.then_some(before)
-    })
-}
-
-fn contains_http_status_token(lowered: &str, code: &str) -> bool {
-    status_token_prefixes(lowered, code).next().is_some()
-}
-
 /// Whether `code` is written as an HTTP status, unlike `line 401` or `cli.js:401`: after a word
 /// that says so, after `HTTP/x.y`, or alone in parentheses.
 fn contains_http_status_error(lowered: &str, code: &str) -> bool {
     if lowered.contains(&format!("({code})")) {
         return true;
     }
-    status_token_prefixes(lowered, code).any(|before| {
+    lowered.match_indices(code).any(|(idx, _)| {
+        let (before, after) = (&lowered[..idx], &lowered[idx + code.len()..]);
+        let is_word = |c: char| c.is_ascii_alphanumeric();
+        if before.ends_with(is_word) || after.starts_with(is_word) {
+            return false;
+        }
         let before = before.trim_end_matches([' ', ':', '=', '(', '"', '-']);
         let last_word = before.rsplit([' ', '\n', '\t', '"']).next();
         if last_word.is_some_and(|word| word.starts_with("http/")) {

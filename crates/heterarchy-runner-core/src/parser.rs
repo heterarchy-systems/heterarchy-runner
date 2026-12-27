@@ -49,12 +49,22 @@ const AUTH_MARKERS: [&str; 23] = [
     "re-authenticate",
 ];
 
-const ROUTE_MARKERS: [&str; 14] = [
-    "offline",
-    "network",
+const ROUTE_MARKERS: [&str; 24] = [
+    "you are offline",
+    "appears to be offline",
+    "network error",
+    "network is unreachable",
+    "unable to connect to api",
+    "error sending request",
+    "no such host",
+    "connection reset by peer",
     "fetch failed",
     "connection refused",
-    "econn",
+    "econnrefused",
+    "econnreset",
+    "enotfound",
+    "etimedout",
+    "eai_again",
     "could not resolve",
     "model not found",
     "unknown model",
