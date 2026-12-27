@@ -14,7 +14,7 @@ use heterarchy_runner_core::{
 use serde_json::{Value, json};
 
 use support::scripts::{AGY_WARM, write_executable};
-use support::sse::SseClient;
+use support::sse::{SseClient, stream_run};
 use support::{
     TestResult, TestServer, assert_all_die, cancel_run, get_ok, is_pid_alive, loopback_test_config,
     post_run_json, read_pid_file, read_process_ledger, run_body, wait_for_pid_death,
@@ -212,6 +212,38 @@ async fn second_turn_reuses_the_live_process_for_every_provider() -> TestResult 
 
     server.stop().await;
     assert_all_die(&pids).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_reply_longer_than_256_kib_arrives_whole_over_sse() -> TestResult {
+    let dir = TempIsolatedCwd::new("heterarchy-warm-long-")?;
+    let reply = "가".repeat(90_000);
+    let result = json!({"type": "result", "subtype": "success", "is_error": false, "session_id": "claude-long-1", "result": reply});
+    let result_file = dir.path().join("result.jsonl");
+    fs::write(&result_file, format!("{result}\n"))?;
+    let claude = write_executable(
+        dir.path(),
+        "mock-claude",
+        &format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do cat '{}'; done\n",
+            result_file.display()
+        ),
+    )?;
+    let server = TestServer::start(2).await?;
+    let response = stream_run(server.addr, &warm_body("long-1", "claude", &claude, "long"))
+        .await?
+        .response;
+    assert_eq!(
+        (response.execution_status, response.error_code),
+        (ExecutionStatus::Completed, None)
+    );
+    assert_eq!(
+        response.process_reclamation,
+        ProcessReclamationOutcome::WarmRetained
+    );
+    assert_eq!(response.reply, Some(reply));
+    server.stop().await;
     Ok(())
 }
 

@@ -19,7 +19,7 @@ pub struct SseFrame {
 pub struct SseClient {
     pub headers: HeaderMap,
     body: Incoming,
-    buffer: String,
+    buffer: Vec<u8>,
     _exchange: Exchange,
 }
 
@@ -63,15 +63,15 @@ impl SseClient {
         Ok(Self {
             headers: parts.headers,
             body,
-            buffer: String::new(),
+            buffer: Vec::new(),
             _exchange: exchange,
         })
     }
 
     pub async fn next_frame(&mut self) -> TestResult<Option<SseFrame>> {
         loop {
-            if let Some(end) = self.buffer.find("\n\n") {
-                let block: String = self.buffer.drain(..end + 2).collect();
+            if let Some(end) = self.buffer.windows(2).position(|pair| pair == b"\n\n") {
+                let block = String::from_utf8(self.buffer.drain(..end + 2).collect())?;
                 let field = |name: &str| {
                     block
                         .lines()
@@ -90,7 +90,7 @@ impl SseClient {
                 return Ok(None);
             };
             if let Some(data) = frame?.data_ref() {
-                self.buffer.push_str(std::str::from_utf8(data)?);
+                self.buffer.extend_from_slice(data);
             }
         }
     }

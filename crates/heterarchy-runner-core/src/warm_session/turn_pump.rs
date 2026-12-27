@@ -7,8 +7,8 @@ use super::TurnContext;
 use super::process::LiveWarmProcess;
 use crate::process::{
     AgyIdleWatchdog, LEADER_POLL_INITIAL_INTERVAL, LEADER_POLL_MAX_INTERVAL, LeaderPoll, LiveFeed,
-    MAX_LINE_BUFFER_BYTES, PipeLineRead, READ_CHUNK_BYTES, TerminationReason, TurnDeadlines,
-    append_capped, check_leader_exited_blocking, sleep_until_some,
+    PipeLineRead, READ_CHUNK_BYTES, TerminationReason, TurnDeadlines, append_capped,
+    check_leader_exited_blocking, sleep_until_some,
 };
 use crate::types::{MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES};
 
@@ -117,7 +117,7 @@ impl<'a> TurnPump<'a> {
                         ));
                     }
                 }
-                line = proc.stdout_reader.next_line(MAX_LINE_BUFFER_BYTES) => {
+                line = proc.stdout_reader.next_line(MAX_CLI_STDOUT_BYTES) => {
                     let line = match line {
                         PipeLineRead::Line(line) => line,
                         PipeLineRead::Eof => return Err(TurnStop::ChildGone("closed stdout")),
