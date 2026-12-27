@@ -8,10 +8,11 @@ use super::turn_pump::{TurnPump, TurnStop};
 use super::{TurnContext, WarmLedgerEvent};
 use crate::command::{format_agy_stream_json_turn, format_claude_stream_json_turn};
 use crate::parser::resolve_cli_failure;
-use crate::process::{
-    ChildProcessMeta, TerminationReason, TurnOutput, bounded_stderr_diagnostic, child_response,
+use crate::process::{ChildProcessMeta, TerminationReason, TurnOutput, child_response};
+use crate::types::{
+    CliErrorCode, CliEventMetadata, CliProvider, CliRunResponse, ExecutionStatus,
+    ProcessReclamationOutcome,
 };
-use crate::types::{CliErrorCode, CliEventMetadata, CliProvider, CliRunResponse, ExecutionStatus};
 
 /// A turn that never reached its boundary; its child must not serve another one.
 pub(super) enum WarmTurnFailure {
@@ -26,9 +27,9 @@ pub(super) enum WarmTurnFailure {
         stdout_truncated: bool,
         stderr_truncated: bool,
     },
-    /// AGY had already finished the reply when Runner stopped the turn. The child still owes that
-    /// turn's `result`, which would end the next turn early.
-    Recovered(Box<CliRunResponse>),
+    /// The answer is settled, but the child is gone, or still owes this turn's `result`, which
+    /// would end the next turn early.
+    Settled(Box<CliRunResponse>),
 }
 
 impl From<TerminationReason> for WarmTurnFailure {
@@ -93,12 +94,20 @@ async fn run_stream_json_turn(
     };
     match stop {
         None => Ok(output.settle(request, &meta).await),
-        Some(TurnStop::ChildGone(what)) => Err(WarmTurnFailure::ChildGone {
-            diagnostic: bounded_stderr_diagnostic(output.stderr)
-                .unwrap_or_else(|| format!("warm {provider} {what} before turn result")),
-            events: Vec::new(),
-            reasoning_summary: output.live_reasoning,
-        }),
+        Some(TurnStop::ChildGone(what)) => {
+            // Not retained, so the turn settles as a failure whatever the child still said.
+            let gone = ChildProcessMeta {
+                reclamation: ProcessReclamationOutcome::Unconfirmed,
+                ..meta
+            };
+            let mut response = output.settle(request, &gone).await;
+            if response.error_code.is_some() {
+                response
+                    .diagnostic
+                    .get_or_insert_with(|| format!("warm {provider} {what} before turn result"));
+            }
+            Err(WarmTurnFailure::Settled(Box::new(response)))
+        }
         Some(TurnStop::Terminated {
             reason,
             stdout_truncated,
@@ -114,7 +123,7 @@ async fn run_stream_json_turn(
                     stdout_truncated,
                     stderr_truncated,
                 },
-                |response| WarmTurnFailure::Recovered(Box::new(response)),
+                |response| WarmTurnFailure::Settled(Box::new(response)),
             ))
         }
     }
@@ -206,7 +215,7 @@ pub(super) async fn settle_warm_turn(
                 )
             }
         }
-        WarmTurnFailure::Recovered(response) => {
+        WarmTurnFailure::Settled(response) => {
             let response = *response;
             CliRunResponse {
                 process_reclamation: meta.reclamation,

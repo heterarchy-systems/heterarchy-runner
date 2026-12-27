@@ -175,6 +175,9 @@ case "$*" in
   *ROUTE_FAIL*) echo '{"type":"turn.failed","error":{"message":"ECONNREFUSED route unavailable"}}'; exit 1 ;;
   *OWN_ERROR*) echo 'mcp client: 401 Unauthorized' >&2; echo '{"type":"turn.failed","error":{"message":"You have hit your usage limit."}}'; exit 1 ;;
   *STDERR_CAUSE*) echo '401 Unauthorized' >&2; echo '{"type":"turn.failed","error":{"message":"turn failed"}}'; exit 1 ;;
+  *WEAK_ERROR*) echo 'individual quota reached' >&2; echo '{"type":"turn.failed","error":{"message":"network error"}}'; exit 1 ;;
+  *NO_REPLY_QUOTA*) echo 'individual quota reached' >&2 ;;
+  *LATE_QUOTA*) echo 'individual quota reached' >&2; exec sleep 5 ;;
   *MISSING_OUT*) echo '{"type":"thread.started","thread_id":"th-empty"}' ;;
   *SILENT*) sleep 5 ;;
 esac
@@ -182,56 +185,37 @@ esac
     )?;
     let server = TestServer::start(1).await?;
 
+    let failed = |code| (ExecutionStatus::Failed, Some(code));
+    let auth = (
+        ExecutionStatus::Unavailable,
+        Some(CliErrorCode::CliAuthRequired),
+    );
+    let quota = (
+        ExecutionStatus::Unavailable,
+        Some(CliErrorCode::CliQuotaExhausted),
+    );
     for (prompt, limit, expected) in [
-        (
-            "AUTH_FAIL",
-            None,
-            (
-                ExecutionStatus::Unavailable,
-                Some(CliErrorCode::CliAuthRequired),
-            ),
-        ),
+        ("AUTH_FAIL", None, auth),
+        ("OWN_ERROR", None, quota),
+        ("STDERR_CAUSE", None, auth),
+        ("WEAK_ERROR", None, quota),
         (
             "ROUTE_FAIL",
             None,
-            (
-                ExecutionStatus::Failed,
-                Some(CliErrorCode::CliRouteUnavailable),
-            ),
+            failed(CliErrorCode::CliRouteUnavailable),
         ),
-        (
-            "OWN_ERROR",
-            None,
-            (
-                ExecutionStatus::Unavailable,
-                Some(CliErrorCode::CliQuotaExhausted),
-            ),
-        ),
-        (
-            "STDERR_CAUSE",
-            None,
-            (
-                ExecutionStatus::Unavailable,
-                Some(CliErrorCode::CliAuthRequired),
-            ),
-        ),
-        (
-            "MISSING_OUT",
-            None,
-            (
-                ExecutionStatus::Failed,
-                Some(CliErrorCode::CliOutputMissing),
-            ),
-        ),
+        ("MISSING_OUT", None, failed(CliErrorCode::CliOutputMissing)),
+        ("NO_REPLY_QUOTA", None, quota),
+        ("LATE_QUOTA", Some("timeout_ms"), quota),
         (
             "SILENT",
             Some("timeout_ms"),
-            (ExecutionStatus::Failed, Some(CliErrorCode::CliTimeout)),
+            failed(CliErrorCode::CliTimeout),
         ),
         (
             "SILENT",
             Some("first_event_timeout_ms"),
-            (ExecutionStatus::Failed, Some(CliErrorCode::CliTimeout)),
+            failed(CliErrorCode::CliTimeout),
         ),
     ] {
         let run_id = format!("run-{prompt}-{}", limit.unwrap_or("default"));

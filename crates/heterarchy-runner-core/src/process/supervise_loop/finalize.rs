@@ -121,8 +121,13 @@ impl TurnOutput<'_> {
         let print_timeout = parsed.as_ref().is_ok_and(|output| output.print_timeout);
         let live_reasoning = self.live_reasoning.take();
         let settled = settle_parsed_turn(request, meta, parsed, self.stderr, live_reasoning);
-        // Any other code means a rate limit outranked the cut.
-        if print_timeout && settled.error_code == Some(CliErrorCode::CliTimeout) {
+        // A limit outranks the cut: failover depends on it.
+        if print_timeout
+            && !matches!(
+                settled.error_code,
+                Some(CliErrorCode::CliRateLimited | CliErrorCode::CliQuotaExhausted)
+            )
+        {
             self.live_reasoning.clone_from(&settled.reasoning_summary);
             let note = "agy root turn completed prior to --print-timeout".to_owned();
             if let Some(recovered) = self.recover_agy(request, meta, note).await {
@@ -165,6 +170,26 @@ impl TurnOutput<'_> {
     }
 }
 
+/// Whether `code` names a cause that outlasts the turn: a used-up limit or a missing sign-in.
+fn is_limit_or_auth(code: CliErrorCode) -> bool {
+    matches!(
+        code,
+        CliErrorCode::CliRateLimited
+            | CliErrorCode::CliQuotaExhausted
+            | CliErrorCode::CliAuthRequired
+    )
+}
+
+/// The text that says why a turn failed: a limit or auth cause first, then a weaker one. The CLI's
+/// own error ranks before stderr at each step.
+fn failure_text(own: Option<String>, stderr: Option<String>) -> Option<String> {
+    let [own_code, stderr_code] =
+        [&own, &stderr].map(|text| resolve_cli_failure(text.as_deref(), None, None).1);
+    let own_decides = is_limit_or_auth(own_code)
+        || (own_code != CliErrorCode::CliFailed && !is_limit_or_auth(stderr_code));
+    if own_decides { own } else { stderr.or(own) }
+}
+
 /// Settle a finished turn: reply overflow, provider failure, missing reply, or success.
 pub(crate) fn settle_parsed_turn(
     request: &CliRunRequest,
@@ -176,46 +201,10 @@ pub(crate) fn settle_parsed_turn(
     let Ok(parsed) = parsed else {
         return reply_limit_response(request, meta, live_reasoning);
     };
-    // The CLI's own error outranks stderr noise once it names a cause; a mere time cut does not,
-    // because stderr may still name the rate limit behind it.
-    let own_error_names_cause = parsed.diagnostic.as_deref().is_some_and(|text| {
-        match resolve_cli_failure(Some(text), None, None).1 {
-            CliErrorCode::CliFailed => false,
-            CliErrorCode::CliTimeout => !parsed.print_timeout,
-            _ => true,
-        }
-    });
-    let failure_text = if own_error_names_cause {
-        parsed.diagnostic.clone()
-    } else {
-        bounded_stderr_diagnostic(stderr).or_else(|| parsed.diagnostic.clone())
-    };
     let retained = meta.reclamation == ProcessReclamationOutcome::WarmRetained;
+    let ended_cleanly = !parsed.has_error_event && (retained || meta.exit_code == Some(0));
 
-    let settled = if parsed.has_error_event || !(retained || meta.exit_code == Some(0)) {
-        let (mut status, mut code, rate_limit) = resolve_cli_failure(
-            failure_text.as_deref(),
-            parsed.rate_limit_kind,
-            parsed.rate_limit,
-        );
-        // A rate limit still matters more: failover depends on it.
-        if parsed.print_timeout
-            && !matches!(
-                code,
-                CliErrorCode::CliRateLimited | CliErrorCode::CliQuotaExhausted
-            )
-        {
-            (status, code) = (ExecutionStatus::Failed, CliErrorCode::CliTimeout);
-        }
-        let failure_text = failure_text.or_else(|| {
-            meta.exit_code
-                .map(|code| format!("CLI exited with non-zero code {code}"))
-        });
-        CliRunResponse {
-            rate_limit,
-            ..child_response(request, meta, status, Some(code), failure_text)
-        }
-    } else if parsed.terminal_success && parsed.reply.is_some() {
+    let settled = if ended_cleanly && parsed.terminal_success && parsed.reply.is_some() {
         CliRunResponse {
             reply: parsed.reply,
             ..child_response(
@@ -227,14 +216,28 @@ pub(crate) fn settle_parsed_turn(
             )
         }
     } else {
-        child_response(
-            request,
-            meta,
-            ExecutionStatus::Failed,
-            Some(CliErrorCode::CliOutputMissing),
-            failure_text
-                .or_else(|| Some("CLI turn completed without an assistant reply".to_owned())),
-        )
+        let text = failure_text(parsed.diagnostic, bounded_stderr_diagnostic(stderr));
+        let (mut status, mut code, rate_limit) =
+            resolve_cli_failure(text.as_deref(), parsed.rate_limit_kind, parsed.rate_limit);
+        if !is_limit_or_auth(code) && (ended_cleanly || parsed.print_timeout) {
+            status = ExecutionStatus::Failed;
+            code = if ended_cleanly {
+                CliErrorCode::CliOutputMissing
+            } else {
+                CliErrorCode::CliTimeout
+            };
+        }
+        let text = text.or_else(|| {
+            if ended_cleanly {
+                return Some("CLI turn completed without an assistant reply".to_owned());
+            }
+            let exit_code = meta.exit_code?;
+            Some(format!("CLI exited with non-zero code {exit_code}"))
+        });
+        CliRunResponse {
+            rate_limit,
+            ..child_response(request, meta, status, Some(code), text)
+        }
     };
     CliRunResponse {
         reasoning_summary: parsed.reasoning_summary.or(live_reasoning),
@@ -257,16 +260,21 @@ pub(crate) async fn settle_terminated_turn(
     {
         return recovered;
     }
-    let (code, diagnostic) = reason.failure(bounded_stderr_diagnostic(output.stderr));
+    let stderr = bounded_stderr_diagnostic(output.stderr);
+    let named_cause = resolve_cli_failure(stderr.as_deref(), None, None);
+    let (stop_code, stop_diagnostic) = reason.failure(stderr.clone());
+    // A turn that ran into the deadline while stderr named a limit or sign-in failed for that.
+    let ((status, code, rate_limit), diagnostic) =
+        if stop_code == CliErrorCode::CliTimeout && is_limit_or_auth(named_cause.1) {
+            (named_cause, stderr)
+        } else {
+            let stopped = (ExecutionStatus::Failed, stop_code, None);
+            (stopped, Some(stop_diagnostic))
+        };
     CliRunResponse {
+        rate_limit,
         reasoning_summary: output.live_reasoning,
-        ..child_response(
-            request,
-            meta,
-            ExecutionStatus::Failed,
-            Some(code),
-            Some(diagnostic),
-        )
+        ..child_response(request, meta, status, Some(code), diagnostic)
     }
 }
 
