@@ -74,6 +74,10 @@ const RATE_LIMIT_CODES: [&str; 6] = [
     "overloaded_error",
 ];
 
+fn is_auth_text(lowered: &str) -> bool {
+    contains_any(lowered, &AUTH_MARKERS) || contains_http_status_token(lowered, "401")
+}
+
 fn is_quota_exhausted_text(lowered: &str) -> bool {
     contains_any(lowered, &QUOTA_EXHAUSTED_MARKERS)
         || (lowered.contains("resource_exhausted") && lowered.contains("quota"))
@@ -91,14 +95,15 @@ pub enum ObservedRateLimitKind {
 }
 
 /// Classify a CLI failure using both raw diagnostic text and any structured
-/// rate-limit / quota signal parsed from provider JSONL streams.
+/// rate-limit / quota signal parsed from provider JSONL streams. The structured signal
+/// outranks auth wording, which may come from unrelated stderr lines.
 #[must_use]
 pub(crate) fn classify_failure_detailed(
     diagnostic: Option<&str>,
     structured_kind: Option<ObservedRateLimitKind>,
 ) -> (ExecutionStatus, CliErrorCode) {
     let lowered = diagnostic.unwrap_or_default().to_ascii_lowercase();
-    if contains_any(&lowered, &AUTH_MARKERS) {
+    if structured_kind.is_none() && is_auth_text(&lowered) {
         (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired)
     } else if structured_kind == Some(ObservedRateLimitKind::QuotaExhausted)
         || is_quota_exhausted_text(&lowered)

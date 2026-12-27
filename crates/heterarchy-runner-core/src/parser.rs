@@ -23,7 +23,7 @@ use crate::types::{
     truncate_prefix_chars, truncate_suffix_chars,
 };
 
-const AUTH_MARKERS: [&str; 13] = [
+const AUTH_MARKERS: [&str; 12] = [
     "not logged in",
     "login required",
     "please log in",
@@ -35,7 +35,6 @@ const AUTH_MARKERS: [&str; 13] = [
     "authentication required",
     "not authenticated",
     "unauthorized",
-    "401",
     "missing credentials",
 ];
 

@@ -387,16 +387,16 @@ async fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() ->
             window_kind: Some("five_hour".to_owned()),
         })
     );
-    assert_eq!(
-        classify_failure_detailed(
-            parsed_codex.diagnostic.as_deref(),
-            parsed_codex.rate_limit_kind
-        ),
-        (
-            ExecutionStatus::Unavailable,
-            CliErrorCode::CliQuotaExhausted
-        )
-    );
+    let stderr_noise = Some("mcp client: 401 Unauthorized (transport.rs line 4012)");
+    for text in [parsed_codex.diagnostic.as_deref(), stderr_noise] {
+        assert_eq!(
+            classify_failure_detailed(text, parsed_codex.rate_limit_kind),
+            (
+                ExecutionStatus::Unavailable,
+                CliErrorCode::CliQuotaExhausted
+            )
+        );
+    }
 
     assert_eq!(
         resolve_cli_failure(
@@ -414,10 +414,16 @@ async fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() ->
             })
         )
     );
-    assert_eq!(
-        classify_failure_detailed(Some("compilation error at line 14290"), None),
-        (ExecutionStatus::Failed, CliErrorCode::CliFailed)
-    );
+    for unrelated in [
+        "compilation error at line 14290",
+        "syntax error at line 14013",
+    ] {
+        assert_eq!(
+            classify_failure_detailed(Some(unrelated), None),
+            (ExecutionStatus::Failed, CliErrorCode::CliFailed),
+            "{unrelated}"
+        );
+    }
 
     let claude_rejected = concat!(
         r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795309200,"rateLimitType":"five_hour"}}"#,

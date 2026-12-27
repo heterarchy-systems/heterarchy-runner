@@ -173,6 +173,8 @@ async fn failed_runs_report_classified_errors_and_enforce_both_deadlines() -> Te
 case "$*" in
   *AUTH_FAIL*) echo "401 Unauthorized: login required" >&2; exit 1 ;;
   *ROUTE_FAIL*) echo '{"type":"turn.failed","error":{"message":"ECONNREFUSED route unavailable"}}'; exit 1 ;;
+  *OWN_ERROR*) echo 'mcp client: 401 Unauthorized' >&2; echo '{"type":"turn.failed","error":{"message":"You have hit your usage limit."}}'; exit 1 ;;
+  *STDERR_CAUSE*) echo '401 Unauthorized' >&2; echo '{"type":"turn.failed","error":{"message":"turn failed"}}'; exit 1 ;;
   *MISSING_OUT*) echo '{"type":"thread.started","thread_id":"th-empty"}' ;;
   *SILENT*) sleep 5 ;;
 esac
@@ -195,6 +197,22 @@ esac
             (
                 ExecutionStatus::Failed,
                 Some(CliErrorCode::CliRouteUnavailable),
+            ),
+        ),
+        (
+            "OWN_ERROR",
+            None,
+            (
+                ExecutionStatus::Unavailable,
+                Some(CliErrorCode::CliQuotaExhausted),
+            ),
+        ),
+        (
+            "STDERR_CAUSE",
+            None,
+            (
+                ExecutionStatus::Unavailable,
+                Some(CliErrorCode::CliAuthRequired),
             ),
         ),
         (

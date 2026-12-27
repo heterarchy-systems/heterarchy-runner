@@ -176,7 +176,20 @@ pub(crate) fn settle_parsed_turn(
     let Ok(parsed) = parsed else {
         return reply_limit_response(request, meta, live_reasoning);
     };
-    let failure_text = bounded_stderr_diagnostic(stderr).or_else(|| parsed.diagnostic.clone());
+    // The CLI's own error outranks stderr noise once it names a cause; a mere time cut does not,
+    // because stderr may still name the rate limit behind it.
+    let own_error_names_cause = parsed.diagnostic.as_deref().is_some_and(|text| {
+        match resolve_cli_failure(Some(text), None, None).1 {
+            CliErrorCode::CliFailed => false,
+            CliErrorCode::CliTimeout => !parsed.print_timeout,
+            _ => true,
+        }
+    });
+    let failure_text = if own_error_names_cause {
+        parsed.diagnostic.clone()
+    } else {
+        bounded_stderr_diagnostic(stderr).or_else(|| parsed.diagnostic.clone())
+    };
     let retained = meta.reclamation == ProcessReclamationOutcome::WarmRetained;
 
     let settled = if parsed.has_error_event || !(retained || meta.exit_code == Some(0)) {
