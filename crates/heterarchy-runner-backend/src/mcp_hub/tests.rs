@@ -24,6 +24,7 @@ use super::write_fence::{FreezeWritesCommand, MAX_INTENTS_PER_RUN};
 use super::{ActiveMcpCall, McpBridgeReply, McpHubError, McpHubRuntimeContext, RunnerMcpHub};
 use crate::loopback_http::HttpJsonResponse;
 use crate::mcp_security::{HubWriteIntentStatus, McpCapabilityClaims};
+use crate::sync::lock_or_recover;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -356,6 +357,28 @@ async fn active_turn_is_revoked_when_registered_server_changes() -> TestResult {
     assert!(activation.is_closed());
     assert!(hub.active_turn(&handle).is_none());
     Ok(())
+}
+
+#[tokio::test]
+async fn a_busy_server_does_not_hold_up_the_reconcile_of_the_others() {
+    let hub = RunnerMcpHub::default();
+    for server_id in ["one", "two"] {
+        hub.get_or_create_slot(server_id);
+    }
+    let server_ids = || -> Vec<String> { lock_or_recover(&hub.slots).keys().cloned().collect() };
+    // Hold the slot that a one-by-one reconcile would reach first.
+    let busy = server_ids().swap_remove(0);
+    let busy_slot = hub.get_or_create_slot(&busy);
+    let held_gate = busy_slot.gate.lock().await;
+
+    let mut reconcile = Box::pin(hub.reconcile_config(&[], Duration::from_millis(1)));
+    let waiting = tokio::time::timeout(Duration::from_millis(50), &mut reconcile).await;
+    assert!(waiting.is_err());
+    assert_eq!(server_ids(), [busy]);
+
+    drop(held_gate);
+    reconcile.await;
+    assert!(server_ids().is_empty());
 }
 
 async fn spawn_mock_streamable_http_mcp()

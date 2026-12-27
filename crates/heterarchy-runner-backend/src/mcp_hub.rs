@@ -330,7 +330,7 @@ impl RunnerMcpHub {
     ) -> Vec<String> {
         self.revoke_incompatible_active_turns(registrations);
         // Enabled server -> fingerprint its stdio child must have, `None` for other transports.
-        let desired: HashMap<&str, Option<String>> = registrations
+        let mut desired: HashMap<&str, Option<String>> = registrations
             .iter()
             .filter(|reg| reg.enabled)
             .map(|reg| {
@@ -340,28 +340,49 @@ impl RunnerMcpHub {
             })
             .collect();
         let slots = lock_or_recover(&self.slots).clone();
-
-        let mut drained_keys = Vec::new();
-        for (server_id, slot) in slots {
-            let expected = desired.get(server_id.as_str());
-            let mut state = slot.gate.lock().await;
-            let is_current = state.live.as_ref().is_some_and(|child| {
-                expected
-                    .and_then(Option::as_deref)
-                    .is_some_and(|fingerprint| child.matches_config(fingerprint))
-            });
-            if !is_current {
-                drained_keys.extend(slot.drain(&mut state, grace).await);
-            }
-            if expected.is_none() {
-                state.removed = true;
-                let mut slots = lock_or_recover(&self.slots);
-                if slots
-                    .get(&server_id)
-                    .is_some_and(|current| Arc::ptr_eq(current, &slot))
-                {
-                    slots.remove(&server_id);
+        // One task per slot, as in `shutdown`: a busy server must not hold up the others.
+        let mut drains: JoinSet<_> = slots
+            .into_iter()
+            .map(|(server_id, slot)| {
+                let expected = desired.remove(server_id.as_str());
+                async move {
+                    let mut state = slot.gate.lock().await;
+                    let is_current = state.live.as_ref().is_some_and(|child| {
+                        expected
+                            .as_ref()
+                            .and_then(Option::as_deref)
+                            .is_some_and(|fingerprint| child.matches_config(fingerprint))
+                    });
+                    let drained_key = if is_current {
+                        None
+                    } else {
+                        slot.drain(&mut state, grace).await
+                    };
+                    let retired = expected.is_none();
+                    if retired {
+                        state.removed = true;
+                    }
+                    drop(state);
+                    (drained_key, retired.then_some((server_id, slot)))
                 }
+            })
+            .collect();
+        let mut drained_keys = Vec::new();
+        while let Some(drained) = drains.join_next().await {
+            match drained {
+                Ok((key, retired)) => {
+                    drained_keys.extend(key);
+                    if let Some((server_id, slot)) = retired {
+                        let mut slots = lock_or_recover(&self.slots);
+                        if slots
+                            .get(&server_id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                        {
+                            slots.remove(&server_id);
+                        }
+                    }
+                }
+                Err(error) => tracing::error!(%error, "MCP server drain task failed"),
             }
         }
         drained_keys
