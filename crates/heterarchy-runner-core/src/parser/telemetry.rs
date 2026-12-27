@@ -58,7 +58,7 @@ const NOT_A_MODEL_QUOTA: [&str; 3] = [
     "disc quota exceeded",
 ];
 
-const RATE_LIMIT_MARKERS: [&str; 13] = [
+const RATE_LIMIT_MARKERS: [&str; 11] = [
     "rate_limit_error",
     "rate_limit_exceeded",
     "rate limit",
@@ -69,8 +69,6 @@ const RATE_LIMIT_MARKERS: [&str; 13] = [
     "retry-after",
     "retry after",
     "throttl",
-    "overloaded_error",
-    "529 overloaded",
     "resource_exhausted",
 ];
 
@@ -84,13 +82,12 @@ const QUOTA_EXHAUSTED_CODES: [&str; 7] = [
     "limit_reached",
 ];
 
-const RATE_LIMIT_CODES: [&str; 6] = [
+const RATE_LIMIT_CODES: [&str; 5] = [
     "rate_limit_exceeded",
     "rate_limit_error",
     "rate_limited",
     "too_many_requests",
     "resource_exhausted",
-    "overloaded_error",
 ];
 
 fn is_auth_text(lowered: &str) -> bool {
@@ -108,6 +105,14 @@ fn is_quota_exhausted_text(lowered: &str, limited: bool) -> bool {
 
 fn is_rate_limited_text(lowered: &str) -> bool {
     contains_any(lowered, &RATE_LIMIT_MARKERS) || contains_http_status_token(lowered, "429")
+}
+
+/// The model's route cannot serve the request: no network, no such model, or a provider outage.
+fn is_route_text(lowered: &str) -> bool {
+    contains_any(lowered, &ROUTE_MARKERS)
+        || ["502", "503", "504", "529"]
+            .iter()
+            .any(|code| contains_http_status_error(lowered, code))
 }
 
 /// Structured rate-limit vs quota-exhaustion classification from provider JSONL streams.
@@ -142,7 +147,7 @@ pub(crate) fn classify_failure_detailed(
         || is_rate_limited_text(&lowered)
     {
         (ExecutionStatus::Unavailable, CliErrorCode::CliRateLimited)
-    } else if contains_any(&lowered, &ROUTE_MARKERS) {
+    } else if is_route_text(&lowered) {
         (ExecutionStatus::Failed, CliErrorCode::CliRouteUnavailable)
     } else if is_timeout_diagnostic(diagnostic) {
         (ExecutionStatus::Failed, CliErrorCode::CliTimeout)

@@ -49,7 +49,7 @@ const AUTH_MARKERS: [&str; 23] = [
     "re-authenticate",
 ];
 
-const ROUTE_MARKERS: [&str; 9] = [
+const ROUTE_MARKERS: [&str; 14] = [
     "offline",
     "network",
     "fetch failed",
@@ -59,6 +59,11 @@ const ROUTE_MARKERS: [&str; 9] = [
     "model not found",
     "unknown model",
     "route unavailable",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "gateway time-out",
+    "overloaded",
 ];
 
 const TIMEOUT_MARKERS: [&str; 3] = ["print timeout", "timed out", "timeout exceeded"];

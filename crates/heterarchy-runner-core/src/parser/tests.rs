@@ -470,6 +470,8 @@ async fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() ->
 const OVERAGE_OFF: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","overageStatus":"rejected"}}"#;
 const OVERAGE_IN_USE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","overageStatus":"allowed"}}"#;
 const REFUSED: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","overageStatus":"rejected"}}"#;
+const OVERLOADED: &str =
+    r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
 const RESOURCE_EXHAUSTED: &str =
     r#"{"event":"result","result":{"status":"ERROR","error_code":"RESOURCE_EXHAUSTED"}}"#;
 
@@ -477,9 +479,13 @@ const RESOURCE_EXHAUSTED: &str =
 #[rustfmt::skip]
 const FAILURE_SENTENCES: &[(CliErrorCode, Option<&str>, &str)] = &[
     // Claude Code
-    (CliErrorCode::CliFailed, Some(OVERAGE_OFF), "API Error: 503"),
+    (CliErrorCode::CliRouteUnavailable, Some(OVERAGE_OFF), "API Error: 503"),
     (CliErrorCode::CliAuthRequired, Some(OVERAGE_OFF), "Failed to authenticate: OAuth token revoked. Log in again."),
-    (CliErrorCode::CliFailed, Some(OVERAGE_IN_USE), "API Error: 503"),
+    (CliErrorCode::CliRouteUnavailable, Some(OVERAGE_IN_USE), "API Error: 503"),
+    (CliErrorCode::CliRouteUnavailable, Some(OVERLOADED), "Overloaded"),
+    (CliErrorCode::CliRouteUnavailable, None, "API Error: 529 overloaded_error"),
+    (CliErrorCode::CliRouteUnavailable, None, "API Error: 529"),
+    (CliErrorCode::CliRouteUnavailable, None, "API Error: 504 upstream request timed out"),
     (CliErrorCode::CliQuotaExhausted, Some(REFUSED), "API Error: 401"),
     (CliErrorCode::CliQuotaExhausted, None, "You've hit your limit"),
     (CliErrorCode::CliQuotaExhausted, None, "You've hit your monthly spend limit"),
@@ -502,6 +508,8 @@ const FAILURE_SENTENCES: &[(CliErrorCode, Option<&str>, &str)] = &[
     (CliErrorCode::CliQuotaExhausted, None, "Out of AI credits"),
     (CliErrorCode::CliQuotaExhausted, Some(RESOURCE_EXHAUSTED), "Your quota will reset after 2h"),
     (CliErrorCode::CliRateLimited, Some(RESOURCE_EXHAUSTED), "Resource has been exhausted"),
+    (CliErrorCode::CliRouteUnavailable, None, "The model is overloaded. Please try again later."),
+    (CliErrorCode::CliRouteUnavailable, None, "Error 503: Service Unavailable"),
     (CliErrorCode::CliAuthRequired, None, "Authentication failed: invalid grant"),
     (CliErrorCode::CliAuthRequired, None, "Authentication expired. Please log back in."),
     (CliErrorCode::CliAuthRequired, None, "authentication expired; please sign in again"),
@@ -513,6 +521,8 @@ const FAILURE_SENTENCES: &[(CliErrorCode, Option<&str>, &str)] = &[
     (CliErrorCode::CliRateLimited, None, "exceeded retry limit, last status: 429 Too Many Requests"),
     (CliErrorCode::CliAuthRequired, None, "Your access token could not be refreshed. Please log out and sign in again."),
     (CliErrorCode::CliAuthRequired, None, "unexpected status 403 Forbidden: , url: https://chatgpt.com/backend-api/codex"),
+    (CliErrorCode::CliRouteUnavailable, None, "unexpected status 502 Bad Gateway: , url: https://chatgpt.com/backend-api/codex"),
+    (CliErrorCode::CliRouteUnavailable, None, "server overloaded"),
     // Sentences of the text matchers Orchestration deleted
     (CliErrorCode::CliQuotaExhausted, None, "insufficient_quota: You have 0% usage limit remaining"),
     (CliErrorCode::CliQuotaExhausted, None, "HTTP 429 quota exhausted for seat C"),
@@ -525,7 +535,15 @@ const FAILURE_SENTENCES: &[(CliErrorCode, Option<&str>, &str)] = &[
     (CliErrorCode::CliAuthRequired, None, "HTTP 403"),
     (CliErrorCode::CliAuthRequired, None, "please re-authenticate: credentials expired"),
     (CliErrorCode::CliAuthRequired, None, "missing credentials"),
+    (CliErrorCode::CliRouteUnavailable, None, "HTTP 502"),
+    (CliErrorCode::CliRouteUnavailable, None, "status: 503"),
+    (CliErrorCode::CliRouteUnavailable, None, "504 Gateway Timeout"),
+    (CliErrorCode::CliQuotaExhausted, None, "HTTP 503: quota exceeded for this model"),
     // Look-alikes
+    (CliErrorCode::CliFailed, None, "at run (worker.js line 503)"),
+    (CliErrorCode::CliFailed, None, "Error loading config.toml: invalid table"),
+    (CliErrorCode::CliFailed, None, "mcp handshake failed: json-rpc transport closed"),
+    (CliErrorCode::CliFailed, None, "thread 'main' panicked at runtime"),
     (CliErrorCode::CliFailed, None, "write failed: Disk quota exceeded (os error 122)"),
     (CliErrorCode::CliFailed, None, "compilation error at line 14290"),
     (CliErrorCode::CliFailed, None, "syntax error at line 14013"),

@@ -180,14 +180,23 @@ fn is_limit_or_auth(code: CliErrorCode) -> bool {
     )
 }
 
-/// The text that says why a turn failed: a limit or auth cause first, then a weaker one. The CLI's
-/// own error ranks before stderr at each step.
+/// The text that says why a turn failed: a limit or auth cause first, then an unavailable route,
+/// then a timeout. The CLI's own error ranks before stderr at each step.
 fn failure_text(own: Option<String>, stderr: Option<String>) -> Option<String> {
-    let [own_code, stderr_code] =
-        [&own, &stderr].map(|text| resolve_cli_failure(text.as_deref(), None, None).1);
-    let own_decides = is_limit_or_auth(own_code)
-        || (own_code != CliErrorCode::CliFailed && !is_limit_or_auth(stderr_code));
-    if own_decides { own } else { stderr.or(own) }
+    let [own_rank, stderr_rank] =
+        [&own, &stderr].map(
+            |text| match resolve_cli_failure(text.as_deref(), None, None).1 {
+                code if is_limit_or_auth(code) => 3,
+                CliErrorCode::CliRouteUnavailable => 2,
+                CliErrorCode::CliTimeout => 1,
+                _ => 0,
+            },
+        );
+    if own_rank > 0 && own_rank >= stderr_rank {
+        own
+    } else {
+        stderr.or(own)
+    }
 }
 
 /// Settle a finished turn: reply overflow, provider failure, missing reply, or success.
