@@ -14,7 +14,7 @@ use crate::types::{CliErrorCode, CliRateLimitDetail, ExecutionStatus, truncate_p
 const MAX_WINDOW_KIND_CHARS: usize = 64;
 const MILLIS_EPOCH_THRESHOLD: i64 = 1_000_000_000_000;
 
-const QUOTA_EXHAUSTED_MARKERS: [&str; 23] = [
+const QUOTA_EXHAUSTED_MARKERS: [&str; 34] = [
     "usage_limit_reached",
     "usage limit",
     "quota_exhausted",
@@ -38,15 +38,34 @@ const QUOTA_EXHAUSTED_MARKERS: [&str; 23] = [
     "reached your limit",
     "limit reached",
     "exceeded your current quota",
+    "quota reached",
+    "quota limit",
+    "exhausted your quota",
+    "exhausted your capacity",
+    "out of usage credits",
+    "out of extra usage",
+    "out of credits",
+    "out of ai credits",
+    "prepaid balance is insufficient",
+    "spend limit",
+    "spend cap",
 ];
 
-const RATE_LIMIT_MARKERS: [&str; 12] = [
+/// Phrases that hold a quota marker without naming a used-up model quota.
+const NOT_A_MODEL_QUOTA: [&str; 3] = [
+    "not your usage limit",
+    "disk quota exceeded",
+    "disc quota exceeded",
+];
+
+const RATE_LIMIT_MARKERS: [&str; 13] = [
     "rate_limit_error",
     "rate_limit_exceeded",
     "rate limit",
     "rate-limit",
     "ratelimit",
     "too many requests",
+    "temporarily limiting requests",
     "retry-after",
     "retry after",
     "throttl",
@@ -75,12 +94,16 @@ const RATE_LIMIT_CODES: [&str; 6] = [
 ];
 
 fn is_auth_text(lowered: &str) -> bool {
-    contains_any(lowered, &AUTH_MARKERS) || contains_http_status_token(lowered, "401")
+    contains_any(lowered, &AUTH_MARKERS)
+        || ["401", "403"]
+            .iter()
+            .any(|code| contains_http_status_error(lowered, code))
 }
 
-fn is_quota_exhausted_text(lowered: &str) -> bool {
+/// `limited`: the provider's own structured signal already reports a limit.
+fn is_quota_exhausted_text(lowered: &str, limited: bool) -> bool {
     contains_any(lowered, &QUOTA_EXHAUSTED_MARKERS)
-        || (lowered.contains("resource_exhausted") && lowered.contains("quota"))
+        || ((limited || lowered.contains("resource_exhausted")) && lowered.contains("quota"))
 }
 
 fn is_rate_limited_text(lowered: &str) -> bool {
@@ -102,16 +125,19 @@ pub(crate) fn classify_failure_detailed(
     diagnostic: Option<&str>,
     structured_kind: Option<ObservedRateLimitKind>,
 ) -> (ExecutionStatus, CliErrorCode) {
-    let lowered = diagnostic.unwrap_or_default().to_ascii_lowercase();
-    if structured_kind.is_none() && is_auth_text(&lowered) {
-        (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired)
-    } else if structured_kind == Some(ObservedRateLimitKind::QuotaExhausted)
-        || is_quota_exhausted_text(&lowered)
+    let lowered = NOT_A_MODEL_QUOTA.iter().fold(
+        diagnostic.unwrap_or_default().to_ascii_lowercase(),
+        |text, phrase| text.replace(phrase, ""),
+    );
+    if structured_kind == Some(ObservedRateLimitKind::QuotaExhausted)
+        || is_quota_exhausted_text(&lowered, structured_kind.is_some())
     {
         (
             ExecutionStatus::Unavailable,
             CliErrorCode::CliQuotaExhausted,
         )
+    } else if structured_kind.is_none() && is_auth_text(&lowered) {
+        (ExecutionStatus::Unavailable, CliErrorCode::CliAuthRequired)
     } else if structured_kind == Some(ObservedRateLimitKind::RateLimited)
         || is_rate_limited_text(&lowered)
     {
@@ -391,21 +417,29 @@ fn extract_reset_epoch_sec(obj: &Map<String, Value>, keys: &[&str]) -> Option<i6
     None
 }
 
+/// The text before each `code` that stands alone as a word.
+fn status_token_prefixes<'a>(lowered: &'a str, code: &'a str) -> impl Iterator<Item = &'a str> {
+    lowered.match_indices(code).filter_map(|(idx, _)| {
+        let (before, after) = (&lowered[..idx], &lowered[idx + code.len()..]);
+        let alone = !before.ends_with(|c: char| c.is_ascii_alphanumeric())
+            && !after.starts_with(|c: char| c.is_ascii_alphanumeric());
+        alone.then_some(before)
+    })
+}
+
 fn contains_http_status_token(lowered: &str, code: &str) -> bool {
-    let bytes = lowered.as_bytes();
-    let needle = code.as_bytes();
-    let mut start = 0;
-    while let Some(offset) = lowered[start..].find(code) {
-        let idx = start + offset;
-        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-        let right_idx = idx + needle.len();
-        let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
-        }
-        start = idx + needle.len();
-    }
-    false
+    status_token_prefixes(lowered, code).next().is_some()
+}
+
+/// Whether `code` follows a word that makes it an HTTP status, unlike `line 401` or `cli.js:401`.
+fn contains_http_status_error(lowered: &str, code: &str) -> bool {
+    status_token_prefixes(lowered, code).any(|before| {
+        let before = before.trim_end_matches([' ', ':', '=', '(', '"', '-']);
+        ["http", "status", "statuscode", "error", "code"]
+            .iter()
+            .filter_map(|word| before.strip_suffix(word))
+            .any(|rest| !rest.ends_with(|c: char| c.is_ascii_alphanumeric()))
+    })
 }
 
 fn parse_retry_after_from_text(text: &str) -> Option<u64> {

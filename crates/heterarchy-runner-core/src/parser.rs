@@ -23,7 +23,7 @@ use crate::types::{
     truncate_prefix_chars, truncate_suffix_chars,
 };
 
-const AUTH_MARKERS: [&str; 12] = [
+const AUTH_MARKERS: [&str; 23] = [
     "not logged in",
     "login required",
     "please log in",
@@ -36,6 +36,17 @@ const AUTH_MARKERS: [&str; 12] = [
     "not authenticated",
     "unauthorized",
     "missing credentials",
+    "failed to authenticate",
+    "authentication failed",
+    "authentication expired",
+    "sign in again",
+    "403 forbidden",
+    "invalid_api_key",
+    "missing api key",
+    "token expired",
+    "auth expired",
+    "credentials expired",
+    "re-authenticate",
 ];
 
 const ROUTE_MARKERS: [&str; 9] = [

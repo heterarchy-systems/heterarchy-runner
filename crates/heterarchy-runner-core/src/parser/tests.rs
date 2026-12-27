@@ -1,6 +1,6 @@
 use std::fs;
 
-use super::telemetry::classify_failure_detailed;
+use super::telemetry::{classify_failure_detailed, observe_rate_limit_json};
 use super::*;
 use crate::path_guard::TempIsolatedCwd;
 use crate::types::{
@@ -414,16 +414,6 @@ async fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() ->
             })
         )
     );
-    for unrelated in [
-        "compilation error at line 14290",
-        "syntax error at line 14013",
-    ] {
-        assert_eq!(
-            classify_failure_detailed(Some(unrelated), None),
-            (ExecutionStatus::Failed, CliErrorCode::CliFailed),
-            "{unrelated}"
-        );
-    }
 
     let claude_rejected = concat!(
         r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795309200,"rateLimitType":"five_hour"}}"#,
@@ -474,6 +464,86 @@ async fn rate_limit_and_quota_exhaustion_parsers_cover_codex_claude_and_agy() ->
             window_kind: Some("gemini-5h".to_owned()),
         })
     );
+    Ok(())
+}
+
+const OVERAGE_OFF: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","overageStatus":"rejected"}}"#;
+const OVERAGE_IN_USE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","overageStatus":"allowed"}}"#;
+const REFUSED: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","overageStatus":"rejected"}}"#;
+const RESOURCE_EXHAUSTED: &str =
+    r#"{"event":"result","result":{"status":"ERROR","error_code":"RESOURCE_EXHAUSTED"}}"#;
+
+/// Orchestration decides on the code alone, so every sentence must give its class here.
+#[rustfmt::skip]
+const FAILURE_SENTENCES: &[(CliErrorCode, Option<&str>, &str)] = &[
+    // Claude Code
+    (CliErrorCode::CliFailed, Some(OVERAGE_OFF), "API Error: 503"),
+    (CliErrorCode::CliAuthRequired, Some(OVERAGE_OFF), "Failed to authenticate: OAuth token revoked. Log in again."),
+    (CliErrorCode::CliFailed, Some(OVERAGE_IN_USE), "API Error: 503"),
+    (CliErrorCode::CliQuotaExhausted, Some(REFUSED), "API Error: 401"),
+    (CliErrorCode::CliQuotaExhausted, None, "You've hit your limit"),
+    (CliErrorCode::CliQuotaExhausted, None, "You've hit your monthly spend limit"),
+    (CliErrorCode::CliQuotaExhausted, None, "You're out of extra usage"),
+    (CliErrorCode::CliQuotaExhausted, None, "Your organization is out of usage credits. Ask your billing team"),
+    (CliErrorCode::CliQuotaExhausted, None, "Credit balance is too low"),
+    (CliErrorCode::CliRateLimited, None, "Server is temporarily limiting requests (not your usage limit)"),
+    (CliErrorCode::CliRateLimited, None, "API Error: Request rejected (429)"),
+    (CliErrorCode::CliAuthRequired, None, "Failed to authenticate. API Error: 403 Request not allowed"),
+    (CliErrorCode::CliAuthRequired, None, "Failed to authenticate: OAuth session expired and could not be refreshed"),
+    (CliErrorCode::CliAuthRequired, None, "API Error: 401"),
+    (CliErrorCode::CliAuthRequired, None, "Not logged in"),
+    // Antigravity
+    (CliErrorCode::CliQuotaExhausted, None, "You have exhausted your quota on this model."),
+    (CliErrorCode::CliQuotaExhausted, None, "You have exhausted your capacity on this model."),
+    (CliErrorCode::CliQuotaExhausted, None, "individual quota reached"),
+    (CliErrorCode::CliQuotaExhausted, None, "third-party quota reached"),
+    (CliErrorCode::CliQuotaExhausted, None, "You've reached your quota limit. Resets 3pm."),
+    (CliErrorCode::CliQuotaExhausted, None, "Your organization's prepaid balance is insufficient. Contact your administrator to add funds."),
+    (CliErrorCode::CliQuotaExhausted, None, "Out of AI credits"),
+    (CliErrorCode::CliQuotaExhausted, Some(RESOURCE_EXHAUSTED), "Your quota will reset after 2h"),
+    (CliErrorCode::CliRateLimited, Some(RESOURCE_EXHAUSTED), "Resource has been exhausted"),
+    (CliErrorCode::CliAuthRequired, None, "Authentication failed: invalid grant"),
+    (CliErrorCode::CliAuthRequired, None, "Authentication expired. Please log back in."),
+    (CliErrorCode::CliAuthRequired, None, "authentication expired; please sign in again"),
+    // Codex
+    (CliErrorCode::CliQuotaExhausted, None, "You've hit your usage limit. Upgrade to Plus to continue using Codex"),
+    (CliErrorCode::CliQuotaExhausted, None, "Quota exceeded. Check your plan and billing details."),
+    (CliErrorCode::CliQuotaExhausted, None, "Your workspace is out of credits. Add credits to continue."),
+    (CliErrorCode::CliQuotaExhausted, None, "You hit your spend cap set in your workspace."),
+    (CliErrorCode::CliRateLimited, None, "exceeded retry limit, last status: 429 Too Many Requests"),
+    (CliErrorCode::CliAuthRequired, None, "Your access token could not be refreshed. Please log out and sign in again."),
+    (CliErrorCode::CliAuthRequired, None, "unexpected status 403 Forbidden: , url: https://chatgpt.com/backend-api/codex"),
+    // Sentences of the text matchers Orchestration deleted
+    (CliErrorCode::CliQuotaExhausted, None, "insufficient_quota: You have 0% usage limit remaining"),
+    (CliErrorCode::CliQuotaExhausted, None, "HTTP 429 quota exhausted for seat C"),
+    (CliErrorCode::CliQuotaExhausted, None, "rate limit reached"),
+    (CliErrorCode::CliQuotaExhausted, None, "You exceeded your current quota, please check your plan"),
+    (CliErrorCode::CliQuotaExhausted, None, "Account reached your limit"),
+    (CliErrorCode::CliRateLimited, None, "error (429)"),
+    (CliErrorCode::CliRateLimited, None, "HTTP 429 Too Many Requests\nRetry-After: 45"),
+    (CliErrorCode::CliAuthRequired, None, "HTTP 401 unauthorized token expired"),
+    (CliErrorCode::CliAuthRequired, None, "HTTP 403"),
+    (CliErrorCode::CliAuthRequired, None, "please re-authenticate: credentials expired"),
+    (CliErrorCode::CliAuthRequired, None, "missing credentials"),
+    // Look-alikes
+    (CliErrorCode::CliFailed, None, "write failed: Disk quota exceeded (os error 122)"),
+    (CliErrorCode::CliFailed, None, "compilation error at line 14290"),
+    (CliErrorCode::CliFailed, None, "syntax error at line 14013"),
+    (CliErrorCode::CliFailed, None, "syntax error at line 401"),
+    (CliErrorCode::CliFailed, None, "at main (cli.js:401:12)"),
+    (CliErrorCode::CliFailed, None, "session=01a27e00-6236-7261-9df4-97502ae0fd16 exited with code 1"),
+];
+
+#[test]
+fn failure_sentences_of_every_cli_give_their_error_code() -> TestResult {
+    for (expected, event, text) in FAILURE_SENTENCES {
+        let kind = match event {
+            Some(line) => observe_rate_limit_json(&serde_json::from_str(line)?).kind,
+            None => None,
+        };
+        let (_, code) = classify_failure_detailed(Some(text), kind);
+        assert_eq!(code, *expected, "{event:?} {text}");
+    }
     Ok(())
 }
 
