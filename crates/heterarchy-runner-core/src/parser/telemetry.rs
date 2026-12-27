@@ -196,9 +196,10 @@ pub(super) fn observe_rate_limit_json(obj: &Map<String, Value>) -> ObservedRateL
         let status = super::string_field(info, &["status"]).unwrap_or_default();
         let overage_status =
             super::string_field(info, &["overageStatus", "overage_status"]).unwrap_or_default();
-        let rejected = status.eq_ignore_ascii_case("rejected")
-            || overage_status.eq_ignore_ascii_case("rejected");
-        if rejected {
+        // Only `status` says whether requests are refused. `overageStatus` is about paid extra usage:
+        // "rejected" is normal for an account without it, "allowed*" means it carries the turn on.
+        let covered_by_overage = overage_status.to_ascii_lowercase().starts_with("allowed");
+        if status.eq_ignore_ascii_case("rejected") && !covered_by_overage {
             let detail = extract_rate_limit_fields(info);
             let is_quota_window = detail
                 .as_ref()
